@@ -28,13 +28,7 @@ public final class SaasRulePack implements RulePack {
 
     @Override
     public List<SqlRule> createRules(RulePackConfig config) {
-        if (config.isEmpty()) {
-            return List.of();
-        }
-        boolean enabled = config.getBoolean("enabled",
-                !config.getStringList("tenant-tables").isEmpty()
-                        || config.getBoolean("enforce-all-tables", false));
-        if (!enabled) {
+        if (config.isEmpty() || !config.getBoolean("enabled", true)) {
             return List.of();
         }
         String tenantCol = config.getString("tenant-column", TenantIsolationRule.DEFAULT_TENANT_COLUMN);

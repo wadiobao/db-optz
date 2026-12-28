@@ -8,14 +8,16 @@ import io.github.wadiobao.sqloptz.api.SqlRule;
 import io.github.wadiobao.sqloptz.api.StatementInfo;
 import io.github.wadiobao.sqloptz.api.StatementKind;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
+import io.github.wadiobao.sqloptz.pack.saas.TenantIsolationRule.PolicyKind;
+import io.github.wadiobao.sqloptz.pack.saas.TenantIsolationRule.TablePolicy;
 import java.util.Objects;
 
 /**
  * Blocks {@code INSERT} statements targeting a tenant-scoped table unless they explicitly declare
- * a target column list containing the required tenant column (for example {@code tenant_id}).
+ * a target column list containing the required tenant column (for example {@code tenant_id}) and
+ * do not bind it to a literal {@code NULL}.
  *
- * <p>Prevents accidental cross-tenant or null-tenant inserts caused by positional
- * {@code INSERT INTO orders VALUES (...)} statements or omitted tenant columns.
+ * <p>Honors {@code failClosedOnUnknownTable} identically to {@link TenantIsolationRule}.
  *
  * @since 0.4.0
  */
@@ -51,10 +53,17 @@ public final class TenantInsertRequiredRule implements SqlRule {
                     continue;
                 }
                 for (String table : scope.tables()) {
-                    String requiredCol = isolation.requiredTenantColumn(table, schema);
-                    if (requiredCol == null) {
+                    TablePolicy policy = isolation.resolvePolicy(table, schema);
+                    if (policy.kind() == PolicyKind.UNKNOWN_FAIL_CLOSED) {
+                        return RuleResult.block(
+                                "INSERT target table '" + TenantIsolationRule.truncate(table)
+                                        + "' metadata is unavailable under fail-closed tenant policy",
+                                "Pre-warm schema metadata or declare the table explicitly under sql-optz.packs.saas");
+                    }
+                    if (policy.kind() != PolicyKind.TENANT_SCOPED) {
                         continue;
                     }
+                    String requiredCol = policy.tenantColumn();
                     if (!scope.hasExplicitInsertColumns()) {
                         return RuleResult.block(
                                 "INSERT into tenant-scoped table '" + TenantIsolationRule.truncate(table)
@@ -67,6 +76,12 @@ public final class TenantInsertRequiredRule implements SqlRule {
                                 "INSERT into tenant-scoped table '" + TenantIsolationRule.truncate(table)
                                         + "' omits required column " + requiredCol,
                                 "Include " + requiredCol + " in the INSERT column list and bind the active tenant");
+                    }
+                    if (scope.insertNullColumns().contains(requiredCol)) {
+                        return RuleResult.block(
+                                "INSERT into tenant-scoped table '" + TenantIsolationRule.truncate(table)
+                                        + "' binds NULL to required column " + requiredCol,
+                                "Bind a non-null tenant identifier to " + requiredCol);
                     }
                 }
             }

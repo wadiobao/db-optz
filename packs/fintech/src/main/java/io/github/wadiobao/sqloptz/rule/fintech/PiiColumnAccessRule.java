@@ -10,10 +10,14 @@ import io.github.wadiobao.sqloptz.api.StatementInfo;
 import io.github.wadiobao.sqloptz.api.metadata.ColumnMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.TableMetadata;
+import io.github.wadiobao.sqloptz.rule.guard.TableColumnAllowlistRule;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -21,13 +25,15 @@ import java.util.Set;
 /**
  * Detects access to Personally Identifiable Information (PII) or sensitive financial columns.
  *
- * <p>Supports exact column names, ReDoS-free {@code *} wildcard globs (for example {@code *_secret},
- * {@code card_*}), and PostgreSQL {@code @sqloptz:pii} column semantic tags from
- * {@link SchemaMetadata}. When {@link SchemaMetadata} is available, also flags {@code SELECT *}
- * against any table containing a matching or {@code @sqloptz:pii}-tagged column.
+ * <p>Partitions exact column names ({@code O(1)} set lookup) from ReDoS-free {@code *} wildcard
+ * globs ({@code *_secret}, {@code card_*}), and resolves each referenced table's
+ * {@link TableMetadata} at most once per statement to check PostgreSQL {@code @sqloptz:pii} column
+ * semantic tags.
  *
- * <p>Defaults to advisory {@link RuleCategory#LINT} ({@link Severity#WARN}); use
- * {@link #strict(Collection)} to enforce blocking as a {@link RuleCategory#GUARD} rule.
+ * <p>Also detects {@code SELECT *}, {@code TABLE <tbl>}, {@code RETURNING *}, and whole-row alias
+ * projections ({@code SELECT u FROM users u}). In strict blocking {@link RuleCategory#GUARD} mode,
+ * wildcard/whole-row projections fail closed when table metadata is unavailable so cold-start
+ * metadata misses can never expose PII columns.
  *
  * @since 0.1.0
  */
@@ -53,18 +59,26 @@ public final class PiiColumnAccessRule implements SqlRule {
 
     private static final int MAX_NAME_LENGTH = 40;
 
-    private final List<String> patterns;
+    private final Set<String> exactPatterns;
+    private final List<String> wildcardPatterns;
     private final boolean blocking;
 
     private PiiColumnAccessRule(Collection<String> patterns, boolean blocking) {
         Objects.requireNonNull(patterns, "patterns");
-        List<String> cleaned = new ArrayList<>();
+        Set<String> exact = new HashSet<>();
+        List<String> wildcards = new ArrayList<>();
         for (String p : patterns) {
             if (p != null && !p.isBlank()) {
-                cleaned.add(p.trim().toLowerCase(Locale.ROOT));
+                String norm = p.trim().toLowerCase(Locale.ROOT);
+                if (norm.indexOf('*') >= 0) {
+                    wildcards.add(norm);
+                } else {
+                    exact.add(norm);
+                }
             }
         }
-        this.patterns = List.copyOf(cleaned);
+        this.exactPatterns = Set.copyOf(exact);
+        this.wildcardPatterns = List.copyOf(wildcards);
         this.blocking = blocking;
     }
 
@@ -102,32 +116,67 @@ public final class PiiColumnAccessRule implements SqlRule {
     public RuleResult detect(RuleContext context) {
         SchemaMetadata schema = context.schemaMetadata();
         boolean hasSchema = schema != null && schema != SchemaMetadata.EMPTY;
-        if (patterns.isEmpty() && !hasSchema) {
+        if (exactPatterns.isEmpty() && wildcardPatterns.isEmpty() && !hasSchema && !blocking) {
             return RuleResult.pass();
         }
         for (StatementInfo statement : context.info().statements()) {
+            // Resolve each table's metadata at most once per statement (O(T) instead of O(C * T)).
+            Map<String, TableMetadata> resolvedTables = null;
+            boolean anyTaggedColumn = false;
+            if (hasSchema && !statement.tables().isEmpty()) {
+                resolvedTables = new HashMap<>(statement.tables().size() * 2);
+                for (String tableName : statement.tables()) {
+                    Optional<TableMetadata> metaOpt = schema.findTable(tableName);
+                    if (metaOpt.isPresent()) {
+                        TableMetadata tm = metaOpt.get();
+                        resolvedTables.put(tableName, tm);
+                        if (!anyTaggedColumn) {
+                            for (ColumnMetadata cm : tm.columns().values()) {
+                                if (cm.hasSemanticTag(SEMANTIC_TAG)) {
+                                    anyTaggedColumn = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             for (ColumnRef ref : statement.columns()) {
-                String col = stripQuotes(ref.column()).toLowerCase(Locale.ROOT);
-                if (matchesAny(col) || isTaggedPii(ref, col, statement, schema, hasSchema)) {
+                String col = TableColumnAllowlistRule.normalizeIdentifier(ref.column());
+                if (matchesAny(col) || (anyTaggedColumn && isTaggedPii(ref, col, resolvedTables, schema))) {
                     return reportOrBlock(
                             "statement accesses sensitive PII column: " + truncate(col),
                             "Remove the PII column from the query, mask it, or use an audited PII-approved path");
                 }
             }
-            if (statement.selectsAllColumns() && hasSchema) {
-                for (String tableName : statement.tables()) {
-                    Optional<TableMetadata> metaOpt = schema.findTable(tableName);
-                    if (metaOpt.isEmpty()) {
-                        continue;
-                    }
-                    for (ColumnMetadata colMeta : metaOpt.get().columns().values()) {
-                        if (matchesAny(colMeta.name()) || colMeta.hasSemanticTag(SEMANTIC_TAG)) {
-                            return reportOrBlock(
-                                    "SELECT * on table '" + truncate(metaOpt.get().tableName())
-                                            + "' exposes sensitive PII column: " + truncate(colMeta.name()),
-                                    "Replace SELECT * with an explicit list of non-PII columns");
+
+            if (statement.selectsAllColumns()) {
+                if (resolvedTables != null) {
+                    for (String tableName : statement.tables()) {
+                        TableMetadata tm = resolvedTables.get(tableName);
+                        if (tm == null) {
+                            if (blocking) {
+                                return reportOrBlock(
+                                        "wildcard/whole-row query on table '" + truncate(tableName)
+                                                + "' blocked fail-closed because schema metadata is unavailable",
+                                        "Replace SELECT */RETURNING * with an explicit list of non-PII columns");
+                            }
+                            continue;
+                        }
+                        for (ColumnMetadata colMeta : tm.columns().values()) {
+                            if (matchesAny(colMeta.name()) || colMeta.hasSemanticTag(SEMANTIC_TAG)) {
+                                return reportOrBlock(
+                                        "SELECT * on table '" + truncate(tm.tableName())
+                                                + "' exposes sensitive PII column: " + truncate(colMeta.name()),
+                                        "Replace SELECT * with an explicit list of non-PII columns");
+                            }
                         }
                     }
+                } else if (blocking && !statement.tables().isEmpty()) {
+                    return reportOrBlock(
+                            "wildcard/whole-row projection blocked fail-closed under strict PII guard without schema metadata",
+                            "Replace SELECT */RETURNING * with an explicit list of non-PII columns");
                 }
             }
         }
@@ -137,24 +186,22 @@ public final class PiiColumnAccessRule implements SqlRule {
     private static boolean isTaggedPii(
             ColumnRef ref,
             String colName,
-            StatementInfo statement,
-            SchemaMetadata schema,
-            boolean hasSchema) {
-        if (!hasSchema) {
-            return false;
-        }
+            Map<String, TableMetadata> resolvedTables,
+            SchemaMetadata schema) {
         if (ref.table() != null) {
-            Optional<TableMetadata> meta = schema.findTable(ref.table());
-            if (meta.isPresent()) {
-                ColumnMetadata cm = meta.get().columns().get(colName);
+            TableMetadata tm = resolvedTables != null ? resolvedTables.get(ref.table()) : null;
+            if (tm == null) {
+                tm = schema.findTable(ref.table()).orElse(null);
+            }
+            if (tm != null) {
+                ColumnMetadata cm = tm.columns().get(colName);
                 return cm != null && cm.hasSemanticTag(SEMANTIC_TAG);
             }
             return false;
         }
-        for (String tableName : statement.tables()) {
-            Optional<TableMetadata> meta = schema.findTable(tableName);
-            if (meta.isPresent()) {
-                ColumnMetadata cm = meta.get().columns().get(colName);
+        if (resolvedTables != null) {
+            for (TableMetadata tm : resolvedTables.values()) {
+                ColumnMetadata cm = tm.columns().get(colName);
                 if (cm != null && cm.hasSemanticTag(SEMANTIC_TAG)) {
                     return true;
                 }
@@ -170,7 +217,10 @@ public final class PiiColumnAccessRule implements SqlRule {
     }
 
     private boolean matchesAny(String column) {
-        for (String pattern : patterns) {
+        if (exactPatterns.contains(column)) {
+            return true;
+        }
+        for (String pattern : wildcardPatterns) {
             if (globMatches(pattern, column)) {
                 return true;
             }
@@ -204,14 +254,6 @@ public final class PiiColumnAccessRule implements SqlRule {
             p++;
         }
         return p == pattern.length();
-    }
-
-    private static String stripQuotes(String raw) {
-        String s = raw.trim();
-        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
-            return s.substring(1, s.length() - 1).replace("\"\"", "\"");
-        }
-        return s;
     }
 
     private static String truncate(String s) {

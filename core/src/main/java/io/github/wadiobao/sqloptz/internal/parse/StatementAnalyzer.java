@@ -16,6 +16,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -29,9 +30,11 @@ import net.sf.jsqlparser.expression.DoubleValue;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.ExtractExpression;
 import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.JdbcNamedParameter;
 import net.sf.jsqlparser.expression.JdbcParameter;
 import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.NotExpression;
+import net.sf.jsqlparser.expression.NullValue;
 import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeValue;
 import net.sf.jsqlparser.expression.TimestampValue;
@@ -53,6 +56,7 @@ import net.sf.jsqlparser.expression.operators.relational.NotEqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
+import net.sf.jsqlparser.statement.ReturningClause;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.StatementFeatures;
 import net.sf.jsqlparser.statement.StmtFeature;
@@ -75,6 +79,8 @@ import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import net.sf.jsqlparser.statement.select.SelectItem;
 import net.sf.jsqlparser.statement.select.SetOperationList;
+import net.sf.jsqlparser.statement.select.TableStatement;
+import net.sf.jsqlparser.statement.select.Values;
 import net.sf.jsqlparser.statement.select.WithItem;
 import net.sf.jsqlparser.statement.truncate.Truncate;
 import net.sf.jsqlparser.statement.update.Update;
@@ -82,6 +88,11 @@ import net.sf.jsqlparser.statement.update.UpdateSet;
 import net.sf.jsqlparser.util.TablesNamesFinder;
 
 final class StatementAnalyzer {
+
+    private static final StatementInfo UNKNOWN_STATEMENT = new StatementInfo(
+            StatementKind.UNKNOWN, Set.of(), Set.of(), Set.of(), Set.of(),
+            false, false, false, false, Set.of(), false, null, Set.of(),
+            Effects.UNKNOWN);
 
     private final Predicate<String> pure;
 
@@ -92,7 +103,7 @@ final class StatementAnalyzer {
     StatementInfo analyze(Statement s) {
         StatementKind kind = kindOf(s);
         if (kind == StatementKind.UNKNOWN) {
-            return unknownStatement();
+            return UNKNOWN_STATEMENT;
         }
 
         boolean hasWhere = false;
@@ -100,6 +111,8 @@ final class StatementAnalyzer {
         if (s instanceof PlainSelect ps) {
             hasWhere = ps.getWhere() != null;
             hasLimit = ps.getLimit() != null || ps.getFetch() != null;
+        } else if (s instanceof Select sel) {
+            hasLimit = sel.getLimit() != null || sel.getFetch() != null;
         } else if (s instanceof Update u) {
             hasWhere = u.getWhere() != null;
         } else if (s instanceof Delete d) {
@@ -110,7 +123,7 @@ final class StatementAnalyzer {
         if (metrics == null) {
             // Fail-closed: if AST inspection failed, mark statement as UNKNOWN so enforcing
             // GUARD rules block rather than letting an uninspected statement through.
-            return unknownStatement();
+            return UNKNOWN_STATEMENT;
         }
 
         return new StatementInfo(
@@ -135,13 +148,6 @@ final class StatementAnalyzer {
                 metrics.orderByColumns,
                 metrics.queryScopes,
                 metrics.complexity);
-    }
-
-    private static StatementInfo unknownStatement() {
-        return new StatementInfo(
-                StatementKind.UNKNOWN, Set.of(), Set.of(), Set.of(), Set.of(),
-                false, false, false, false, Set.of(), false, null, Set.of(),
-                Effects.UNKNOWN);
     }
 
     /**
@@ -194,7 +200,7 @@ final class StatementAnalyzer {
 
     private Metrics inspect(Statement s) {
         try {
-            StatementMetricsVisitor visitor = new StatementMetricsVisitor();
+            StatementMetricsVisitor visitor = new StatementMetricsVisitor(s);
             Set<String> tables = visitor.getTables(s);
             return visitor.toMetrics(tables);
         } catch (RuntimeException | StackOverflowError e) {
@@ -236,7 +242,17 @@ final class StatementAnalyzer {
                 "bool_and", "bool_or", "bit_and", "bit_or",
                 "every", "xmlagg", "percentile_cont", "percentile_disc");
 
-        private final Set<String> cteNames = new HashSet<>();
+        /** Set-returning or memory-amplifying functions unsafe for untrusted AI/BI sandboxes. */
+        private static final Set<String> AMPLIFYING_FUNCTIONS = Set.of(
+                "generate_series", "unnest", "repeat", "lpad", "rpad");
+
+        /** PostgreSQL whole-row composite serialization functions (e.g. row_to_json(u)). */
+        private static final Set<String> WHOLE_ROW_FUNCTIONS = Set.of(
+                "row_to_json", "to_json", "to_jsonb", "hstore");
+
+        private static final String AMBIGUOUS_KEY = "<AMBIGUOUS>";
+
+        private final Statement rootStatement;
         private final Set<String> modifiedTables = new HashSet<>();
         private final Deque<Scope> scopes = new ArrayDeque<>();
         private final Set<ColumnRef> resolvedColumns = new HashSet<>();
@@ -255,8 +271,12 @@ final class StatementAnalyzer {
         private boolean hasRecursiveCte;
         private Long maxLimit;
         private boolean hasParameterizedLimit;
+        private Long outerLimit;
+        private boolean outerHasParameterizedLimit;
+        private boolean hasUnboundedOrDynamicLimit;
         private boolean hasRowLock;
         private boolean hasNowaitOrSkipLocked;
+        private boolean hasAmplifyingFunction;
         private boolean selectsAllColumns;
         private boolean hasLeadingWildcardLike;
         private boolean hasUnsafeWrite;
@@ -264,8 +284,12 @@ final class StatementAnalyzer {
         private int maxInListSize;
         private Long maxOffset;
 
-        private StatementMetricsVisitor() {
+        private StatementMetricsVisitor(Statement rootStatement) {
+            this.rootStatement = rootStatement;
             scopes.push(new Scope(null));
+            if (rootStatement instanceof Select sel) {
+                recordOuterLimitAndFetch(sel.getLimit(), sel.getFetch());
+            }
         }
 
         private record RawColumn(String qualifier, String column) {
@@ -291,14 +315,20 @@ final class StatementAnalyzer {
 
         private static final class Scope {
             final StatementKind kind;
+            final Set<String> cteNames = new HashSet<>();
             final Map<String, String> aliasToTable = new HashMap<>();
+            final Map<String, String> aliasToInstanceKey = new HashMap<>();
+            final Set<String> explicitAliases = new HashSet<>();
             final Set<String> directTables = new HashSet<>();
+            final Map<String, String> tableInstances = new LinkedHashMap<>();
             final List<RawColumn> rawColumns = new ArrayList<>();
             final List<RawColumn> rawFilterColumns = new ArrayList<>();
             final List<RawColumn> rawConjunctiveEqualityColumns = new ArrayList<>();
             final List<RawColumn> rawConjunctiveFilterColumns = new ArrayList<>();
             final List<RawJoinEquality> innerJoinEqualities = new ArrayList<>();
             final Set<String> insertTargetColumns = new HashSet<>();
+            final Set<String> insertNullColumns = new HashSet<>();
+            final Set<String> projectedBareNames = new HashSet<>();
             boolean hasExplicitInsertColumns;
             boolean hasOuterJoin;
             final List<RawComparison> rawComparisons = new ArrayList<>();
@@ -306,6 +336,68 @@ final class StatementAnalyzer {
 
             Scope(StatementKind kind) {
                 this.kind = kind;
+            }
+        }
+
+        private boolean isCteInScope(String normalizedName) {
+            for (Scope s : scopes) {
+                if (s.cteNames.contains(normalizedName)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void registerTableInScope(Scope scope, Table table, boolean isDmlTarget) {
+            if (table == null) {
+                return;
+            }
+            String fullName = table.getFullyQualifiedName();
+            if (fullName == null || fullName.isBlank()) {
+                return;
+            }
+            boolean hasExplicitSchema = table.getSchemaName() != null && !table.getSchemaName().isBlank();
+            String normalizedName = normalize(fullName);
+            // DML targets (UPDATE/DELETE/INSERT) can never reference CTEs in PostgreSQL.
+            // Real tables with explicit schema also shadow any CTE of the same bare name.
+            if (!isDmlTarget && !hasExplicitSchema && isCteInScope(normalizedName)) {
+                return;
+            }
+            scope.directTables.add(fullName);
+            String alias = (table.getAlias() != null && table.getAlias().getName() != null
+                    && !table.getAlias().getName().isBlank())
+                    ? normalize(table.getAlias().getName())
+                    : null;
+            String instanceKey = alias != null ? alias : normalizedName;
+            // Disambiguate rare duplicate unaliased occurrences in the same scope
+            if (scope.tableInstances.containsKey(instanceKey) && !isDmlTarget) {
+                // Only skip if identical object re-visited by TablesNamesFinder
+                String existing = scope.tableInstances.get(instanceKey);
+                if (!existing.equals(fullName)) {
+                    instanceKey = instanceKey + "#" + (scope.tableInstances.size() + 1);
+                }
+            }
+            scope.tableInstances.put(instanceKey, fullName);
+            registerInstanceLookup(scope, instanceKey, instanceKey);
+            if (alias != null) {
+                scope.explicitAliases.add(alias);
+                scope.aliasToTable.put(alias, fullName);
+            } else {
+                scope.aliasToTable.put(normalizedName, fullName);
+                if (hasExplicitSchema && table.getName() != null && !table.getName().isBlank()) {
+                    String bareName = normalize(table.getName());
+                    scope.aliasToTable.putIfAbsent(bareName, fullName);
+                    registerInstanceLookup(scope, bareName, instanceKey);
+                }
+            }
+        }
+
+        private static void registerInstanceLookup(Scope scope, String key, String instanceKey) {
+            String prev = scope.aliasToInstanceKey.get(key);
+            if (prev == null) {
+                scope.aliasToInstanceKey.put(key, instanceKey);
+            } else if (!prev.equals(instanceKey)) {
+                scope.aliasToInstanceKey.put(key, AMBIGUOUS_KEY);
             }
         }
 
@@ -318,29 +410,63 @@ final class StatementAnalyzer {
                 hasRecursiveCte = true;
             }
             if (withItem.getAliasName() != null) {
-                cteNames.add(normalize(withItem.getAliasName()));
+                scopes.peek().cteNames.add(normalize(withItem.getAliasName()));
             }
             return super.visit(withItem, context);
         }
 
         @Override
-        public <S> Void visit(Table table, S context) {
-            String fullName = table.getFullyQualifiedName();
-            if (fullName != null && !fullName.isBlank()) {
-                boolean hasExplicitSchema = table.getSchemaName() != null && !table.getSchemaName().isBlank();
-                String normalizedName = normalize(fullName);
-                // Register real table aliases even when they shadow a CTE name (PostgreSQL resolves
-                // FROM real_table AS u or FROM public.users before CTEs of the same name).
-                if (hasExplicitSchema || !cteNames.contains(normalizedName)) {
-                    scopes.peek().directTables.add(fullName);
-                    if (table.getAlias() != null && table.getAlias().getName() != null) {
-                        scopes.peek().aliasToTable.put(normalize(table.getAlias().getName()), fullName);
-                    } else if (hasExplicitSchema && table.getName() != null && !table.getName().isBlank()) {
-                        scopes.peek().aliasToTable.put(normalize(table.getName()), fullName);
+        public <S> Void visit(Function function, S context) {
+            if (function.getName() != null) {
+                String lower = function.getName().toLowerCase(Locale.ROOT);
+                if (AMPLIFYING_FUNCTIONS.contains(lower)) {
+                    hasAmplifyingFunction = true;
+                }
+                if (WHOLE_ROW_FUNCTIONS.contains(lower) && function.getParameters() != null) {
+                    for (Object arg : function.getParameters()) {
+                        if (arg instanceof Column col && col.getTable() == null && col.getColumnName() != null) {
+                            scopes.peek().projectedBareNames.add(normalize(col.getColumnName()));
+                        }
                     }
                 }
             }
+            return super.visit(function, context);
+        }
+
+        @Override
+        public <S> Void visit(Table table, S context) {
+            registerTableInScope(scopes.peek(), table, false);
             return super.visit(table, context);
+        }
+
+        @Override
+        public <S> Void visit(TableStatement tableStatement, S context) {
+            selectsAllColumns = true;
+            Scope scope = new Scope(StatementKind.SELECT);
+            scopes.push(scope);
+            try {
+                if (tableStatement.getTable() != null) {
+                    registerTableInScope(scope, tableStatement.getTable(), false);
+                }
+                return super.visit(tableStatement, context);
+            } finally {
+                resolveAndPopScope();
+            }
+        }
+
+        @Override
+        public <S> Void visit(ParenthesedSelect parenthesedSelect, S context) {
+            recordOffset(parenthesedSelect.getOffset());
+            recordLimitOffset(parenthesedSelect.getLimit());
+            recordLimitRowCount(parenthesedSelect.getLimit());
+            recordFetchRowCount(parenthesedSelect.getFetch());
+            if (parenthesedSelect.getForMode() != null || parenthesedSelect.getForUpdate() != null) {
+                hasRowLock = true;
+                if (parenthesedSelect.isNoWait() || parenthesedSelect.isSkipLocked()) {
+                    hasNowaitOrSkipLocked = true;
+                }
+            }
+            return super.visit(parenthesedSelect, context);
         }
 
         @Override
@@ -357,16 +483,6 @@ final class StatementAnalyzer {
             if (plainSelect.getIntoTables() != null) {
                 for (Table t : plainSelect.getIntoTables()) {
                     recordModifiedTable(t);
-                }
-            }
-            if (plainSelect.getSelectItems() != null) {
-                for (SelectItem<?> item : plainSelect.getSelectItems()) {
-                    if (item != null && item.getExpression() instanceof AllColumns) {
-                        selectsAllColumns = true;
-                    }
-                    if (selectDepth == 0 && item != null && containsAggregate(item.getExpression())) {
-                        hasAggregateOrGroupBy = true;
-                    }
                 }
             }
             if (selectDepth == 0) {
@@ -392,6 +508,23 @@ final class StatementAnalyzer {
             Scope scope = new Scope(StatementKind.SELECT);
             scopes.push(scope);
             try {
+                if (plainSelect.getSelectItems() != null) {
+                    for (SelectItem<?> item : plainSelect.getSelectItems()) {
+                        if (item == null) {
+                            continue;
+                        }
+                        Expression expr = item.getExpression();
+                        if (expr instanceof AllColumns) {
+                            selectsAllColumns = true;
+                        } else if (expr instanceof Column col && col.getTable() == null
+                                && col.getColumnName() != null) {
+                            scope.projectedBareNames.add(normalize(col.getColumnName()));
+                        }
+                        if (selectDepth == 1 && containsAggregate(expr)) {
+                            hasAggregateOrGroupBy = true;
+                        }
+                    }
+                }
                 if (plainSelect.getWhere() != null) {
                     collectPredicateFunctions(plainSelect.getWhere(), true);
                 }
@@ -409,6 +542,9 @@ final class StatementAnalyzer {
                         }
                         if (hasOn) {
                             for (Expression onExpr : join.getOnExpressions()) {
+                                if (isAlwaysTrue(onExpr)) {
+                                    hasCartesianJoin = true;
+                                }
                                 collectPredicateFunctions(onExpr, false);
                                 if (!isOuter) {
                                     collectInnerJoinEqualities(onExpr, scope);
@@ -430,13 +566,30 @@ final class StatementAnalyzer {
             recordLimitOffset(setOpList.getLimit());
             recordLimitRowCount(setOpList.getLimit());
             recordFetchRowCount(setOpList.getFetch());
+            if (setOpList.getForMode() != null || setOpList.getForUpdate() != null) {
+                hasRowLock = true;
+                if (setOpList.isNoWait() || setOpList.isSkipLocked()) {
+                    hasNowaitOrSkipLocked = true;
+                }
+            }
             return super.visit(setOpList, context);
+        }
+
+        private void inspectReturningClause(ReturningClause returningClause) {
+            if (returningClause == null) {
+                return;
+            }
+            for (SelectItem<?> item : returningClause) {
+                if (item != null && item.getExpression() instanceof AllColumns) {
+                    selectsAllColumns = true;
+                }
+            }
         }
 
         @Override
         public <S> Void visit(Insert insert, S context) {
             // PostgreSQL ON CONFLICT DO UPDATE (and MySQL ON DUPLICATE KEY UPDATE) mutates existing rows
-            // and must be recorded in modifiedTables so GUARD_LEDGER_APPEND_ONLY blocks ledger overwrites.
+            // and must be recorded in modifiedTables so GUARD_LEDGER_APPEND_ONLY and tenant guards block overwrites.
             boolean mutatesExistingRows =
                     (insert.getConflictAction() != null
                             && insert.getConflictAction().getConflictActionType() == ConflictActionType.DO_UPDATE)
@@ -445,20 +598,29 @@ final class StatementAnalyzer {
             if (mutatesExistingRows) {
                 recordModifiedTable(insert.getTable());
             }
+            inspectReturningClause(insert.getReturningClause());
             Scope scope = new Scope(StatementKind.INSERT);
             scopes.push(scope);
             try {
+                // DML target is always a base table, never a CTE.
+                registerTableInScope(scope, insert.getTable(), true);
                 if (insert.getColumns() != null && !insert.getColumns().isEmpty()) {
                     scope.hasExplicitInsertColumns = true;
                     String tableName = insert.getTable() != null ? insert.getTable().getFullyQualifiedName() : null;
+                    List<String> orderedCols = new ArrayList<>(insert.getColumns().size());
                     for (Column col : insert.getColumns()) {
                         if (col != null && col.getColumnName() != null) {
-                            scope.insertTargetColumns.add(normalize(col.getColumnName()));
+                            String normCol = normalize(col.getColumnName());
+                            orderedCols.add(normCol);
+                            scope.insertTargetColumns.add(normCol);
                             if (tableName != null) {
                                 scope.rawColumns.add(new RawColumn(tableName, col.getColumnName()));
                             }
+                        } else {
+                            orderedCols.add(null);
                         }
                     }
+                    collectInsertNullColumns(insert.getValues(), orderedCols, scope);
                 }
                 return super.visit(insert, context);
             } finally {
@@ -466,15 +628,60 @@ final class StatementAnalyzer {
             }
         }
 
+        private static void collectInsertNullColumns(Values values, List<String> orderedCols, Scope scope) {
+            if (values == null || values.getExpressions() == null || orderedCols.isEmpty()) {
+                return;
+            }
+            ExpressionList<?> exprs = values.getExpressions();
+            if (exprs.isEmpty()) {
+                return;
+            }
+            if (exprs.get(0) instanceof ParenthesedExpressionList<?>) {
+                for (Object rowObj : exprs) {
+                    if (rowObj instanceof ParenthesedExpressionList<?> row) {
+                        scanInsertRowForNulls(row, orderedCols, scope);
+                    }
+                }
+            } else {
+                scanInsertRowForNulls(exprs, orderedCols, scope);
+            }
+        }
+
+        private static void scanInsertRowForNulls(ExpressionList<?> row, List<String> orderedCols, Scope scope) {
+            int limit = Math.min(row.size(), orderedCols.size());
+            for (int i = 0; i < limit; i++) {
+                String col = orderedCols.get(i);
+                if (col == null) {
+                    continue;
+                }
+                Object val = row.get(i);
+                if (val instanceof Expression expr && isNullLiteral(expr)) {
+                    scope.insertNullColumns.add(col);
+                }
+            }
+        }
+
+        private static boolean isNullLiteral(Expression expr) {
+            Expression unwrapped = unwrapParensAndCast(expr);
+            if (unwrapped instanceof NullValue) {
+                return true;
+            }
+            return unwrapped instanceof Column c && c.getTable() == null
+                    && c.getColumnName() != null && "null".equalsIgnoreCase(c.getColumnName());
+        }
+
         @Override
         public <S> Void visit(Update update, S context) {
             recordModifiedTable(update.getTable());
+            inspectReturningClause(update.getReturningClause());
             if (update.getWhere() == null || isAlwaysTrue(update.getWhere())) {
                 hasUnsafeWrite = true;
             }
             Scope scope = new Scope(StatementKind.UPDATE);
             scopes.push(scope);
             try {
+                // DML target is always a base table, never shadowed by a CTE of the same name.
+                registerTableInScope(scope, update.getTable(), true);
                 if (update.getWhere() != null) {
                     collectPredicateFunctions(update.getWhere(), true);
                 }
@@ -504,6 +711,7 @@ final class StatementAnalyzer {
         @Override
         public <S> Void visit(Delete delete, S context) {
             recordModifiedTable(delete.getTable());
+            inspectReturningClause(delete.getReturningClause());
             if (delete.getTables() != null) {
                 for (Table t : delete.getTables()) {
                     recordModifiedTable(t);
@@ -512,8 +720,11 @@ final class StatementAnalyzer {
             if (delete.getWhere() == null || isAlwaysTrue(delete.getWhere())) {
                 hasUnsafeWrite = true;
             }
-            scopes.push(new Scope(StatementKind.DELETE));
+            Scope scope = new Scope(StatementKind.DELETE);
+            scopes.push(scope);
             try {
+                // DML target is always a base table, never shadowed by a CTE of the same name.
+                registerTableInScope(scope, delete.getTable(), true);
                 if (delete.getWhere() != null) {
                     collectPredicateFunctions(delete.getWhere(), true);
                 }
@@ -645,12 +856,14 @@ final class StatementAnalyzer {
                     String normCol = normalize(col.getColumnName());
                     RawColumn raw = new RawColumn(qual, normCol);
                     scopes.peek().rawFilterColumns.add(raw);
-                    if (topLevelConjunctive && !inExpr.isNot()) {
-                        scopes.peek().rawConjunctiveEqualityColumns.add(raw);
-                        scopes.peek().rawConjunctiveFilterColumns.add(raw);
-                    }
                     Expression rhs = inExpr.getRightExpression();
                     if (rhs instanceof ExpressionList<?> list && !(rhs instanceof ParenthesedSelect)) {
+                        if (topLevelConjunctive && !inExpr.isNot() && !list.isEmpty()) {
+                            scopes.peek().rawConjunctiveFilterColumns.add(raw);
+                            if (allBoundScalarValues(list)) {
+                                scopes.peek().rawConjunctiveEqualityColumns.add(raw);
+                            }
+                        }
                         int limit = Math.min(list.size(), MAX_IN_COMPARISONS);
                         for (int i = 0; i < limit; i++) {
                             Object item = list.get(i);
@@ -697,24 +910,29 @@ final class StatementAnalyzer {
                 }
                 if (bin instanceof ComparisonOperator) {
                     boolean eq = topLevelConjunctive && (bin instanceof EqualsTo);
-                    if (left instanceof Column col && isRegularColumn(col)) {
+                    if (left instanceof Column leftCol && isRegularColumn(leftCol)
+                            && right instanceof Column rightCol && isRegularColumn(rightCol)) {
+                        // Column-to-column equality in WHERE only propagates an already-bound value,
+                        // never originates a bound tenant constraint on its own.
+                        if (eq && !isSameColumnSelfComparison(leftCol, rightCol)) {
+                            scopes.peek().innerJoinEqualities.add(new RawJoinEquality(
+                                    new RawColumn(qualifierOf(leftCol), normalize(leftCol.getColumnName())),
+                                    new RawColumn(qualifierOf(rightCol), normalize(rightCol.getColumnName()))));
+                        }
+                    } else if (left instanceof Column col && isRegularColumn(col)) {
                         recordColumnComparison(col, right, eq);
-                        if (topLevelConjunctive && !isSameColumnSelfComparison(col, right)) {
+                        if (topLevelConjunctive && !(bin instanceof NotEqualsTo) && isBoundScalarValue(right)) {
                             RawColumn raw = new RawColumn(qualifierOf(col), normalize(col.getColumnName()));
-                            if (!(bin instanceof NotEqualsTo)) {
-                                scopes.peek().rawConjunctiveFilterColumns.add(raw);
-                            }
+                            scopes.peek().rawConjunctiveFilterColumns.add(raw);
                             if (eq) {
                                 scopes.peek().rawConjunctiveEqualityColumns.add(raw);
                             }
                         }
                     } else if (right instanceof Column col && isRegularColumn(col)) {
                         recordColumnComparison(col, left, eq);
-                        if (topLevelConjunctive && !isSameColumnSelfComparison(col, left)) {
+                        if (topLevelConjunctive && !(bin instanceof NotEqualsTo) && isBoundScalarValue(left)) {
                             RawColumn raw = new RawColumn(qualifierOf(col), normalize(col.getColumnName()));
-                            if (!(bin instanceof NotEqualsTo)) {
-                                scopes.peek().rawConjunctiveFilterColumns.add(raw);
-                            }
+                            scopes.peek().rawConjunctiveFilterColumns.add(raw);
                             if (eq) {
                                 scopes.peek().rawConjunctiveEqualityColumns.add(raw);
                             }
@@ -843,8 +1061,50 @@ final class StatementAnalyzer {
             return (q == null || q.isBlank()) ? null : q;
         }
 
+        private static Expression unwrapParensAndCast(Expression expr) {
+            Expression cur = expr;
+            int guard = 0;
+            while (cur != null && guard++ < 16) {
+                if (cur instanceof ParenthesedExpressionList<?> pel && pel.size() == 1) {
+                    cur = pel.get(0);
+                } else if (cur instanceof CastExpression cast) {
+                    cur = cast.getLeftExpression();
+                } else {
+                    break;
+                }
+            }
+            return cur;
+        }
+
+        private static boolean isBoundScalarValue(Expression expr) {
+            Expression unwrapped = unwrapParensAndCast(expr);
+            if (unwrapped == null) {
+                return false;
+            }
+            if (unwrapped instanceof JdbcParameter || unwrapped instanceof JdbcNamedParameter) {
+                return true;
+            }
+            return classifyLiteral(unwrapped) != null;
+        }
+
+        private static boolean allBoundScalarValues(ExpressionList<?> list) {
+            for (Object item : list) {
+                if (!(item instanceof Expression e) || !isBoundScalarValue(e)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private void resolveAndPopScope() {
             Scope closed = scopes.pop();
+            // Whole-row table alias reference (e.g., SELECT u FROM users u or SELECT row_to_json(u))
+            for (String bare : closed.projectedBareNames) {
+                if (closed.explicitAliases.contains(bare)) {
+                    selectsAllColumns = true;
+                    break;
+                }
+            }
             for (RawColumn raw : closed.rawColumns) {
                 if (raw.qualifier == null) {
                     resolvedColumns.add(new ColumnRef(null, raw.column));
@@ -856,7 +1116,7 @@ final class StatementAnalyzer {
                 String mapped = lookupAlias(closed, normQualifier);
                 if (mapped != null) {
                     resolvedColumns.add(new ColumnRef(mapped, raw.column));
-                } else if (!cteNames.contains(normQualifier)) {
+                } else if (!isCteInScope(normQualifier) && !closed.cteNames.contains(normQualifier)) {
                     resolvedColumns.add(new ColumnRef(raw.qualifier, raw.column));
                 }
             }
@@ -869,7 +1129,7 @@ final class StatementAnalyzer {
                 String mapped = lookupAlias(closed, normQualifier);
                 if (mapped != null) {
                     resolvedFilterColumns.add(new ColumnRef(mapped, raw.column));
-                } else if (!cteNames.contains(normQualifier)) {
+                } else if (!isCteInScope(normQualifier) && !closed.cteNames.contains(normQualifier)) {
                     resolvedFilterColumns.add(new ColumnRef(raw.qualifier, raw.column));
                 }
             }
@@ -884,7 +1144,7 @@ final class StatementAnalyzer {
                 if (mapped != null) {
                     resolvedComparisons.add(new ColumnComparisonRef(
                             mapped, raw.column, raw.paramIndex, raw.literalType, raw.equality));
-                } else if (!cteNames.contains(normQualifier)) {
+                } else if (!isCteInScope(normQualifier) && !closed.cteNames.contains(normQualifier)) {
                     resolvedComparisons.add(new ColumnComparisonRef(
                             raw.qualifier, raw.column, raw.paramIndex, raw.literalType, raw.equality));
                 }
@@ -900,83 +1160,110 @@ final class StatementAnalyzer {
                 if (mapped != null) {
                     resolvedFunctions.add(new FunctionOnColumnRef(
                             mapped, raw.column, raw.functionName, raw.normalizedExpression));
-                } else if (!cteNames.contains(normQualifier)) {
+                } else if (!isCteInScope(normQualifier) && !closed.cteNames.contains(normQualifier)) {
                     resolvedFunctions.add(new FunctionOnColumnRef(
                             raw.qualifier, raw.column, raw.functionName, raw.normalizedExpression));
                 }
             }
             if (closed.kind != null) {
-                String singleTable = closed.directTables.size() == 1
-                        ? closed.directTables.iterator().next()
+                String singleInstanceKey = closed.tableInstances.size() == 1
+                        ? closed.tableInstances.keySet().iterator().next()
                         : null;
                 Set<ColumnRef> scopeEq = new HashSet<>();
                 for (RawColumn raw : closed.rawConjunctiveEqualityColumns) {
-                    ColumnRef ref = resolveScopeColumn(closed, raw, singleTable);
+                    ColumnRef ref = resolveLocalInstanceColumn(closed, raw, singleInstanceKey);
                     if (ref != null) {
                         scopeEq.add(ref);
                     }
                 }
-                // Propagate INNER JOIN column equivalences (e.g., o.tenant_id = i.tenant_id)
-                // transitively within this scope so multi-table tenant joins work safely.
+                // O(V + E) BFS propagation across pre-resolved INNER JOIN / conjunctive col=col edges.
                 if (!closed.innerJoinEqualities.isEmpty() && !scopeEq.isEmpty()) {
-                    boolean changed = true;
-                    while (changed) {
-                        changed = false;
-                        for (RawJoinEquality eq : closed.innerJoinEqualities) {
-                            ColumnRef l = resolveScopeColumn(closed, eq.left, singleTable);
-                            ColumnRef r = resolveScopeColumn(closed, eq.right, singleTable);
-                            if (l != null && r != null && l.column().equals(r.column())) {
-                                if (scopeEq.contains(l) && scopeEq.add(r)) {
-                                    changed = true;
-                                } else if (scopeEq.contains(r) && scopeEq.add(l)) {
-                                    changed = true;
+                    Map<ColumnRef, List<ColumnRef>> adj = new HashMap<>();
+                    for (RawJoinEquality eq : closed.innerJoinEqualities) {
+                        ColumnRef l = resolveLocalInstanceColumn(closed, eq.left, singleInstanceKey);
+                        ColumnRef r = resolveLocalInstanceColumn(closed, eq.right, singleInstanceKey);
+                        if (l != null && r != null && !l.equals(r) && l.column().equals(r.column())) {
+                            adj.computeIfAbsent(l, k -> new ArrayList<>(2)).add(r);
+                            adj.computeIfAbsent(r, k -> new ArrayList<>(2)).add(l);
+                        }
+                    }
+                    if (!adj.isEmpty()) {
+                        Deque<ColumnRef> queue = new ArrayDeque<>(scopeEq);
+                        while (!queue.isEmpty()) {
+                            ColumnRef cur = queue.poll();
+                            List<ColumnRef> neighbors = adj.get(cur);
+                            if (neighbors != null) {
+                                for (ColumnRef next : neighbors) {
+                                    if (scopeEq.add(next)) {
+                                        queue.add(next);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                Set<ColumnRef> scopeFilter = new HashSet<>(scopeEq);
-                for (RawColumn raw : closed.rawConjunctiveFilterColumns) {
-                    ColumnRef ref = resolveScopeColumn(closed, raw, singleTable);
-                    if (ref != null) {
-                        scopeFilter.add(ref);
+                Set<ColumnRef> immutableEq = scopeEq.isEmpty() ? Set.of() : Set.copyOf(scopeEq);
+                Set<ColumnRef> immutableFilter = immutableEq;
+                if (!closed.rawConjunctiveFilterColumns.isEmpty()) {
+                    Set<ColumnRef> extra = null;
+                    for (RawColumn raw : closed.rawConjunctiveFilterColumns) {
+                        ColumnRef ref = resolveLocalInstanceColumn(closed, raw, singleInstanceKey);
+                        if (ref != null && !immutableEq.contains(ref)) {
+                            if (extra == null) {
+                                extra = new HashSet<>(immutableEq);
+                            }
+                            extra.add(ref);
+                        }
+                    }
+                    if (extra != null) {
+                        immutableFilter = Set.copyOf(extra);
                     }
                 }
                 collectedScopes.add(new QueryScopeInfo(
                         closed.kind,
                         closed.directTables,
-                        scopeEq,
-                        scopeFilter,
+                        closed.tableInstances,
+                        immutableEq,
+                        immutableFilter,
                         closed.insertTargetColumns,
+                        closed.insertNullColumns,
                         closed.hasExplicitInsertColumns,
                         closed.hasOuterJoin));
             }
         }
 
-        private ColumnRef resolveScopeColumn(Scope closed, RawColumn raw, String singleTable) {
+        /**
+         * Resolves a predicate column strictly against {@code closed}'s OWN table instances —
+         * NEVER inheriting aliases from enclosing outer scopes (prevents correlated outer-alias
+         * bypasses like {@code EXISTS (SELECT 1 FROM orders o2 WHERE o.tenant_id = ?)}).
+         */
+        private static ColumnRef resolveLocalInstanceColumn(
+                Scope closed, RawColumn raw, String singleInstanceKey) {
             if (raw.qualifier == null) {
-                return new ColumnRef(singleTable, raw.column);
+                return singleInstanceKey != null ? new ColumnRef(singleInstanceKey, raw.column) : null;
             }
             String normQualifier = normalize(raw.qualifier);
-            String mapped = lookupAlias(closed, normQualifier);
-            if (mapped != null) {
-                return new ColumnRef(mapped, raw.column);
-            }
-            if (!cteNames.contains(normQualifier)) {
-                return new ColumnRef(raw.qualifier, raw.column);
+            String instanceKey = closed.aliasToInstanceKey.get(normQualifier);
+            if (instanceKey != null && !AMBIGUOUS_KEY.equals(instanceKey)) {
+                return new ColumnRef(instanceKey, raw.column);
             }
             return null;
         }
 
         private static boolean isSameColumnSelfComparison(Column col, Expression other) {
-            if (other instanceof Column otherCol && isRegularColumn(otherCol)) {
+            Expression unwrapped = unwrapParensAndCast(other);
+            if (unwrapped instanceof Column otherCol && isRegularColumn(otherCol)) {
                 String q1 = qualifierOf(col);
                 String q2 = qualifierOf(otherCol);
                 String c1 = normalize(col.getColumnName());
                 String c2 = normalize(otherCol.getColumnName());
-                return c1.equals(c2) && Objects.equals(
-                        q1 == null ? null : normalize(q1),
-                        q2 == null ? null : normalize(q2));
+                if (!c1.equals(c2)) {
+                    return false;
+                }
+                if (q1 == null || q2 == null) {
+                    return true;
+                }
+                return normalize(q1).equals(normalize(q2));
             }
             return false;
         }
@@ -1008,8 +1295,71 @@ final class StatementAnalyzer {
             }
         }
 
+        private void recordOuterLimitAndFetch(Limit limit, Fetch fetch) {
+            if (limit != null) {
+                if (isUnboundedLimit(limit)) {
+                    hasUnboundedOrDynamicLimit = true;
+                } else {
+                    Expression rowCount = limit.getRowCount();
+                    if (rowCount instanceof LongValue lv) {
+                        outerLimit = lv.getValue();
+                    } else if (rowCount instanceof JdbcParameter || rowCount instanceof JdbcNamedParameter) {
+                        outerHasParameterizedLimit = true;
+                    } else if (rowCount != null) {
+                        hasUnboundedOrDynamicLimit = true;
+                    }
+                }
+            }
+            if (fetch != null) {
+                if (isUnboundedFetch(fetch)) {
+                    hasUnboundedOrDynamicLimit = true;
+                } else if (fetch.getFetchJdbcParameter() != null) {
+                    outerHasParameterizedLimit = true;
+                } else if (fetch.getExpression() != null) {
+                    Expression expr = fetch.getExpression();
+                    if (expr instanceof LongValue lv) {
+                        outerLimit = lv.getValue();
+                    } else if (expr instanceof JdbcParameter || expr instanceof JdbcNamedParameter) {
+                        outerHasParameterizedLimit = true;
+                    } else {
+                        hasUnboundedOrDynamicLimit = true;
+                    }
+                } else if (fetch.getRowCount() > 0) {
+                    outerLimit = fetch.getRowCount();
+                }
+            }
+        }
+
+        private static boolean isUnboundedLimit(Limit limit) {
+            return limit.isLimitAll()
+                    || limit.isLimitNull()
+                    || (limit.getPercentUnit() != null && !limit.getPercentUnit().isBlank());
+        }
+
+        private static boolean isUnboundedFetch(Fetch fetch) {
+            String raw = fetch.toString().toUpperCase(Locale.ROOT);
+            if (raw.contains("TIES") || raw.contains("PERCENT")) {
+                return true;
+            }
+            if (fetch.getFetchParameters() != null) {
+                for (String p : fetch.getFetchParameters()) {
+                    if (p != null) {
+                        String up = p.toUpperCase(Locale.ROOT);
+                        if (up.contains("PERCENT") || up.contains("TIES")) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
         private void recordLimitRowCount(Limit limit) {
             if (limit == null) {
+                return;
+            }
+            if (isUnboundedLimit(limit)) {
+                hasUnboundedOrDynamicLimit = true;
                 return;
             }
             recordLimitExpression(limit.getRowCount());
@@ -1017,6 +1367,10 @@ final class StatementAnalyzer {
 
         private void recordFetchRowCount(Fetch fetch) {
             if (fetch == null) {
+                return;
+            }
+            if (isUnboundedFetch(fetch)) {
+                hasUnboundedOrDynamicLimit = true;
                 return;
             }
             if (fetch.getFetchJdbcParameter() != null) {
@@ -1038,8 +1392,10 @@ final class StatementAnalyzer {
                 if (maxLimit == null || value > maxLimit) {
                     maxLimit = value;
                 }
-            } else if (expr instanceof JdbcParameter) {
+            } else if (expr instanceof JdbcParameter || expr instanceof JdbcNamedParameter) {
                 hasParameterizedLimit = true;
+            } else if (expr != null) {
+                hasUnboundedOrDynamicLimit = true;
             }
         }
 
@@ -1241,6 +1597,20 @@ final class StatementAnalyzer {
             while (!scopes.isEmpty()) {
                 resolveAndPopScope();
             }
+            QueryComplexity complexity = new QueryComplexity(
+                    maxLimit,
+                    hasParameterizedLimit,
+                    outerLimit,
+                    outerHasParameterizedLimit,
+                    hasUnboundedOrDynamicLimit,
+                    joinCount,
+                    hasCartesianJoin,
+                    maxSubqueryDepth,
+                    visitedWithItems.size(),
+                    hasRecursiveCte,
+                    hasRowLock,
+                    hasNowaitOrSkipLocked,
+                    hasAmplifyingFunction);
             return new Metrics(
                     tables,
                     modifiedTables,
@@ -1258,16 +1628,7 @@ final class StatementAnalyzer {
                     maxInListSize,
                     orderByColumns,
                     collectedScopes,
-                    new QueryComplexity(
-                            maxLimit,
-                            hasParameterizedLimit,
-                            joinCount,
-                            hasCartesianJoin,
-                            maxSubqueryDepth,
-                            visitedWithItems.size(),
-                            hasRecursiveCte,
-                            hasRowLock,
-                            hasNowaitOrSkipLocked));
+                    complexity.isEmpty() ? QueryComplexity.EMPTY : complexity);
         }
 
         private static String normalize(String identifier) {

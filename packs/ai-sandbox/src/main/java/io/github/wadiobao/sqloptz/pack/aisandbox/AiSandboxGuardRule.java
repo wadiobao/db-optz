@@ -8,21 +8,25 @@ import io.github.wadiobao.sqloptz.api.SqlRule;
 import io.github.wadiobao.sqloptz.api.StatementInfo;
 import io.github.wadiobao.sqloptz.api.StatementKind;
 import io.github.wadiobao.sqloptz.rule.guard.TableColumnAllowlistRule;
-import java.util.Locale;
 
 /**
  * Fail-closed sandbox guard for LLM-generated (Text-to-SQL) and untrusted BI queries.
  *
- * <p>Enforces three hard boundaries in one rule:
+ * <p>Enforces four hard boundaries in one rule:
  * <ol>
- *   <li><b>Strict read-only:</b> blocks all mutations, DDL, session/transaction changes, opaque
- *       statements, and any function outside {@code ParserConfig.pureFunctions()} (such as
+ *   <li><b>Strict read-only:</b> blocks all mutations, DDL, session/transaction changes, row locks,
+ *       opaque statements, and any function outside {@code ParserConfig.pureFunctions()} (such as
  *       {@code pg_sleep}, {@code pg_read_file}, {@code dblink}, {@code lo_import}).</li>
- *   <li><b>System catalog protection:</b> optionally blocks reads from {@code pg_catalog.*},
- *       {@code information_schema.*}, and {@code pg_*} system tables to prevent schema/role
- *       exfiltration.</li>
- *   <li><b>Mandatory bounded row cap:</b> requires {@code LIMIT <= maxRows} (or {@code FETCH FIRST})
- *       on {@code SELECT} queries so an LLM cannot stream an entire table or pass {@code LIMIT 999999999}.</li>
+ *   <li><b>DoS function blocking:</b> blocks set-returning / memory-amplifying functions
+ *       ({@code generate_series}, {@code unnest}, {@code repeat}, {@code lpad}, {@code rpad}) by
+ *       default so LLMs cannot spin CPU or exhaust heap under {@code LIMIT 1}.</li>
+ *   <li><b>System catalog protection:</b> blocks reads from {@code pg_catalog.*},
+ *       {@code information_schema.*}, {@code pg_temp.*}, {@code pg_toast.*}, 3-part
+ *       {@code <db>.information_schema.*}, and {@code pg_*} tables.</li>
+ *   <li><b>Mandatory outer bounded row cap:</b> requires the <em>outermost</em> {@code SELECT} to
+ *       have a static literal {@code LIMIT <= maxRows} (rejecting {@code LIMIT ALL},
+ *       {@code LIMIT NULL}, {@code FETCH ... WITH TIES}, {@code FETCH ... PERCENT}, dynamic
+ *       expressions, and subquery-only limits).</li>
  * </ol>
  *
  * @since 0.4.0
@@ -35,12 +39,22 @@ public final class AiSandboxGuardRule implements SqlRule {
     private final boolean requireLimit;
     private final boolean allowParameterizedLimit;
     private final boolean forbidSystemCatalogs;
+    private final boolean forbidAmplifyingFunctions;
 
     public AiSandboxGuardRule(
             long maxRows,
             boolean requireLimit,
             boolean allowParameterizedLimit,
             boolean forbidSystemCatalogs) {
+        this(maxRows, requireLimit, allowParameterizedLimit, forbidSystemCatalogs, true);
+    }
+
+    public AiSandboxGuardRule(
+            long maxRows,
+            boolean requireLimit,
+            boolean allowParameterizedLimit,
+            boolean forbidSystemCatalogs,
+            boolean forbidAmplifyingFunctions) {
         if (maxRows <= 0) {
             throw new IllegalArgumentException("maxRows must be positive");
         }
@@ -48,10 +62,11 @@ public final class AiSandboxGuardRule implements SqlRule {
         this.requireLimit = requireLimit;
         this.allowParameterizedLimit = allowParameterizedLimit;
         this.forbidSystemCatalogs = forbidSystemCatalogs;
+        this.forbidAmplifyingFunctions = forbidAmplifyingFunctions;
     }
 
     public static AiSandboxGuardRule defaults() {
-        return new AiSandboxGuardRule(DEFAULT_MAX_ROWS, true, false, true);
+        return new AiSandboxGuardRule(DEFAULT_MAX_ROWS, true, false, true, true);
     }
 
     @Override
@@ -102,41 +117,63 @@ public final class AiSandboxGuardRule implements SqlRule {
                     "AI sandbox forbids row-locking clauses (FOR UPDATE / FOR SHARE)",
                     "Remove row locks from read-only AI queries");
         }
+        if (forbidAmplifyingFunctions && complexity.hasAmplifyingFunction()) {
+            return RuleResult.block(
+                    "AI sandbox forbids set-returning or memory-amplifying functions (generate_series, repeat, lpad, rpad, unnest)",
+                    "Query bounded application tables directly without row/memory amplification functions");
+        }
         if (requireLimit) {
             if (!stmt.hasLimit()) {
                 return RuleResult.block(
-                        "AI sandbox requires an explicit LIMIT <= " + maxRows,
+                        "AI sandbox requires an explicit outer LIMIT <= " + maxRows,
                         "Append LIMIT " + Math.min(maxRows, 100) + " to bound result size");
             }
-            if (complexity.maxLimit() != null) {
-                if (complexity.maxLimit() > maxRows) {
+            if (complexity.hasUnboundedOrDynamicLimit()) {
+                return RuleResult.block(
+                        "AI sandbox forbids LIMIT ALL, LIMIT NULL, WITH TIES, PERCENT, or dynamic LIMIT expressions",
+                        "Use a static literal LIMIT <= " + maxRows);
+            }
+            Long outerLimit = complexity.outerLimit();
+            if (outerLimit != null) {
+                if (outerLimit > maxRows) {
                     return RuleResult.block(
-                            "LIMIT " + complexity.maxLimit() + " exceeds AI sandbox cap of " + maxRows + " rows",
+                            "LIMIT " + outerLimit + " exceeds AI sandbox cap of " + maxRows + " rows",
                             "Reduce LIMIT to at most " + maxRows);
                 }
-            } else if (complexity.hasParameterizedLimit()) {
+            } else if (complexity.outerHasParameterizedLimit()) {
                 if (!allowParameterizedLimit) {
                     return RuleResult.block(
                             "AI sandbox requires a literal LIMIT <= " + maxRows + " rather than an unbounded parameter",
                             "Use a literal LIMIT <= " + maxRows + " or enable allow-parameterized-limit");
                 }
             } else {
-                // Fail-closed: dynamic expression LIMIT (e.g. LIMIT 1000 * 1000) cannot be proven <= maxRows
                 return RuleResult.block(
-                        "AI sandbox requires a static literal LIMIT <= " + maxRows,
-                        "Replace dynamic LIMIT expression with a literal integer <= " + maxRows);
+                        "AI sandbox requires a static literal outer LIMIT <= " + maxRows,
+                        "Replace outer LIMIT with a literal integer <= " + maxRows);
             }
         }
         return RuleResult.pass();
     }
 
+    /**
+     * Checks 1-part, 2-part ({@code schema.table}), and 3-part ({@code catalog.schema.table})
+     * references against PostgreSQL system schemas ({@code pg_catalog}, {@code information_schema},
+     * {@code pg_temp*}, {@code pg_toast*}) and {@code pg_*} system tables.
+     */
     private static boolean isSystemCatalog(String rawTable) {
-        String norm = TableColumnAllowlistRule.normalizeIdentifier(rawTable).toLowerCase(Locale.ROOT);
-        if (norm.startsWith("pg_catalog.") || norm.startsWith("information_schema.")) {
+        String norm = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
+        int lastDot = norm.lastIndexOf('.');
+        String bare = lastDot >= 0 && lastDot < norm.length() - 1 ? norm.substring(lastDot + 1) : norm;
+        if (bare.startsWith("pg_")) {
             return true;
         }
-        int dot = norm.lastIndexOf('.');
-        String bare = dot >= 0 && dot < norm.length() - 1 ? norm.substring(dot + 1) : norm;
-        return bare.startsWith("pg_");
+        if (lastDot > 0) {
+            int prevDot = norm.lastIndexOf('.', lastDot - 1);
+            String schema = prevDot >= 0 ? norm.substring(prevDot + 1, lastDot) : norm.substring(0, lastDot);
+            return "pg_catalog".equals(schema)
+                    || "information_schema".equals(schema)
+                    || schema.startsWith("pg_");
+        }
+        return false;
     }
 }

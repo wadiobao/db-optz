@@ -18,8 +18,9 @@ import java.util.Set;
 /**
  * Enforces append-only immutability on financial ledger tables.
  *
- * <p>Protects both explicitly configured {@code ledgerTables} and any database table carrying the
- * {@code @sqloptz:append-only} semantic tag in PostgreSQL {@code pg_description}. Permits
+ * <p>Protects both explicitly configured {@code ledgerTables} (supporting both bare and
+ * schema-qualified names such as {@code public.ledger_entries}) and any database table carrying
+ * the {@code @sqloptz:append-only} semantic tag in PostgreSQL {@code pg_description}. Permits
  * {@code SELECT} and {@code INSERT}, while blocking {@code UPDATE}, {@code DELETE},
  * {@code INSERT ... ON CONFLICT DO UPDATE}, {@code TRUNCATE}, {@code MERGE}, {@code DROP},
  * {@code ALTER}, {@code CREATE TABLE}, {@code SELECT ... INTO}, or opaque statements targeting a
@@ -38,34 +39,26 @@ public final class LedgerAppendOnlyRule implements SqlRule {
     private static final int MAX_NAME_LENGTH = 40;
 
     private final Set<String> ledgerTables;
+    private final Set<String> ledgerBareTables;
     private final boolean honorSchemaTags;
 
-    /**
-     * Creates a rule protecting the specified append-only ledger table names (plus any table
-     * tagged {@code @sqloptz:append-only} in {@link SchemaMetadata}).
-     *
-     * @param ledgerTables table names (optionally schema-qualified); never {@code null}
-     */
     public LedgerAppendOnlyRule(Collection<String> ledgerTables) {
         this(ledgerTables, true);
     }
 
-    /**
-     * Creates a rule with explicit control over {@code @sqloptz:append-only} schema-tag matching.
-     *
-     * @param ledgerTables    explicitly configured table names; never {@code null}
-     * @param honorSchemaTags when {@code true}, also protects tables tagged {@code @sqloptz:append-only}
-     * @since 0.4.0
-     */
     public LedgerAppendOnlyRule(Collection<String> ledgerTables, boolean honorSchemaTags) {
         Objects.requireNonNull(ledgerTables, "ledgerTables");
         Set<String> normalized = new HashSet<>();
+        Set<String> bare = new HashSet<>();
         for (String table : ledgerTables) {
             if (table != null && !table.isBlank()) {
-                normalized.add(TableColumnAllowlistRule.normalizeIdentifier(table));
+                String norm = TableColumnAllowlistRule.normalizeIdentifier(table);
+                normalized.add(norm);
+                bare.add(stripSchema(norm));
             }
         }
         this.ledgerTables = Set.copyOf(normalized);
+        this.ledgerBareTables = Set.copyOf(bare);
         this.honorSchemaTags = honorSchemaTags;
     }
 
@@ -119,13 +112,26 @@ public final class LedgerAppendOnlyRule implements SqlRule {
     }
 
     private boolean matchesLedger(String rawTable, SchemaMetadata schema) {
-        String normalized = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
-        if (ledgerTables.contains(normalized) || ledgerTables.contains(stripSchema(normalized))) {
-            return true;
+        if (!ledgerTables.isEmpty()) {
+            String normalized = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
+            String bare = stripSchema(normalized);
+            if (ledgerTables.contains(normalized)
+                    || ledgerTables.contains(bare)
+                    || (normalized.indexOf('.') < 0 && ledgerBareTables.contains(bare))) {
+                return true;
+            }
         }
         if (honorSchemaTags && schema != null && schema != SchemaMetadata.EMPTY) {
             Optional<TableMetadata> meta = schema.findTable(rawTable);
-            return meta.isPresent() && meta.get().hasSemanticTag(SEMANTIC_TAG);
+            if (meta.isPresent()) {
+                TableMetadata tm = meta.get();
+                if (tm.hasSemanticTag(SEMANTIC_TAG)) {
+                    return true;
+                }
+                if (!ledgerTables.isEmpty() && ledgerTables.contains(tm.schema() + "." + tm.tableName())) {
+                    return true;
+                }
+            }
         }
         return false;
     }

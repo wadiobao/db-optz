@@ -88,5 +88,31 @@ class FintechPackAndTagsTest {
         Outcome cteShadow = engine.evaluate(
                 "WITH j AS (SELECT 1) SELECT j.customer_national_code FROM journal_entries AS j");
         assertThat(cteShadow.allowed()).isFalse();
+
+        // SEC-H4: TABLE <tbl>, DML RETURNING *, and whole-row alias/row_to_json cannot bypass PII guard
+        assertThat(engine.evaluate("TABLE journal_entries").allowed()).isFalse();
+        assertThat(engine.evaluate("UPDATE users SET updated_at = now() WHERE id = 1 RETURNING *").allowed()).isFalse();
+        assertThat(engine.evaluate("SELECT j FROM journal_entries j WHERE j.id = 1").allowed()).isFalse();
+        assertThat(engine.evaluate("SELECT row_to_json(j) FROM journal_entries j WHERE j.id = 1").allowed()).isFalse();
+
+        // SEC-H4: Strict PII guard blocks SELECT * fail-closed when SchemaMetadata is EMPTY
+        RuleEngine strictNoSchema = new RuleEngine(
+                CachingSqlParser.create(ParserConfig.defaults()),
+                new RuleRegistry(List.of(PiiColumnAccessRule.strict(PiiColumnAccessRule.DEFAULT_PII_PATTERNS))),
+                new ModeResolver(Mode.ENFORCE, Map.of()),
+                Clock.systemUTC(),
+                false,
+                SchemaMetadata.EMPTY);
+        assertThat(strictNoSchema.evaluate("SELECT * FROM users WHERE id = 1").allowed()).isFalse();
+
+        // SEC-H1: Schema-qualified config "public.ledger_entries" blocks unqualified queries
+        RuleEngine qualifiedLedger = new RuleEngine(
+                CachingSqlParser.create(ParserConfig.defaults()),
+                new RuleRegistry(List.of(LedgerAppendOnlyRule.of("public.ledger_entries"))),
+                new ModeResolver(Mode.ENFORCE, Map.of()),
+                Clock.systemUTC(),
+                false,
+                SchemaMetadata.EMPTY);
+        assertThat(qualifiedLedger.evaluate("DELETE FROM ledger_entries WHERE id = 1").allowed()).isFalse();
     }
 }
