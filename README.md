@@ -18,6 +18,7 @@ Fail-closed SQL security guard, PostgreSQL performance linter, provably-safe SQL
 | `core` | PostgreSQL-dialect JSqlParser wrapper with Caffeine summary cache, fail-closed `RuleEngine`, `SchemaMetadata` API, `SafeSqlRewriter`, Fintech rule pack, `AuditLogListener`, Micrometer metrics |
 | `jdbc-proxy` | `SmartDataSourceProxy` (`Connection` / `Statement` / `PreparedStatement` / `CallableStatement` / batch), PostgreSQL `JdbcMetadataExtractor`, and `AsyncExplainAnalyzer` |
 | `spring-boot-starter` | Zero-code Spring Boot 3 auto-configuration via `SqlOptzDataSourceBeanPostProcessor` and `sql-optz.*` properties |
+| `junit` | Shift-left JUnit 5 extension (`@AssertSqlOptzClean`) failing CI builds on disallowed `GUARD_*`, `LINT_*`, `LINT_N_PLUS_ONE`, and `EXPLAIN_*` findings |
 | `testkit` | Shared Testcontainers PostgreSQL fixture (`PostgresFixture`) for integration & differential tests *(not published)* |
 | `benchmarks` | JMH microbenchmarks (`-Pbenchmark`) measuring per-statement overhead *(not published)* |
 | `demo` | Standalone Spring Boot 3 + Docker Compose fintech demo application |
@@ -332,8 +333,15 @@ See [docs/observability.md](docs/observability.md) for SQLState codes (`SO001`â€
 | `LINT_LEADING_WILDCARD` | `LINT` | `WARN` | Flags `LIKE`/`ILIKE` patterns starting with `%` (literal and `PreparedStatement` `?`) |
 | `LINT_LARGE_OFFSET` | `LINT` | `WARN` | Flags `OFFSET` above threshold (default `1000`, literal and `PreparedStatement` `?`) |
 | `LINT_FUNCTION_ON_INDEXED_COLUMN` | `LINT` | `WARN` | Flags functions wrapping B-tree leading indexed columns (respects PostgreSQL expression indexes) |
+| `LINT_IMPLICIT_TYPE_CAST` *(0.3.0)* | `LINT` | `WARN` | Cross-references PostgreSQL column types with bound `PreparedStatement` `ParamType` to catch index-breaking implicit casts |
+| `LINT_INDEX_LEFTMOST_PREFIX` *(0.3.0)* | `LINT` | `WARN` | Flags predicates filtering non-leading columns of composite B-tree indexes when the leading column is omitted |
+| `LINT_UNBOUNDED_SELECT` *(0.3.0)* | `LINT` | `WARN` | Flags `SELECT` without `LIMIT`/aggregates on large tables (`reltuples >= 100k`), exempting PK/unique point lookups |
+| `LINT_UNINDEXED_FOREIGN_KEY` *(0.3.0)* | `LINT` | `WARN` | Flags parent `DELETE`/`UPDATE` and child `JOIN`s on unindexed PostgreSQL foreign keys with `CREATE INDEX CONCURRENTLY` hint |
+| `LINT_LARGE_IN_LIST` *(0.3.0)* | `LINT` | `WARN` | Flags `IN (?, ...)` lists > 100 items, recommending PostgreSQL array binding (`= ANY(?)`) |
+| `LINT_N_PLUS_ONE` *(0.3.0)* | JDBC Lifecycle | `WARN` | Detects repeated identical `SELECT` loops per transaction/connection session (ignores `addBatch()`) |
+| `GUARD_LONG_TRANSACTION` *(0.3.0)* | JDBC Lifecycle | `WARN` | Detects long-running or `idle in transaction` sessions (> 5s or > 100 statements; opt-in `ENFORCE`) |
 | `LINT_PII_COLUMN_ACCESS` | `LINT` / `GUARD` | `WARN` / `ERROR` | Detects PII column access (and `SELECT *` on tables with PII columns via `SchemaMetadata`) |
-| `EXPLAIN_SEQ_SCAN` | Async Explain | `WARN` | Flags estimated `Seq Scan` on large tables via `EXPLAIN (FORMAT JSON)` |
+| `EXPLAIN_*` (`SEQ_SCAN`, `HIGH_COST_SORT`, `NESTED_LOOP_HIGH_ROWS`, `INEFFICIENT_INDEX_FILTER`, `STALE_STATS`) | Async Explain | `WARN` | Planner-only `EXPLAIN (FORMAT JSON)` + `pg_stat_user_tables` intelligence (never `ANALYZE`) |
 
 See [docs/rules.md](docs/rules.md) and [docs/limitations.md](docs/limitations.md) for details and security boundaries.
 
@@ -342,6 +350,24 @@ See [docs/rules.md](docs/rules.md) and [docs/limitations.md](docs/limitations.md
 `SafeSqlRewriter` provides opt-in, fail-safe transformations backed by `SchemaMetadata` and verified by PostgreSQL differential tests (`DifferentialRewriteIT`):
 - **`SELECT *` expansion**: Expands `*` and `alias.*` preserving exact PostgreSQL `attnum` column order when all base tables are known and no `NATURAL`/`USING` join is present.
 - **`NOT IN` -> `NOT EXISTS`**: Rewrites only when **both** outer and subquery columns are proven `NOT NULL` in `SchemaMetadata`; refuses otherwise to preserve SQL three-valued `NULL` semantics.
+- **`OR` chain -> `IN (...)`** *(0.3.0)*: Collapses `col = v1 OR col = v2 ...` on the exact same column against non-null constants or `?` placeholders into `col IN (v1, v2, ...)`.
+- **Redundant subquery `ORDER BY`** *(0.3.0)*: Removes `ORDER BY` inside subqueries lacking `LIMIT`/`OFFSET`/`FETCH` and `DISTINCT`/`DISTINCT ON` (preserving PostgreSQL order-sensitive aggregates like `string_agg`/`array_agg`).
+
+### Shift-Left CI Assertions (`sql-optz-junit`, *0.3.0*)
+
+Fail Pull Requests automatically when an integration test emits `LINT_N_PLUS_ONE`, `LINT_IMPLICIT_TYPE_CAST`, or any `WARN`/`ERROR` finding:
+
+```java
+@SpringBootTest(properties = "sql-optz.testing.record-findings=true")
+class OrderServiceIT {
+
+    @Test
+    @AssertSqlOptzClean(failOnRules = {"LINT_SELECT_STAR"})
+    void listOrdersShouldHaveNoNPlusOneOrImplicitCasts() {
+        orderService.listRecentOrders(42L);
+    }
+}
+```
 
 ## Comparison with `datasource-proxy` and `p6spy`
 
@@ -396,6 +422,7 @@ docker compose up --build
 - [x] **Phase 4**: Async `EXPLAIN (FORMAT JSON)` analyzer (`Semaphore`, dedupe, sampling, rate-limit, PG 16+ `GENERIC_PLAN`) & Micrometer metrics
 - [x] **Phase 5**: `SafeSqlRewriter`, PostgreSQL differential tests, property-based & PIT mutation testing, JMH benchmarks, Fintech rule pack & JSON audit log, bilingual README, Spring Boot demo & Maven Central release
 - [x] **v0.2.0 Production Readiness**: Programmatic `SqlOptzBypass` & `@SqlOptzBypass` AOP, lock-free `RuntimeControl` & `/actuator/sqloptz` kill-switch, Flyway/Liquibase auto-unwrap & HikariCP compatibility, JMH p50/p95/p99 benchmarks, observability & rollout playbooks
+- [x] **v0.3.0 PostgreSQL Deep Intelligence & Shift-Left CI**: `LINT_IMPLICIT_TYPE_CAST`, `LINT_N_PLUS_ONE`, `GUARD_LONG_TRANSACTION`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST`, 5-signal `AsyncExplainAnalyzer`, `SafeSqlRewriter` (`OR -> IN`, subquery `ORDER BY`), and `sql-optz-junit` (`@AssertSqlOptzClean`)
 
 ## Documentation & Governance
 

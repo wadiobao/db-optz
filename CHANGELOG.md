@@ -5,7 +5,21 @@ All notable changes to `sql-optz` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] / [0.2.0]
+## [Unreleased] / [0.3.0]
+
+### Added
+- **JDBC-Exclusive Runtime Intelligence (`core` & `jdbc-proxy`)**:
+  - `LINT_IMPLICIT_TYPE_CAST`: cross-references PostgreSQL column types in `SchemaMetadata` with bound `PreparedStatement` `ParamType` hints (`ParamHints`) and SQL literals to flag index-breaking implicit casts without storing literals.
+  - `LINT_N_PLUS_ONE` & `GUARD_LONG_TRANSACTION`: per-connection `ConnectionTransactionTracker` detecting repeated identical `SELECT` loops (ignoring `addBatch()`) and long or `idle in transaction` sessions with zero cross-request pool bleed.
+- **Deep PostgreSQL Index & Query Lint Rules (`core` & `jdbc-proxy`)**:
+  - `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT` (using `pg_class.reltuples` with PK/unique point-lookup exemption), `LINT_UNINDEXED_FOREIGN_KEY` (incoming + outgoing FKs via `pg_constraint` with `CREATE INDEX CONCURRENTLY` suggestions), `LINT_LARGE_IN_LIST` (recommending `= ANY(?)`), and upgraded keyset pagination suggestions in `LINT_LARGE_OFFSET`.
+- **Full `AsyncExplainAnalyzer` Plan Intelligence (`core` & `jdbc-proxy`)**:
+  - Expanded `PlanNode` and `ExplainPlanJsonParser` (`Sort Key`, `Filter`, `Index Cond`, `Index Name`, `Join Type`, `Startup Cost`, `Plan Width`) and added 4 new planner-only signals: `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, and `EXPLAIN_STALE_STATS` (using `pg_stat_user_tables`).
+- **`SafeSqlRewriter` Expansion & Shift-Left CI (`core` & `sql-optz-junit`)**:
+  - Added `OR_CHAIN_TO_IN` and `REDUNDANT_SUBQUERY_ORDER_BY` provably-safe rewrites verified by `DifferentialRewriteIT`.
+  - Added publishable `sql-optz-junit` module (`@AssertSqlOptzClean`, `SqlOptzCleanExtension`) and `SqlOptzFindingRecorder` to fail CI builds on disallowed `GUARD_*`, `LINT_*`, or `LINT_N_PLUS_ONE` findings.
+
+## [0.2.0]
 
 ### Added
 - **Programmatic Escape Hatch (`core` & `spring-boot-starter`)**:
