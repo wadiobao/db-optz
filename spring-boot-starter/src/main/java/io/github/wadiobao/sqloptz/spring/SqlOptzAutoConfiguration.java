@@ -19,9 +19,15 @@ import io.github.wadiobao.sqloptz.rule.guard.MultiStatementRule;
 import io.github.wadiobao.sqloptz.rule.guard.ReadOnlyGuardRule;
 import io.github.wadiobao.sqloptz.rule.guard.WriteWithoutWhereRule;
 import io.github.wadiobao.sqloptz.rule.lint.FunctionOnIndexedColumnRule;
+import io.github.wadiobao.sqloptz.rule.lint.ImplicitTypeCastRule;
+import io.github.wadiobao.sqloptz.rule.lint.IndexLeftmostPrefixRule;
+import io.github.wadiobao.sqloptz.rule.lint.LargeInListRule;
 import io.github.wadiobao.sqloptz.rule.lint.LargeOffsetRule;
 import io.github.wadiobao.sqloptz.rule.lint.LeadingWildcardRule;
 import io.github.wadiobao.sqloptz.rule.lint.SelectStarRule;
+import io.github.wadiobao.sqloptz.rule.lint.UnboundedSelectRule;
+import io.github.wadiobao.sqloptz.rule.lint.UnindexedForeignKeyRule;
+import io.github.wadiobao.sqloptz.testing.SqlOptzFindingRecorder;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -120,6 +126,11 @@ public class SqlOptzAutoConfiguration {
         register(byId, new LeadingWildcardRule());
         register(byId, new LargeOffsetRule(properties.getLint().getLargeOffset()));
         register(byId, new FunctionOnIndexedColumnRule());
+        register(byId, new ImplicitTypeCastRule());
+        register(byId, new IndexLeftmostPrefixRule());
+        register(byId, new UnboundedSelectRule(properties.getLint().getUnboundedSelectRows()));
+        register(byId, new UnindexedForeignKeyRule());
+        register(byId, new LargeInListRule(properties.getLint().getLargeInList()));
         if (properties.getFintech().isPiiEnabled()) {
             List<String> piiCols = properties.getFintech().getPiiColumns();
             var patterns = piiCols.isEmpty() ? PiiColumnAccessRule.DEFAULT_PII_PATTERNS : piiCols;
@@ -130,7 +141,26 @@ public class SqlOptzAutoConfiguration {
 
         // User-provided SqlRule beans are added (and override built-ins with the same ID).
         customRulesProvider.orderedStream().forEach(rule -> byId.put(rule.id(), rule));
+
+        // Warn on any unknown rule IDs in sql-optz.rules so typos never silently fail open.
+        for (String configuredId : properties.getRules().keySet()) {
+            String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(java.util.Locale.ROOT);
+            if (!normalized.isEmpty()
+                    && !byId.containsKey(normalized)
+                    && !SqlOptzActuatorEndpoint.LIFECYCLE_RULE_IDS.contains(normalized)) {
+                LOG.warn("sql-optz.rules contains unknown ruleId '{}' — check for typos to avoid silent fail-open",
+                        normalized);
+            }
+        }
         return new RuleRegistry(new ArrayList<>(byId.values()));
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "sql-optz.testing", name = "record-findings", havingValue = "true")
+    public SqlOptzFindingRecorder sqlOptzFindingRecorder() {
+        LOG.warn("sql-optz.testing.record-findings=true is enabled; use only in automated test environments");
+        return new SqlOptzFindingRecorder();
     }
 
     @Bean
@@ -178,8 +208,10 @@ public class SqlOptzAutoConfiguration {
                 RuntimeControl runtimeControl,
                 RuleRegistry registry,
                 ModeResolver modeResolver,
-                SqlParser parser) {
-            return new SqlOptzActuatorEndpoint(runtimeControl, registry, modeResolver, parser);
+                SqlParser parser,
+                ObjectProvider<FindingPublisher> publisherProvider) {
+            return new SqlOptzActuatorEndpoint(
+                    runtimeControl, registry, modeResolver, parser, publisherProvider.getIfAvailable());
         }
     }
 

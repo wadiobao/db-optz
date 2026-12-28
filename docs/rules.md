@@ -102,8 +102,9 @@ Flags `LIKE`, `ILIKE`, `NOT LIKE`, and `NOT ILIKE` expressions whose pattern sta
 ### `LINT_LARGE_OFFSET` (`order = 120`, `Severity.WARN`)
 
 Flags literal or bound-parameter (`OFFSET ?`) clauses exceeding the configured threshold
-(default: `1000`, configurable via `new LargeOffsetRule(maxOffset)`), recommending keyset
-(cursor-based) pagination instead.
+(default: `1000`, configurable via `new LargeOffsetRule(maxOffset)`), generating a concrete
+keyset (cursor-based) pagination template derived from the statement's `ORDER BY` clause and
+primary key when available (for example `WHERE (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?`).
 
 ### `LINT_FUNCTION_ON_INDEXED_COLUMN` (`order = 130`, `Severity.WARN`)
 
@@ -113,6 +114,38 @@ the leading column of a B-tree index on the table. Skips reporting if the table 
 a matching PostgreSQL functional/expression index. Requires `SchemaMetadata` (automatically
 supplied by `JdbcMetadataExtractor` in `jdbc-proxy` and `spring-boot-starter`).
 
+### `LINT_IMPLICIT_TYPE_CAST` (`order = 135`, `Severity.WARN`) *(since 0.3.0)*
+
+Cross-references PostgreSQL column types from `SchemaMetadata` against bound `PreparedStatement`
+`ParamHints.paramTypes()` (or SQL literals) to detect index-breaking implicit casts (for example
+comparing a `varchar`/`text` column with an integer, or comparing `bigint`/`uuid`/`timestamptz`
+against a `String` without an explicit `?::type` cast). Safe promotions (`INTEGER -> BIGINT/NUMERIC`)
+and explicit parameter casts are never flagged.
+
+### `LINT_INDEX_LEFTMOST_PREFIX` (`order = 136`, `Severity.WARN`) *(since 0.3.0)*
+
+Flags predicates filtering on a non-leading column of a composite B-tree index (for example
+filtering only by `created_at` on index `(tenant_id, created_at)`) when the leading column is
+omitted and no other B-tree index leads with the filtered column.
+
+### `LINT_UNBOUNDED_SELECT` (`order = 137`, `Severity.WARN`) *(since 0.3.0)*
+
+Flags `SELECT` statements lacking `LIMIT`/`FETCH` and lacking aggregates/`GROUP BY` on large
+tables (`pg_class.reltuples >= 100,000`, configurable via `sql-optz.lint.unbounded-select-rows`).
+Automatically exempts single-row point lookups constrained by `PRIMARY KEY` or `UNIQUE` equality.
+
+### `LINT_UNINDEXED_FOREIGN_KEY` (`order = 138`, `Severity.WARN`) *(since 0.3.0)*
+
+Flags `DELETE`/`UPDATE` on parent tables referenced by unindexed child foreign keys and `JOIN`s
+traversing unindexed child foreign keys, emitting a ready-to-run `CREATE INDEX CONCURRENTLY ...`
+suggestion.
+
+### `LINT_LARGE_IN_LIST` (`order = 139`, `Severity.WARN`) *(since 0.3.0)*
+
+Flags `IN (?, ?, ...)` lists exceeding `100` items (configurable via `sql-optz.lint.large-in-list`),
+recommending PostgreSQL array binding (`= ANY(?)`) to improve planning and avoid statement cache
+fragmentation.
+
 ### `LINT_PII_COLUMN_ACCESS` / `GUARD_PII_COLUMN_ACCESS` (`order = 140` / `45`)
 
 Detects access to sensitive PII / financial columns (`ssn`, `national_id`, `cccd`, `tax_id`,
@@ -121,8 +154,32 @@ custom wildcard patterns). When `SchemaMetadata` is present, also flags `SELECT 
 containing a PII column. Defaults to advisory `LINT` (`WARN`); can be configured in strict
 blocking `GUARD` mode via `PiiColumnAccessRule.strict(...)` or `sql-optz.fintech.pii-blocking=true`.
 
-### `EXPLAIN_SEQ_SCAN` (Async `EXPLAIN (FORMAT JSON)`, `Severity.WARN`)
+---
 
-Emitted asynchronously by `AsyncExplainAnalyzer` when PostgreSQL's planner estimates a `Seq Scan`
-with `Plan Rows >= minRowsThreshold` (default `1000`). Uses planner-only `EXPLAIN (FORMAT JSON)`
-(and `GENERIC_PLAN` on PostgreSQL 16+), never `EXPLAIN ANALYZE`.
+## Connection & Transaction Lifecycle Monitors (`jdbc-proxy`, *since 0.3.0*)
+
+### `LINT_N_PLUS_ONE` (`Severity.WARN`, default `Mode.SUGGEST`)
+
+Counts repeated identical `SELECT` statement fingerprints per borrowed `Connection` / transaction
+(excluding `addBatch()`). Emits once per fingerprint per transaction when executions reach
+`sql-optz.transaction.n-plus-one-threshold` (default `10`).
+
+### `GUARD_LONG_TRANSACTION` (`Severity.WARN`, default `Mode.SUGGEST`)
+
+Monitors explicit transactions (`autoCommit = false` or `BEGIN`) across duration (including
+`idle in transaction` periods checked on both subsequent statements and `commit`/`rollback`/`close`)
+and statement count (`sql-optz.transaction.max-duration`, default `5s`; `max-statements`, default `100`).
+Set `sql-optz.rules.GUARD_LONG_TRANSACTION: ENFORCE` to block further statements on runaway transactions.
+
+---
+
+## Async `EXPLAIN (FORMAT JSON)` Signals (`jdbc-proxy`)
+
+All signals use planner-only `EXPLAIN (FORMAT JSON)` (and `GENERIC_PLAN` on PostgreSQL 16+),
+never `EXPLAIN ANALYZE`:
+
+- **`EXPLAIN_SEQ_SCAN`**: `Seq Scan` with `Plan Rows >= minRowsThreshold` (default `1,000`).
+- **`EXPLAIN_HIGH_COST_SORT`** *(since 0.3.0)*: `Sort` / `Incremental Sort` with `Total Cost >= 500` and `Plan Rows >= minRowsThreshold`, recommending an index aligned with `Sort Key`.
+- **`EXPLAIN_NESTED_LOOP_HIGH_ROWS`** *(since 0.3.0)*: `Nested Loop` with high estimated output rows (`>= 10,000`) or large outer input driving a `Seq Scan` inner child.
+- **`EXPLAIN_INEFFICIENT_INDEX_FILTER`** *(since 0.3.0)*: `Index Scan` / `Index Only Scan` / `Bitmap Heap Scan` with a heavy post-index `Filter`, suggesting a composite or partial index.
+- **`EXPLAIN_STALE_STATS`** *(since 0.3.0)*: Detects tables with high `pg_stat_user_tables.n_mod_since_analyze` or large drift between `n_live_tup` and planner `Seq Scan` row estimates, recommending `ANALYZE <table>`.

@@ -57,7 +57,9 @@ public final class AuditLogListener implements SqlGuardListener {
     @Override
     public void onFinding(Finding finding) {
         Objects.requireNonNull(finding, "finding");
-        if (!finding.severity().isAtLeast(minSeverity)) {
+        boolean alwaysAudit = "ENGINE_BYPASS".equals(finding.ruleId())
+                || "ENGINE_CONTROL_CHANGE".equals(finding.ruleId());
+        if (!alwaysAudit && !finding.severity().isAtLeast(minSeverity)) {
             return;
         }
         sink.accept(formatJson(finding));

@@ -39,9 +39,14 @@ public interface SchemaMetadata {
             return Optional.empty();
         }
         String trimmed = qualifiedOrUnqualified.trim();
-        int dot = trimmed.indexOf('.');
-        if (dot > 0 && dot < trimmed.length() - 1) {
-            return findTable(stripQuotes(trimmed.substring(0, dot)), stripQuotes(trimmed.substring(dot + 1)));
+        int lastDot = trimmed.lastIndexOf('.');
+        if (lastDot > 0 && lastDot < trimmed.length() - 1) {
+            String tablePart = trimmed.substring(lastDot + 1);
+            String prefix = trimmed.substring(0, lastDot);
+            // Handle 3-part catalog.schema.table by extracting the schema segment before the last dot
+            int prevDot = prefix.lastIndexOf('.');
+            String schemaPart = prevDot >= 0 ? prefix.substring(prevDot + 1) : prefix;
+            return findTable(stripQuotes(schemaPart), stripQuotes(tablePart));
         }
         return findTable(null, stripQuotes(trimmed));
     }

@@ -22,6 +22,10 @@ public interface ExplainMetrics {
         DROPPED_BUSY,
         SKIPPED_PARAMETERIZED,
         SEQ_SCAN,
+        HIGH_COST_SORT,
+        NESTED_LOOP_HIGH_ROWS,
+        INEFFICIENT_INDEX_FILTER,
+        STALE_STATS,
         OK,
         ERROR
     }

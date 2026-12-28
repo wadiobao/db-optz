@@ -9,14 +9,19 @@ import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.util.EnumMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Micrometer instrumentation for {@code sql-optz}.
  *
  * <p>Implements {@link SqlGuardListener}, {@link ExplainMetrics}, and {@link EvaluationMetrics},
- * and can bind {@link SqlParser} Caffeine cache statistics as function counters.
+ * and can bind {@link SqlParser} Caffeine cache statistics as function counters. All hot-path
+ * counters are pre-registered or cached in bounded maps to avoid per-event {@code Counter.Builder}
+ * allocations and registry lookups.
  *
  * <p>Requires {@code io.micrometer:micrometer-core} on the classpath.
  *
@@ -24,9 +29,18 @@ import java.util.Objects;
  */
 public final class MicrometerSqlOptzMetrics implements SqlGuardListener, ExplainMetrics, EvaluationMetrics {
 
+    private static final int MAX_FINDING_COUNTERS = 512;
+
     private final MeterRegistry registry;
     private final Counter allowedCounter;
     private final Counter blockedCounter;
+    private final Counter bypassKillSwitchCounter;
+    private final Counter bypassAllCounter;
+    private final Counter bypassRuleCounter;
+    private final Counter bypassOtherCounter;
+    private final Map<ParseStatus, Counter> parseFailureCounters = new EnumMap<>(ParseStatus.class);
+    private final Map<Result, Counter> explainCounters = new EnumMap<>(Result.class);
+    private final ConcurrentHashMap<String, Counter> findingCounters = new ConcurrentHashMap<>();
 
     /**
      * Creates a metrics collector bound to the given {@link MeterRegistry}.
@@ -43,6 +57,32 @@ public final class MicrometerSqlOptzMetrics implements SqlGuardListener, Explain
                 .description("Total SQL statements evaluated by sql-optz")
                 .tag("outcome", "blocked")
                 .register(registry);
+        this.bypassKillSwitchCounter = registerBypass("kill_switch");
+        this.bypassAllCounter = registerBypass("all");
+        this.bypassRuleCounter = registerBypass("rule");
+        this.bypassOtherCounter = registerBypass("other");
+
+        for (ParseStatus status : ParseStatus.values()) {
+            if (status != ParseStatus.OK) {
+                parseFailureCounters.put(status, Counter.builder("sqloptz.parser.failures.total")
+                        .description("Total statements that failed SQL parsing or analysis")
+                        .tag("status", status.name().toLowerCase(Locale.ROOT))
+                        .register(registry));
+            }
+        }
+        for (Result result : Result.values()) {
+            explainCounters.put(result, Counter.builder("sqloptz.explain.total")
+                    .description("Total async EXPLAIN lifecycle events")
+                    .tag("result", result.name().toLowerCase(Locale.ROOT))
+                    .register(registry));
+        }
+    }
+
+    private Counter registerBypass(String scope) {
+        return Counter.builder("sqloptz.bypass.total")
+                .description("Total SQL evaluations affected by programmatic bypass or runtime kill-switch")
+                .tag("scope", scope)
+                .register(registry);
     }
 
     @Override
@@ -57,43 +97,63 @@ public final class MicrometerSqlOptzMetrics implements SqlGuardListener, Explain
     @Override
     public void recordParseFailure(ParseStatus status) {
         Objects.requireNonNull(status, "status");
-        Counter.builder("sqloptz.parser.failures.total")
-                .description("Total statements that failed SQL parsing or analysis")
-                .tag("status", status.name().toLowerCase(Locale.ROOT))
-                .register(registry)
-                .increment();
+        Counter counter = parseFailureCounters.get(status);
+        if (counter != null) {
+            counter.increment();
+        }
     }
 
     @Override
     public void recordBypass(String scope) {
         Objects.requireNonNull(scope, "scope");
-        Counter.builder("sqloptz.bypass.total")
-                .description("Total SQL evaluations affected by programmatic bypass or runtime kill-switch")
-                .tag("scope", scope.toLowerCase(Locale.ROOT))
-                .register(registry)
-                .increment();
+        switch (scope) {
+            case "kill_switch" -> bypassKillSwitchCounter.increment();
+            case "all" -> bypassAllCounter.increment();
+            case "rule" -> bypassRuleCounter.increment();
+            default -> {
+                String lower = scope.toLowerCase(Locale.ROOT);
+                switch (lower) {
+                    case "kill_switch" -> bypassKillSwitchCounter.increment();
+                    case "all" -> bypassAllCounter.increment();
+                    case "rule" -> bypassRuleCounter.increment();
+                    default -> bypassOtherCounter.increment();
+                }
+            }
+        }
     }
 
     @Override
     public void onFinding(Finding finding) {
         Objects.requireNonNull(finding, "finding");
-        Counter.builder("sqloptz.findings.total")
-                .description("Total findings emitted by sql-optz rules and explain analyzer")
-                .tag("rule", finding.ruleId())
-                .tag("severity", finding.severity().name())
-                .tag("mode", finding.mode().name())
-                .register(registry)
-                .increment();
+        String key = finding.ruleId() + ':' + finding.severity().name() + ':' + finding.mode().name();
+        Counter counter = findingCounters.get(key);
+        if (counter == null) {
+            if (findingCounters.size() < MAX_FINDING_COUNTERS) {
+                counter = findingCounters.computeIfAbsent(key, k -> Counter.builder("sqloptz.findings.total")
+                        .description("Total findings emitted by sql-optz rules and explain analyzer")
+                        .tag("rule", finding.ruleId())
+                        .tag("severity", finding.severity().name())
+                        .tag("mode", finding.mode().name())
+                        .register(registry));
+            } else {
+                counter = Counter.builder("sqloptz.findings.total")
+                        .description("Total findings emitted by sql-optz rules and explain analyzer")
+                        .tag("rule", "other")
+                        .tag("severity", finding.severity().name())
+                        .tag("mode", finding.mode().name())
+                        .register(registry);
+            }
+        }
+        counter.increment();
     }
 
     @Override
     public void record(Result result) {
         Objects.requireNonNull(result, "result");
-        Counter.builder("sqloptz.explain.total")
-                .description("Total async EXPLAIN lifecycle events")
-                .tag("result", result.name().toLowerCase(Locale.ROOT))
-                .register(registry)
-                .increment();
+        Counter counter = explainCounters.get(result);
+        if (counter != null) {
+            counter.increment();
+        }
     }
 
     /**

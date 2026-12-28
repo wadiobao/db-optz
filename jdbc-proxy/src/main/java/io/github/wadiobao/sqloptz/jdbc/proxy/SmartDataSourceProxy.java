@@ -1,5 +1,6 @@
 package io.github.wadiobao.sqloptz.jdbc.proxy;
 
+import io.github.wadiobao.sqloptz.api.TransactionMonitorConfig;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.RuleEngine;
 import io.github.wadiobao.sqloptz.jdbc.explain.AsyncExplainAnalyzer;
@@ -7,14 +8,15 @@ import java.io.PrintWriter;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.time.Clock;
 import java.util.Objects;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
 
 /**
  * JDBC {@link DataSource} wrapper that intercepts every {@link Connection}, {@link java.sql.Statement},
- * {@link java.sql.PreparedStatement}, {@link java.sql.CallableStatement}, and batch execution
- * through a {@link RuleEngine}.
+ * {@link java.sql.PreparedStatement}, {@link java.sql.CallableStatement}, batch execution, and
+ * transaction lifecycle through a {@link RuleEngine} and optional {@link TransactionMonitorConfig}.
  *
  * <p>Statements blocked by an enforcing {@link io.github.wadiobao.sqloptz.api.RuleCategory#GUARD}
  * rule throw {@link io.github.wadiobao.sqloptz.api.SqlGuardViolationException} (a subclass of
@@ -28,6 +30,8 @@ public final class SmartDataSourceProxy implements DataSource {
     private final RuleEngine engine;
     private final FindingPublisher publisher;
     private final AsyncExplainAnalyzer explainAnalyzer;
+    private final TransactionMonitorConfig transactionMonitorConfig;
+    private final Clock clock;
 
     /**
      * Creates a proxy without a {@link FindingPublisher} (blocking still throws exceptions).
@@ -36,7 +40,7 @@ public final class SmartDataSourceProxy implements DataSource {
      * @param engine   rule engine used to evaluate SQL statements; never {@code null}
      */
     public SmartDataSourceProxy(DataSource delegate, RuleEngine engine) {
-        this(delegate, engine, null, null);
+        this(delegate, engine, null, null, TransactionMonitorConfig.disabled(), Clock.systemUTC());
     }
 
     /**
@@ -47,7 +51,7 @@ public final class SmartDataSourceProxy implements DataSource {
      * @param publisher optional finding publisher; may be {@code null}
      */
     public SmartDataSourceProxy(DataSource delegate, RuleEngine engine, FindingPublisher publisher) {
-        this(delegate, engine, publisher, null);
+        this(delegate, engine, publisher, null, TransactionMonitorConfig.disabled(), Clock.systemUTC());
     }
 
     /**
@@ -63,10 +67,44 @@ public final class SmartDataSourceProxy implements DataSource {
             RuleEngine engine,
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer) {
+        this(delegate, engine, publisher, explainAnalyzer, TransactionMonitorConfig.disabled(), Clock.systemUTC());
+    }
+
+    /**
+     * Creates a proxy with optional {@link FindingPublisher}, {@link AsyncExplainAnalyzer}, and
+     * {@link TransactionMonitorConfig} for N+1 and long-transaction detection.
+     *
+     * @param delegate                 underlying data source; never {@code null}
+     * @param engine                   rule engine used to evaluate SQL statements; never {@code null}
+     * @param publisher                optional finding publisher; may be {@code null}
+     * @param explainAnalyzer          optional async EXPLAIN analyzer; may be {@code null}
+     * @param transactionMonitorConfig transaction/N+1 monitor configuration; {@code null} disables
+     * @since 0.3.0
+     */
+    public SmartDataSourceProxy(
+            DataSource delegate,
+            RuleEngine engine,
+            FindingPublisher publisher,
+            AsyncExplainAnalyzer explainAnalyzer,
+            TransactionMonitorConfig transactionMonitorConfig) {
+        this(delegate, engine, publisher, explainAnalyzer, transactionMonitorConfig, Clock.systemUTC());
+    }
+
+    SmartDataSourceProxy(
+            DataSource delegate,
+            RuleEngine engine,
+            FindingPublisher publisher,
+            AsyncExplainAnalyzer explainAnalyzer,
+            TransactionMonitorConfig transactionMonitorConfig,
+            Clock clock) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.engine = Objects.requireNonNull(engine, "engine");
         this.publisher = publisher;
         this.explainAnalyzer = explainAnalyzer;
+        this.transactionMonitorConfig = transactionMonitorConfig == null
+                ? TransactionMonitorConfig.disabled()
+                : transactionMonitorConfig;
+        this.clock = Objects.requireNonNull(clock, "clock");
     }
 
     /**
@@ -80,13 +118,15 @@ public final class SmartDataSourceProxy implements DataSource {
 
     @Override
     public Connection getConnection() throws SQLException {
-        return JdbcProxyHandlers.wrapConnection(delegate.getConnection(), engine, publisher, explainAnalyzer);
+        return JdbcProxyHandlers.wrapConnection(
+                delegate.getConnection(), engine, publisher, explainAnalyzer, transactionMonitorConfig, clock);
     }
 
     @Override
     public Connection getConnection(String username, String password) throws SQLException {
         return JdbcProxyHandlers.wrapConnection(
-                delegate.getConnection(username, password), engine, publisher, explainAnalyzer);
+                delegate.getConnection(username, password),
+                engine, publisher, explainAnalyzer, transactionMonitorConfig, clock);
     }
 
     @Override

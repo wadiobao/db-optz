@@ -106,4 +106,56 @@ class SafeSqlRewriterTest {
         assertThat(res.rewritten()).isFalse();
         assertThat(res.sql()).isEqualTo(sql);
     }
+
+    @Test
+    void collapsesOrChainToInWhenSameColumnAndSafeConstantsOrParams() {
+        RewriteResult collapsed = rewriter.rewrite(
+                "SELECT id FROM users WHERE status = 'NEW' OR status = 'PAID' OR status = 'SHIPPED'",
+                SchemaMetadata.EMPTY, RewriteOptions.allSafe());
+        assertThat(collapsed.rewritten()).isTrue();
+        assertThat(collapsed.appliedRewrites()).containsExactly(SafeSqlRewriter.REWRITE_OR_CHAIN_TO_IN);
+        assertThat(collapsed.sql()).containsIgnoringCase("status IN ('NEW', 'PAID', 'SHIPPED')");
+
+        RewriteResult params = rewriter.rewrite(
+                "SELECT id FROM users WHERE id = ? OR id = ? OR id = ?",
+                SchemaMetadata.EMPTY, RewriteOptions.allSafe());
+        assertThat(params.rewritten()).isTrue();
+        assertThat(params.sql()).containsIgnoringCase("id IN (?, ?, ?)");
+
+        // Different columns -> must NOT collapse
+        String mixedCols = "SELECT id FROM users WHERE id = 1 OR email = 'a@b.com'";
+        RewriteResult refusedMixed = rewriter.rewrite(mixedCols, SchemaMetadata.EMPTY, RewriteOptions.allSafe());
+        assertThat(refusedMixed.rewritten()).isFalse();
+        assertThat(refusedMixed.sql()).isEqualTo(mixedCols);
+    }
+
+    @Test
+    void stripsRedundantSubqueryOrderByWhilePreservingLimitDistinctOnAndOrderSensitiveAggregates() {
+        RewriteResult fromSub = rewriter.rewrite(
+                "SELECT s.id FROM (SELECT id FROM users ORDER BY email DESC) s",
+                SchemaMetadata.EMPTY, RewriteOptions.allSafe());
+        assertThat(fromSub.rewritten()).isTrue();
+        assertThat(fromSub.appliedRewrites()).containsExactly(SafeSqlRewriter.REWRITE_REDUNDANT_SUBQUERY_ORDER_BY);
+        assertThat(fromSub.sql().toUpperCase()).doesNotContain("ORDER BY");
+
+        RewriteResult inSub = rewriter.rewrite(
+                "SELECT id FROM users WHERE id IN (SELECT user_id FROM orders ORDER BY order_id DESC)",
+                SchemaMetadata.EMPTY, RewriteOptions.allSafe());
+        assertThat(inSub.rewritten()).isTrue();
+        assertThat(inSub.sql().toUpperCase()).doesNotContain("ORDER BY");
+
+        // Subquery with LIMIT depends on ORDER BY -> MUST preserve
+        String withLimit = "SELECT s.id FROM (SELECT id FROM users ORDER BY id DESC LIMIT 10) s";
+        assertThat(rewriter.rewrite(withLimit, SchemaMetadata.EMPTY, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        // Subquery with DISTINCT ON depends on ORDER BY -> MUST preserve
+        String withDistinctOn = "SELECT s.id FROM (SELECT DISTINCT ON (email) id FROM users ORDER BY email, id DESC) s";
+        assertThat(rewriter.rewrite(withDistinctOn, SchemaMetadata.EMPTY, RewriteOptions.allSafe()).rewritten())
+                .isFalse();
+
+        // Outer PostgreSQL string_agg relies on FROM subquery ORDER BY -> MUST preserve
+        String withStringAgg = "SELECT string_agg(s.email, ',') FROM (SELECT email FROM users ORDER BY id) s";
+        assertThat(rewriter.rewrite(withStringAgg, SchemaMetadata.EMPTY, RewriteOptions.allSafe()).rewritten())
+                .isFalse();
+    }
 }

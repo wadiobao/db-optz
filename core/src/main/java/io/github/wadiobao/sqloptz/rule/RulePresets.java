@@ -5,9 +5,14 @@ import io.github.wadiobao.sqloptz.rule.guard.MultiStatementRule;
 import io.github.wadiobao.sqloptz.rule.guard.ReadOnlyGuardRule;
 import io.github.wadiobao.sqloptz.rule.guard.WriteWithoutWhereRule;
 import io.github.wadiobao.sqloptz.rule.lint.FunctionOnIndexedColumnRule;
+import io.github.wadiobao.sqloptz.rule.lint.ImplicitTypeCastRule;
+import io.github.wadiobao.sqloptz.rule.lint.IndexLeftmostPrefixRule;
+import io.github.wadiobao.sqloptz.rule.lint.LargeInListRule;
 import io.github.wadiobao.sqloptz.rule.lint.LargeOffsetRule;
 import io.github.wadiobao.sqloptz.rule.lint.LeadingWildcardRule;
 import io.github.wadiobao.sqloptz.rule.lint.SelectStarRule;
+import io.github.wadiobao.sqloptz.rule.lint.UnboundedSelectRule;
+import io.github.wadiobao.sqloptz.rule.lint.UnindexedForeignKeyRule;
 import java.util.List;
 
 /**
@@ -64,7 +69,12 @@ public final class RulePresets {
                 new SelectStarRule(),
                 new LeadingWildcardRule(),
                 new LargeOffsetRule(maxOffset),
-                new FunctionOnIndexedColumnRule());
+                new FunctionOnIndexedColumnRule(),
+                new ImplicitTypeCastRule(),
+                new IndexLeftmostPrefixRule(),
+                new UnboundedSelectRule(),
+                new UnindexedForeignKeyRule(),
+                new LargeInListRule());
     }
 
     /**
@@ -79,6 +89,11 @@ public final class RulePresets {
                 new SelectStarRule(),
                 new LeadingWildcardRule(),
                 new LargeOffsetRule(),
-                new FunctionOnIndexedColumnRule());
+                new FunctionOnIndexedColumnRule(),
+                new ImplicitTypeCastRule(),
+                new IndexLeftmostPrefixRule(),
+                new UnboundedSelectRule(),
+                new UnindexedForeignKeyRule(),
+                new LargeInListRule());
     }
 }

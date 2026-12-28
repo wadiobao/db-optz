@@ -12,26 +12,22 @@ import java.util.Objects;
  * parsed.
  *
  * <p>Instances are safe to share between threads and may be returned for repeated calls with the
- * same text.
+ * same text. When produced by {@code SqlParser}, {@link #fingerprint()} caches the SHA-256
+ * statement ID so warm-cache evaluations perform zero cryptographic hashing.
  *
  * @param status            the outcome of parsing; never {@code null}
- * @param statements        the statements found, in order; never {@code null}, unmodifiable, empty
- *                          unless {@code status} is {@link ParseStatus#OK}
- * @param errorMessage      short description of the failure, or {@code null} when {@code status}
- *                          is {@link ParseStatus#OK}; never contains the original SQL text
- * @param interiorSemicolon {@code true} if a semicolon appears anywhere other than as the final
- *                          character of the text. This is a plain character check that ignores
- *                          strings and comments, so it can be {@code true} for a single statement
- *                          (for example {@code SELECT 'a;b'}). It exists as a safety net against
- *                          disagreements between the parser and the database about where a
- *                          statement ends
+ * @param statements        the statements found, in order; never {@code null}, unmodifiable
+ * @param errorMessage      short description of the failure, or {@code null}; never contains SQL
+ * @param interiorSemicolon {@code true} if a semicolon appears before the final non-blank char
+ * @param fingerprint       cached 12-char hex SHA-256 fingerprint, or {@code null} if not computed
  * @since 0.1.0
  */
 public record SqlStatementInfo(
         ParseStatus status,
         List<StatementInfo> statements,
         String errorMessage,
-        boolean interiorSemicolon) {
+        boolean interiorSemicolon,
+        String fingerprint) {
 
     /**
      * Creates a result, making a defensive copy of {@code statements}.
@@ -44,32 +40,32 @@ public record SqlStatementInfo(
         statements = List.copyOf(statements);
     }
 
-    /**
-     * Tells whether the text was parsed completely.
-     *
-     * @return {@code true} if {@link #status()} is {@link ParseStatus#OK}
-     */
+    /** Backward-compatible 4-arg constructor (v0.1.0). */
+    public SqlStatementInfo(
+            ParseStatus status,
+            List<StatementInfo> statements,
+            String errorMessage,
+            boolean interiorSemicolon) {
+        this(status, statements, errorMessage, interiorSemicolon, null);
+    }
+
+    /** Tells whether the text was parsed completely. */
     public boolean parsed() {
         return status == ParseStatus.OK;
     }
 
-    /**
-     * Tells whether the text contains more than one statement, according to the parser.
-     *
-     * @return {@code true} if {@link #statements()} has more than one element
-     */
+    /** Tells whether the text contains more than one statement, according to the parser. */
     public boolean multiStatement() {
         return statements.size() > 1;
     }
 
-    /**
-     * Creates the result for a text that could not be analysed.
-     *
-     * @param status  the reason; should not be {@link ParseStatus#OK}
-     * @param message a short description that must not contain the original SQL text
-     * @return a result with an empty statement list
-     */
+    /** Creates the result for a text that could not be analysed. */
     public static SqlStatementInfo failed(ParseStatus status, String message) {
-        return new SqlStatementInfo(status, List.of(), message, false);
+        return new SqlStatementInfo(status, List.of(), message, false, null);
+    }
+
+    /** Creates a failed result carrying a pre-computed fingerprint. */
+    public static SqlStatementInfo failed(ParseStatus status, String message, String fingerprint) {
+        return new SqlStatementInfo(status, List.of(), message, false, fingerprint);
     }
 }

@@ -2,10 +2,13 @@ package io.github.wadiobao.sqloptz.spring;
 
 import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.Severity;
+import io.github.wadiobao.sqloptz.api.TransactionMonitorConfig;
 import io.github.wadiobao.sqloptz.api.explain.ExplainConfig;
 import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
 import io.github.wadiobao.sqloptz.jdbc.metadata.JdbcMetadataExtractor;
+import io.github.wadiobao.sqloptz.rule.lint.LargeInListRule;
 import io.github.wadiobao.sqloptz.rule.lint.LargeOffsetRule;
+import io.github.wadiobao.sqloptz.rule.lint.UnboundedSelectRule;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -65,6 +68,12 @@ public class SqlOptzProperties {
 
     /** DataSource proxying and migration compatibility settings. */
     private DataSourceOptions datasource = new DataSourceOptions();
+
+    /** Connection and transaction lifecycle monitor settings (N+1 and long transaction). */
+    private Transaction transaction = new Transaction();
+
+    /** Shift-left testing helper settings (e.g. {@code @AssertSqlOptzClean} finding recorder). */
+    private Testing testing = new Testing();
 
     public boolean isEnabled() {
         return enabled;
@@ -186,10 +195,32 @@ public class SqlOptzProperties {
         this.datasource = datasource;
     }
 
+    public Transaction getTransaction() {
+        return transaction;
+    }
+
+    public void setTransaction(Transaction transaction) {
+        this.transaction = transaction;
+    }
+
+    public Testing getTesting() {
+        return testing;
+    }
+
+    public void setTesting(Testing testing) {
+        this.testing = testing;
+    }
+
     public static class Lint {
 
         /** Maximum {@code OFFSET} allowed before {@code LINT_LARGE_OFFSET} warns. */
         private long largeOffset = LargeOffsetRule.DEFAULT_MAX_OFFSET;
+
+        /** Minimum estimated table rows before {@code LINT_UNBOUNDED_SELECT} warns. */
+        private long unboundedSelectRows = UnboundedSelectRule.DEFAULT_MIN_ESTIMATED_ROWS;
+
+        /** Maximum {@code IN (...)} items allowed before {@code LINT_LARGE_IN_LIST} warns. */
+        private int largeInList = LargeInListRule.DEFAULT_MAX_ITEMS;
 
         public long getLargeOffset() {
             return largeOffset;
@@ -197,6 +228,22 @@ public class SqlOptzProperties {
 
         public void setLargeOffset(long largeOffset) {
             this.largeOffset = largeOffset;
+        }
+
+        public long getUnboundedSelectRows() {
+            return unboundedSelectRows;
+        }
+
+        public void setUnboundedSelectRows(long unboundedSelectRows) {
+            this.unboundedSelectRows = unboundedSelectRows;
+        }
+
+        public int getLargeInList() {
+            return largeInList;
+        }
+
+        public void setLargeInList(int largeInList) {
+            this.largeInList = largeInList;
         }
     }
 
@@ -247,6 +294,9 @@ public class SqlOptzProperties {
         private Duration dedupeTtl = DEFAULTS.dedupeTtl();
         private long minRowsThreshold = DEFAULTS.minRowsThreshold();
         private Duration statementTimeout = DEFAULTS.statementTimeout();
+        private double highCostSortThreshold = DEFAULTS.highCostSortThreshold();
+        private long nestedLoopMinRows = DEFAULTS.nestedLoopMinRows();
+        private double staleStatsDriftFactor = DEFAULTS.staleStatsDriftFactor();
 
         public boolean isEnabled() {
             return enabled;
@@ -304,6 +354,30 @@ public class SqlOptzProperties {
             this.statementTimeout = statementTimeout;
         }
 
+        public double getHighCostSortThreshold() {
+            return highCostSortThreshold;
+        }
+
+        public void setHighCostSortThreshold(double highCostSortThreshold) {
+            this.highCostSortThreshold = highCostSortThreshold;
+        }
+
+        public long getNestedLoopMinRows() {
+            return nestedLoopMinRows;
+        }
+
+        public void setNestedLoopMinRows(long nestedLoopMinRows) {
+            this.nestedLoopMinRows = nestedLoopMinRows;
+        }
+
+        public double getStaleStatsDriftFactor() {
+            return staleStatsDriftFactor;
+        }
+
+        public void setStaleStatsDriftFactor(double staleStatsDriftFactor) {
+            this.staleStatsDriftFactor = staleStatsDriftFactor;
+        }
+
         public ExplainConfig toExplainConfig() {
             return new ExplainConfig(
                     enabled,
@@ -312,7 +386,10 @@ public class SqlOptzProperties {
                     maxPerMinute,
                     dedupeTtl,
                     minRowsThreshold,
-                    statementTimeout);
+                    statementTimeout,
+                    highCostSortThreshold,
+                    nestedLoopMinRows,
+                    staleStatsDriftFactor);
         }
     }
 
@@ -481,6 +558,76 @@ public class SqlOptzProperties {
 
         public void setUnwrapForMigrations(boolean unwrapForMigrations) {
             this.unwrapForMigrations = unwrapForMigrations;
+        }
+    }
+
+    public static class Transaction {
+
+        private static final TransactionMonitorConfig DEFAULTS = TransactionMonitorConfig.defaults();
+
+        /** Enable JDBC connection-level N+1 and long-transaction monitoring. */
+        private boolean enabled = DEFAULTS.enabled();
+
+        /** Repeated identical SELECT executions per transaction/session before LINT_N_PLUS_ONE fires. */
+        private int nPlusOneThreshold = DEFAULTS.nPlusOneThreshold();
+
+        /** Maximum explicit transaction duration before GUARD_LONG_TRANSACTION fires. */
+        private Duration maxDuration = DEFAULTS.maxTransactionDuration();
+
+        /** Maximum statements per explicit transaction before GUARD_LONG_TRANSACTION fires. */
+        private int maxStatements = DEFAULTS.maxStatementsPerTransaction();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public int getNPlusOneThreshold() {
+            return nPlusOneThreshold;
+        }
+
+        public void setNPlusOneThreshold(int nPlusOneThreshold) {
+            this.nPlusOneThreshold = nPlusOneThreshold;
+        }
+
+        public Duration getMaxDuration() {
+            return maxDuration;
+        }
+
+        public void setMaxDuration(Duration maxDuration) {
+            this.maxDuration = maxDuration;
+        }
+
+        public int getMaxStatements() {
+            return maxStatements;
+        }
+
+        public void setMaxStatements(int maxStatements) {
+            this.maxStatements = maxStatements;
+        }
+
+        public TransactionMonitorConfig toTransactionMonitorConfig() {
+            return new TransactionMonitorConfig(enabled, nPlusOneThreshold, maxDuration, maxStatements);
+        }
+    }
+
+    public static class Testing {
+
+        /**
+         * When {@code true}, auto-registers a {@code SqlOptzFindingRecorder} bean so JUnit 5
+         * {@code @AssertSqlOptzClean} can verify zero SQL violations in {@code @SpringBootTest}.
+         */
+        private boolean recordFindings = false;
+
+        public boolean isRecordFindings() {
+            return recordFindings;
+        }
+
+        public void setRecordFindings(boolean recordFindings) {
+            this.recordFindings = recordFindings;
         }
     }
 }

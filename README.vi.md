@@ -18,6 +18,7 @@ Thư viện bảo vệ SQL theo nguyên tắc **fail-closed**, kiểm tra anti-p
 | `core` | Parser JSqlParser dialect PostgreSQL + Caffeine summary cache, `RuleEngine` fail-closed, `SchemaMetadata` API, `SafeSqlRewriter`, bộ rule Fintech, `AuditLogListener`, Micrometer metrics |
 | `jdbc-proxy` | `SmartDataSourceProxy` (`Connection` / `Statement` / `PreparedStatement` / `CallableStatement` / batch), `JdbcMetadataExtractor` (`pg_catalog`), và `AsyncExplainAnalyzer` |
 | `spring-boot-starter` | Tự động cấu hình Spring Boot 3 qua `SqlOptzDataSourceBeanPostProcessor` và thuộc tính `sql-optz.*` |
+| `junit` | JUnit 5 Extension (`@AssertSqlOptzClean`) đánh đỏ CI khi test phát sinh `GUARD_*`, `LINT_*`, `LINT_N_PLUS_ONE` hoặc `EXPLAIN_*` |
 | `testkit` | `PostgresFixture` dùng chung với Testcontainers cho integration & differential tests *(không phát hành)* |
 | `benchmarks` | Module JMH microbenchmarks (`-Pbenchmark`) đo overhead từng câu lệnh *(không phát hành)* |
 | `demo` | Ứng dụng demo Spring Boot 3 + Docker Compose mô phỏng bài toán fintech/banking |
@@ -330,8 +331,15 @@ Xem chi tiết mã lỗi SQLState (`SO001`–`SO003`), rule cảnh báo Promethe
 | `LINT_LEADING_WILDCARD` | `LINT` | `WARN` | Cảnh báo `LIKE`/`ILIKE` bắt đầu bằng `%` (cả literal lẫn tham số `?`) |
 | `LINT_LARGE_OFFSET` | `LINT` | `WARN` | Cảnh báo `OFFSET` vượt ngưỡng (mặc định `1000`, cả literal lẫn `?`) |
 | `LINT_FUNCTION_ON_INDEXED_COLUMN` | `LINT` | `WARN` | Cảnh báo hàm bọc cột dẫn đầu của B-tree index (tôn trọng functional/expression index của PostgreSQL) |
+| `LINT_IMPLICIT_TYPE_CAST` *(0.3.0)* | `LINT` | `WARN` | Đối chiếu kiểu cột PostgreSQL với `ParamType` của `PreparedStatement` để bắt ép kiểu ngầm làm hỏng B-tree index |
+| `LINT_INDEX_LEFTMOST_PREFIX` *(0.3.0)* | `LINT` | `WARN` | Cảnh báo truy vấn lọc cột sau của composite B-tree index nhưng bỏ qua cột dẫn đầu |
+| `LINT_UNBOUNDED_SELECT` *(0.3.0)* | `LINT` | `WARN` | Cảnh báo `SELECT` không có `LIMIT`/aggregate trên bảng lớn (`reltuples >= 100k`), tự bỏ qua tra cứu điểm theo PK/Unique |
+| `LINT_UNINDEXED_FOREIGN_KEY` *(0.3.0)* | `LINT` | `WARN` | Cảnh báo `DELETE`/`UPDATE` bảng cha hoặc `JOIN` bảng con khi khóa ngoại thiếu index, gợi ý `CREATE INDEX CONCURRENTLY` |
+| `LINT_LARGE_IN_LIST` *(0.3.0)* | `LINT` | `WARN` | Cảnh báo danh sách `IN (?, ...)` > 100 phần tử, gợi ý dùng mảng PostgreSQL (`= ANY(?)`) |
+| `LINT_N_PLUS_ONE` *(0.3.0)* | JDBC Lifecycle | `WARN` | Bắt lỗi N+1 ngay tại tầng JDBC khi lặp lại cùng một `SELECT` trong 1 transaction/session (bỏ qua `addBatch()`) |
+| `GUARD_LONG_TRANSACTION` *(0.3.0)* | JDBC Lifecycle | `WARN` | Giám sát transaction mở quá lâu / `idle in transaction` (> 5s hoặc > 100 câu lệnh; hỗ trợ bật `ENFORCE`) |
 | `LINT_PII_COLUMN_ACCESS` | `LINT` / `GUARD` | `WARN` / `ERROR` | Cảnh báo hoặc chặn truy cập cột PII (kể cả qua `SELECT *` khi có `SchemaMetadata`) |
-| `EXPLAIN_SEQ_SCAN` | Async Explain | `WARN` | Cảnh báo `Seq Scan` trên bảng lớn từ `EXPLAIN (FORMAT JSON)` bất đồng bộ |
+| `EXPLAIN_*` (`SEQ_SCAN`, `HIGH_COST_SORT`, `NESTED_LOOP_HIGH_ROWS`, `INEFFICIENT_INDEX_FILTER`, `STALE_STATS`) | Async Explain | `WARN` | Phân tích 5 tín hiệu từ `EXPLAIN (FORMAT JSON)` & `pg_stat_user_tables` (tuyệt đối không chạy `ANALYZE`) |
 
 Xem thêm [docs/rules.md](docs/rules.md) và [docs/limitations.md](docs/limitations.md) về ranh giới bảo mật (lớp phòng thủ chính luôn là vai trò DB quyền tối thiểu chỉ có `SELECT` và `setReadOnly(true)`).
 
@@ -339,7 +347,25 @@ Xem thêm [docs/rules.md](docs/rules.md) và [docs/limitations.md](docs/limitati
 
 - **Mở rộng `SELECT *`**: Tự động mở rộng `*` và `alias.*` theo đúng thứ tự `attnum` của PostgreSQL khi biết đầy đủ `SchemaMetadata` và không có `NATURAL`/`USING` join.
 - **Chuyển `NOT IN` -> `NOT EXISTS`**: Chỉ thực hiện khi chứng minh được **cả hai cột** đều `NOT NULL` trong `SchemaMetadata`; từ chối ngay nếu có cột nullable để bảo toàn ngữ nghĩa 3-valued logic của `NULL`.
+- **Gom chuỗi `OR` -> `IN (...)`** *(0.3.0)*: Gom `col = v1 OR col = v2 ...` trên cùng một cột với hằng số khác `NULL` hoặc `?` thành `col IN (v1, v2, ...)`.
+- **Xóa `ORDER BY` thừa trong subquery** *(0.3.0)*: Bỏ `ORDER BY` trong subquery không có `LIMIT`/`OFFSET`/`FETCH` và `DISTINCT`/`DISTINCT ON` (giữ nguyên khi truy vấn ngoài dùng `string_agg`/`array_agg`).
 - Được kiểm chứng tương đương ngữ nghĩa 100% trên PostgreSQL thật qua `DifferentialRewriteIT`.
+
+### Kiểm thử sớm trong CI (`sql-optz-junit`, *0.3.0*)
+
+Tự động đánh đỏ Pull Request khi bài integration test phát sinh lỗi `LINT_N_PLUS_ONE`, `LINT_IMPLICIT_TYPE_CAST` hoặc bất kỳ cảnh báo `WARN`/`ERROR` nào:
+
+```java
+@SpringBootTest(properties = "sql-optz.testing.record-findings=true")
+class OrderServiceIT {
+
+    @Test
+    @AssertSqlOptzClean(failOnRules = {"LINT_SELECT_STAR"})
+    void listOrdersShouldHaveNoNPlusOneOrImplicitCasts() {
+        orderService.listRecentOrders(42L);
+    }
+}
+```
 
 ## So sánh với `datasource-proxy` và `p6spy`
 

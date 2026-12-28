@@ -9,6 +9,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -109,6 +110,60 @@ public final class RuleEngine {
         return runtimeControl;
     }
 
+    /**
+     * Parses or retrieves the cached {@link SqlStatementInfo} (including pre-computed fingerprint)
+     * for {@code sql}. Used by {@code jdbc-proxy} to avoid duplicate parsing and hashing.
+     *
+     * @param sql SQL text; may be {@code null}
+     * @return cached or freshly parsed statement summary
+     * @since 0.3.0
+     */
+    public SqlStatementInfo parse(String sql) {
+        return parser.parse(sql);
+    }
+
+    /**
+     * Resolves the effective {@link Mode} for a lifecycle or proxy-level rule ID (such as
+     * {@code LINT_N_PLUS_ONE} or {@code GUARD_LONG_TRANSACTION}), respecting runtime overrides
+     * first, then static {@code sql-optz.rules.<id>} overrides, then {@code fallback}.
+     *
+     * @param ruleId   rule identifier; never {@code null}
+     * @param fallback default mode when no explicit override exists; never {@code null}
+     * @return effective mode
+     * @since 0.3.0
+     */
+    public Mode effectiveModeFor(String ruleId, Mode fallback) {
+        Objects.requireNonNull(ruleId, "ruleId");
+        Objects.requireNonNull(fallback, "fallback");
+        Mode runtimeOverride = runtimeControl.overrideFor(ruleId);
+        if (runtimeOverride != null) {
+            return runtimeOverride;
+        }
+        Map<String, Mode> configured = modes.configuredOverrides();
+        if (!configured.isEmpty()) {
+            Mode staticOverride = configured.get(ruleId);
+            if (staticOverride != null) {
+                return staticOverride;
+            }
+            String upper = ruleId.toUpperCase(java.util.Locale.ROOT);
+            Mode runtimeUpper = runtimeControl.overrideFor(upper);
+            if (runtimeUpper != null) {
+                return runtimeUpper;
+            }
+            Mode staticUpper = configured.get(upper);
+            if (staticUpper != null) {
+                return staticUpper;
+            }
+        } else {
+            String upper = ruleId.toUpperCase(java.util.Locale.ROOT);
+            Mode runtimeUpper = runtimeControl.overrideFor(upper);
+            if (runtimeUpper != null) {
+                return runtimeUpper;
+            }
+        }
+        return fallback;
+    }
+
     /** Analyses a SQL text without bound parameter hints. */
     public Outcome evaluate(String sql) {
         return evaluate(sql, ParamHints.EMPTY);
@@ -125,9 +180,9 @@ public final class RuleEngine {
             return new Outcome(List.of(), null);
         }
 
-        String id = Fingerprints.hash(sql == null ? "" : sql);
         SqlOptzBypass.Scope bypass = SqlOptzBypass.current();
         if (bypass != null && bypass.suppressAll()) {
+            String id = Fingerprints.hash(sql == null ? "" : sql);
             safeRecordBypass("all");
             safeRecordEvaluation(true);
             return new Outcome(List.of(bypassNotice(id, "all", bypass.reason())), null);
@@ -137,8 +192,13 @@ public final class RuleEngine {
         List<Finding> findings = new ArrayList<>();
         Outcome outcome;
         try {
-            outcome = doEvaluate(sql, id, hints, bypass, findings);
+            SqlStatementInfo info = parser.parse(sql);
+            String id = info.fingerprint() != null
+                    ? info.fingerprint()
+                    : Fingerprints.hash(sql == null ? "" : sql);
+            outcome = doEvaluate(info, id, hints, bypass, findings);
         } catch (RuntimeException e) {
+            String id = Fingerprints.hash(sql == null ? "" : sql);
             outcome = failure(findings, id, "internal error while analysing the statement");
         }
         safeRecordEvaluation(outcome.allowed());
@@ -146,12 +206,11 @@ public final class RuleEngine {
     }
 
     private Outcome doEvaluate(
-            String sql,
+            SqlStatementInfo info,
             String id,
             ParamHints paramHints,
             SqlOptzBypass.Scope bypass,
             List<Finding> findings) {
-        SqlStatementInfo info = parser.parse(sql);
 
         if (!analysable(info)) {
             safeRecordParseFailure(info.parsed() ? ParseStatus.FAILED : info.status());
@@ -201,8 +260,16 @@ public final class RuleEngine {
     }
 
     private static boolean analysable(SqlStatementInfo info) {
-        return info.parsed()
-                && info.statements().stream().noneMatch(s -> s.kind() == StatementKind.UNKNOWN);
+        if (!info.parsed()) {
+            return false;
+        }
+        List<StatementInfo> stmts = info.statements();
+        for (int i = 0; i < stmts.size(); i++) {
+            if (stmts.get(i).kind() == StatementKind.UNKNOWN) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private Outcome unanalysable(
@@ -214,17 +281,27 @@ public final class RuleEngine {
                 ? "contains a statement that could not be interpreted"
                 : "could not be parsed (" + info.status() + ")";
 
-        SqlRule enforcingGuard = registry.rules().stream()
-                .filter(r -> r.category() == RuleCategory.GUARD
-                        && runtimeControl.effectiveMode(r, modes) == Mode.ENFORCE
-                        && (bypass == null || !bypass.suppresses(r.id())))
-                .findFirst()
-                .orElse(null);
+        SqlRule enforcingGuard = null;
+        boolean suppressedGuard = false;
+        for (SqlRule r : registry.rules()) {
+            if (r.category() == RuleCategory.GUARD && runtimeControl.effectiveMode(r, modes) == Mode.ENFORCE) {
+                if (bypass != null && bypass.suppresses(r.id())) {
+                    suppressedGuard = true;
+                } else {
+                    enforcingGuard = r;
+                    break;
+                }
+            }
+        }
 
         if (enforcingGuard != null) {
             findings.add(finding(enforcingGuard.id(), Severity.ERROR, Mode.ENFORCE, id, "statement " + why, null));
             return blocked(findings, enforcingGuard.id(), Reason.UNPARSEABLE, id,
                     "Statement blocked: it could not be analysed (" + info.status() + ")");
+        }
+        if (suppressedGuard && bypass != null) {
+            safeRecordBypass("rule");
+            findings.add(bypassNotice(id, "unanalysable", bypass.reason()));
         }
         findings.add(finding("ENGINE_UNANALYSABLE", Severity.WARN, Mode.OBSERVE, id,
                 "statement " + why + "; rules were skipped", null));
@@ -257,11 +334,21 @@ public final class RuleEngine {
     }
 
     private Finding bypassNotice(String id, String scope, String reason) {
-        String safeReason = reason.length() > MAX_REASON_LENGTH
-                ? reason.substring(0, MAX_REASON_LENGTH) + "..."
-                : reason;
+        String cleaned = sanitizeControlChars(reason);
+        String safeReason = cleaned.length() > MAX_REASON_LENGTH
+                ? cleaned.substring(0, MAX_REASON_LENGTH) + "..."
+                : cleaned;
         return finding("ENGINE_BYPASS", Severity.WARN, Mode.OBSERVE, id,
                 "bypassed (" + scope + "): " + safeReason, null);
+    }
+
+    private static String sanitizeControlChars(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            out.append(Character.isISOControl(c) ? ' ' : c);
+        }
+        return out.toString();
     }
 
     private Finding finding(String ruleId, Severity severity, Mode mode, String id, String message, String suggestion) {

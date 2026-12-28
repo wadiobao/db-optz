@@ -7,6 +7,7 @@ import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.wadiobao.sqloptz.api.ParseStatus;
 import io.github.wadiobao.sqloptz.api.SqlStatementInfo;
 import io.github.wadiobao.sqloptz.api.StatementInfo;
+import io.github.wadiobao.sqloptz.engine.Fingerprints;
 import net.sf.jsqlparser.parser.AbstractJSqlParser;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.statement.Statement;
@@ -113,6 +114,7 @@ public final class SqlParser {
     }
 
     private SqlStatementInfo parseUncached(String sql) {
+        String fingerprint = Fingerprints.hash(sql);
         long budgetNanos = config.parseTimeout().toNanos();
         long start = System.nanoTime();
         try {
@@ -125,14 +127,16 @@ public final class SqlParser {
                 // attempt gets whatever is left of the same time budget.
                 long remaining = budgetNanos - (System.nanoTime() - start);
                 if (remaining <= 0) {
-                    return SqlStatementInfo.failed(ParseStatus.TIMEOUT, "parsing exceeded the time limit");
+                    return SqlStatementInfo.failed(
+                            ParseStatus.TIMEOUT, "parsing exceeded the time limit", fingerprint);
                 }
                 statements = parseStatements(sql, true, remaining);
             }
-            return toStatementInfo(statements, sql);
+            return toStatementInfo(statements, sql, fingerprint);
         } catch (Exception | StackOverflowError e) {
             boolean timedOut = System.nanoTime() - start >= budgetNanos;
-            return SqlStatementInfo.failed(timedOut ? ParseStatus.TIMEOUT : ParseStatus.FAILED, shortMessage(e));
+            return SqlStatementInfo.failed(
+                    timedOut ? ParseStatus.TIMEOUT : ParseStatus.FAILED, shortMessage(e), fingerprint);
         }
     }
 
@@ -147,20 +151,21 @@ public final class SqlParser {
         // Deliberately NOT using withErrorRecovery(): it skips statements that fail to parse.
     }
 
-    private SqlStatementInfo toStatementInfo(Statements statements, String sql) {
+    private SqlStatementInfo toStatementInfo(Statements statements, String sql, String fingerprint) {
         if (statements == null || statements.size() == 0) {
-            return SqlStatementInfo.failed(ParseStatus.FAILED, "no statement parsed");
+            return SqlStatementInfo.failed(ParseStatus.FAILED, "no statement parsed", fingerprint);
         }
         List<StatementInfo> infos = new ArrayList<>(statements.size());
         for (int i = 0; i < statements.size(); i++) {
             Statement statement = statements.get(i);
             if (statement == null) {
                 // A hole means part of the text was skipped. Never report that as success.
-                return SqlStatementInfo.failed(ParseStatus.FAILED, "statement " + i + " could not be parsed");
+                return SqlStatementInfo.failed(
+                        ParseStatus.FAILED, "statement " + i + " could not be parsed", fingerprint);
             }
             infos.add(analyzer.analyze(statement));
         }
-        return new SqlStatementInfo(ParseStatus.OK, infos, null, hasInteriorSemicolon(sql));
+        return new SqlStatementInfo(ParseStatus.OK, infos, null, hasInteriorSemicolon(sql), fingerprint);
     }
 
     /** True if a semicolon appears anywhere except as the last non-blank character. */
@@ -176,15 +181,10 @@ public final class SqlParser {
     }
 
     /**
-     * First line of the message, truncated. Parser messages may quote the SQL, so keep them short.
+     * Returns only the exception class name so parser exception messages (which may quote raw SQL
+     * tokens or literals) are never stored in {@link SqlStatementInfo#failureMessage()}.
      */
     private static String shortMessage(Throwable e) {
-        String message = e.getMessage();
-        if (message == null) {
-            return e.getClass().getSimpleName();
-        }
-        int newline = message.indexOf('\n');
-        String first = newline > 0 ? message.substring(0, newline) : message;
-        return first.length() > 200 ? first.substring(0, 200) : first;
+        return e == null ? "parse_error" : e.getClass().getSimpleName();
     }
 }

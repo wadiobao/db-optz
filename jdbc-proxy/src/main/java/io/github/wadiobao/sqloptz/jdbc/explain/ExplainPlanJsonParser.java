@@ -57,6 +57,21 @@ public final class ExplainPlanJsonParser {
         String relationName = map.get("Relation Name") instanceof String s ? s : null;
         double planRows = map.get("Plan Rows") instanceof Number n ? n.doubleValue() : 0.0;
         double totalCost = map.get("Total Cost") instanceof Number n ? n.doubleValue() : 0.0;
+        double startupCost = map.get("Startup Cost") instanceof Number n ? n.doubleValue() : 0.0;
+        int planWidth = map.get("Plan Width") instanceof Number n ? n.intValue() : 0;
+        String indexName = map.get("Index Name") instanceof String s ? s : null;
+        String filter = map.get("Filter") instanceof String s ? s : null;
+        String indexCond = map.get("Index Cond") instanceof String s ? s : null;
+        String joinType = map.get("Join Type") instanceof String s ? s : null;
+
+        List<String> sortKey = new ArrayList<>();
+        if (map.get("Sort Key") instanceof List<?> keys) {
+            for (Object item : keys) {
+                if (item instanceof String k) {
+                    sortKey.add(k);
+                }
+            }
+        }
 
         List<PlanNode> children = new ArrayList<>();
         if (map.get("Plans") instanceof List<?> plans) {
@@ -66,7 +81,9 @@ public final class ExplainPlanJsonParser {
                 }
             }
         }
-        return new PlanNode(nodeType, relationName, planRows, totalCost, children);
+        return new PlanNode(
+                nodeType, relationName, planRows, totalCost, children,
+                startupCost, planWidth, indexName, filter, indexCond, joinType, sortKey);
     }
 
     /** Minimal RFC 8259 recursive-descent JSON reader with nesting depth protection. */
