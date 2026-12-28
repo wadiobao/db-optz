@@ -125,12 +125,21 @@ public class SqlOptzAutoConfiguration {
         return new FindingPublisher(properties.getMinSeverity(), properties.getLogThrottle(), listeners, cacheFactory);
     }
 
+    record DiscoveredRulePacks(Map<String, RulePack> packs) {
+    }
+
+    @Bean
+    DiscoveredRulePacks sqlOptzDiscoveredRulePacks(ObjectProvider<RulePack> packBeansProvider) {
+        return new DiscoveredRulePacks(discoverPacks(packBeansProvider));
+    }
+
     @Bean
     @ConditionalOnMissingBean
     public RuleRegistry sqlOptzRuleRegistry(
             SqlOptzProperties properties,
+            ModeResolver modeResolver,
             ObjectProvider<SqlRule> customRulesProvider,
-            ObjectProvider<RulePack> packBeansProvider) {
+            DiscoveredRulePacks discoveredRulePacks) {
         Map<String, SqlRule> byId = new LinkedHashMap<>();
         register(byId, new MultiStatementRule(properties.isStrictSemicolon()));
         if (properties.isReadOnly()) {
@@ -147,9 +156,8 @@ public class SqlOptzAutoConfiguration {
         register(byId, new UnindexedForeignKeyRule());
         register(byId, new LargeInListRule(properties.getLint().getLargeInList()));
 
-        // Discover pluggable RulePacks (ServiceLoader + Spring @Bean RulePack overrides).
-        Map<String, RulePack> packs = discoverPacks(packBeansProvider);
-        Map<String, Map<String, Object>> effectivePackConfigs = resolvePackConfigs(properties, packs);
+        Map<String, RulePack> packs = discoveredRulePacks.packs();
+        Map<String, Map<String, Object>> effectivePackConfigs = resolvePackConfigs(properties);
         Set<String> packKnownRuleIds = new HashSet<>();
         for (Map.Entry<String, RulePack> entry : packs.entrySet()) {
             String packId = entry.getKey();
@@ -165,6 +173,12 @@ public class SqlOptzAutoConfiguration {
             if (packRules != null && !packRules.isEmpty()) {
                 for (SqlRule rule : packRules) {
                     register(byId, rule);
+                    if (rule.category() == io.github.wadiobao.sqloptz.api.RuleCategory.GUARD
+                            && modeResolver.modeOf(rule) != io.github.wadiobao.sqloptz.api.Mode.ENFORCE) {
+                        LOG.warn("security pack rule '{}' is registered in {} mode (non-blocking) — "
+                                + "set sql-optz.rules.{}=ENFORCE when ready to block",
+                                rule.id(), modeResolver.modeOf(rule), rule.id());
+                    }
                 }
                 LOG.info("registered {} rule(s) from sql-optz pack '{}' ({})",
                         packRules.size(), packId, pack.displayName());
@@ -214,7 +228,8 @@ public class SqlOptzAutoConfiguration {
             ObjectProvider<RuntimeControl> runtimeControlProvider,
             ObjectProvider<FindingPublisher> publisherProvider,
             ObjectProvider<ExplainMetrics> explainMetricsProvider,
-            ObjectProvider<EvaluationMetrics> evaluationMetricsProvider) {
+            ObjectProvider<EvaluationMetrics> evaluationMetricsProvider,
+            ObjectProvider<SqlOptzCacheFactory> cacheFactoryProvider) {
         return new SqlOptzDataSourceBeanPostProcessor(
                 propertiesProvider,
                 parserProvider,
@@ -223,11 +238,15 @@ public class SqlOptzAutoConfiguration {
                 runtimeControlProvider,
                 publisherProvider,
                 explainMetricsProvider,
-                evaluationMetricsProvider);
+                evaluationMetricsProvider,
+                cacheFactoryProvider);
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass({MeterRegistry.class, MicrometerSqlOptzMetrics.class})
+    @ConditionalOnClass(name = {
+            "io.micrometer.core.instrument.MeterRegistry",
+            "io.github.wadiobao.sqloptz.metrics.MicrometerSqlOptzMetrics"
+    })
     static class MicrometerConfiguration {
 
         @Bean
@@ -241,7 +260,7 @@ public class SqlOptzAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(Endpoint.class)
+    @ConditionalOnClass(name = "org.springframework.boot.actuate.endpoint.annotation.Endpoint")
     static class ActuatorConfiguration {
 
         @Bean
@@ -252,9 +271,9 @@ public class SqlOptzAutoConfiguration {
                 ModeResolver modeResolver,
                 SqlStatementParser parser,
                 ObjectProvider<FindingPublisher> publisherProvider,
-                ObjectProvider<RulePack> packBeansProvider) {
+                DiscoveredRulePacks discoveredRulePacks) {
             Set<String> packRuleIds = new HashSet<>();
-            for (RulePack pack : discoverPacks(packBeansProvider).values()) {
+            for (RulePack pack : discoveredRulePacks.packs().values()) {
                 packRuleIds.addAll(pack.knownRuleIds());
             }
             return new SqlOptzActuatorEndpoint(
@@ -306,9 +325,7 @@ public class SqlOptzAutoConfiguration {
         return packs;
     }
 
-    private static Map<String, Map<String, Object>> resolvePackConfigs(
-            SqlOptzProperties properties,
-            Map<String, RulePack> discoveredPacks) {
+    private static Map<String, Map<String, Object>> resolvePackConfigs(SqlOptzProperties properties) {
         Map<String, Map<String, Object>> merged = new LinkedHashMap<>();
         if (properties.getPacks() != null) {
             for (Map.Entry<String, Map<String, Object>> entry : properties.getPacks().entrySet()) {
@@ -339,9 +356,6 @@ public class SqlOptzAutoConfiguration {
             if (legacyFintech.isPiiBlocking()) {
                 fintechMap.putIfAbsent("pii-blocking", Boolean.TRUE);
             }
-        } else if (discoveredPacks.containsKey("fintech") && !merged.containsKey("fintech")) {
-            // Keep default empty config so semantic-tag-only fintech rules can still inspect if enabled
-            merged.put("fintech", Map.of());
         }
         return merged;
     }

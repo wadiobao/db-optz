@@ -35,10 +35,10 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
@@ -95,9 +95,9 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
     private final SqlOptzCache<String, Boolean> dedupeCache;
     private final Semaphore concurrencyGuard;
     private final ExecutorService executor;
-    private final Object rateLimitLock = new Object();
-    private long currentMinute = -1L;
-    private int countInMinute = 0;
+    /** Lock-free packed rate-limit state: high 32 bits = epoch minute, low 32 bits = count in minute. */
+    private final AtomicLong rateLimitState = new AtomicLong(-1L);
+    private volatile int cachedPgMajorVersion = -1;
 
     public AsyncExplainAnalyzer(
             DataSource dataSource,
@@ -105,7 +105,8 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             FindingPublisher publisher,
             ExplainConfig config,
             ExplainMetrics metrics) {
-        this(dataSource, parser, publisher, config, metrics, SchemaMetadata.EMPTY, Clock.systemUTC());
+        this(dataSource, parser, publisher, config, metrics, SchemaMetadata.EMPTY,
+                Clock.systemUTC(), SqlOptzCacheFactory.defaultFactory());
     }
 
     /**
@@ -120,7 +121,24 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             ExplainConfig config,
             ExplainMetrics metrics,
             SchemaMetadata schemaMetadata) {
-        this(dataSource, parser, publisher, config, metrics, schemaMetadata, Clock.systemUTC());
+        this(dataSource, parser, publisher, config, metrics, schemaMetadata,
+                Clock.systemUTC(), SqlOptzCacheFactory.defaultFactory());
+    }
+
+    /**
+     * Creates an analyzer with custom {@link SchemaMetadata} and {@link SqlOptzCacheFactory}.
+     *
+     * @since 0.4.0
+     */
+    public AsyncExplainAnalyzer(
+            DataSource dataSource,
+            SqlStatementParser parser,
+            FindingPublisher publisher,
+            ExplainConfig config,
+            ExplainMetrics metrics,
+            SchemaMetadata schemaMetadata,
+            SqlOptzCacheFactory cacheFactory) {
+        this(dataSource, parser, publisher, config, metrics, schemaMetadata, Clock.systemUTC(), cacheFactory);
     }
 
     AsyncExplainAnalyzer(
@@ -130,7 +148,8 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             ExplainConfig config,
             ExplainMetrics metrics,
             Clock clock) {
-        this(dataSource, parser, publisher, config, metrics, SchemaMetadata.EMPTY, clock);
+        this(dataSource, parser, publisher, config, metrics, SchemaMetadata.EMPTY,
+                clock, SqlOptzCacheFactory.defaultFactory());
     }
 
     AsyncExplainAnalyzer(
@@ -141,6 +160,19 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             ExplainMetrics metrics,
             SchemaMetadata schemaMetadata,
             Clock clock) {
+        this(dataSource, parser, publisher, config, metrics, schemaMetadata,
+                clock, SqlOptzCacheFactory.defaultFactory());
+    }
+
+    AsyncExplainAnalyzer(
+            DataSource dataSource,
+            SqlStatementParser parser,
+            FindingPublisher publisher,
+            ExplainConfig config,
+            ExplainMetrics metrics,
+            SchemaMetadata schemaMetadata,
+            Clock clock,
+            SqlOptzCacheFactory cacheFactory) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
         this.parser = Objects.requireNonNull(parser, "parser");
         this.publisher = publisher;
@@ -148,16 +180,19 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
         this.metrics = metrics == null ? ExplainMetrics.NOOP : metrics;
         this.schemaMetadata = schemaMetadata == null ? SchemaMetadata.EMPTY : schemaMetadata;
         this.clock = Objects.requireNonNull(clock, "clock");
+        SqlOptzCacheFactory factory = cacheFactory == null ? SqlOptzCacheFactory.defaultFactory() : cacheFactory;
         this.dedupeCache = config.dedupeTtl().isZero()
                 ? null
-                : SqlOptzCacheFactory.defaultFactory().createSizeBounded(10_000, config.dedupeTtl(), false);
+                : factory.createSizeBounded(10_000, config.dedupeTtl(), false);
         this.concurrencyGuard = new Semaphore(config.maxConcurrency());
+        // Bounded queue of size maxConcurrency absorbs the brief handoff window between
+        // concurrencyGuard.release() and worker return to getTask(), eliminating spurious DROPPED_BUSY.
         ThreadPoolExecutor exec = new ThreadPoolExecutor(
                 config.maxConcurrency(),
                 config.maxConcurrency(),
                 30L,
                 TimeUnit.SECONDS,
-                new SynchronousQueue<>(),
+                new ArrayBlockingQueue<>(Math.max(1, config.maxConcurrency())),
                 r -> {
                     Thread t = new Thread(r, "sqloptz-explain");
                     t.setDaemon(true);
@@ -222,16 +257,21 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             metrics.record(Result.DROPPED_BUSY);
             return false;
         }
-        // 5. Consume rate-limit quota atomically
-        if (!tryConsumeRateLimit()) {
-            concurrencyGuard.release();
-            metrics.record(Result.DROPPED_RATE_LIMIT);
-            return false;
-        }
-        // 6. Atomic dedupe reservation immediately before dispatch
+        // 5. Atomic dedupe reservation BEFORE consuming rate-limit quota so thundering herds
+        // losing putIfAbsent never burn the per-minute budget.
         if (dedupeCache != null && !dedupeCache.putIfAbsent(fingerprint, Boolean.TRUE)) {
             concurrencyGuard.release();
             metrics.record(Result.DROPPED_DEDUPE);
+            return false;
+        }
+        // 6. Lock-free rate-limit consumption; roll back dedupe if quota was just exhausted.
+        long minute = clock.millis() / 60_000L;
+        if (!tryConsumeRateLimit(minute)) {
+            if (dedupeCache != null) {
+                dedupeCache.invalidate(fingerprint);
+            }
+            concurrencyGuard.release();
+            metrics.record(Result.DROPPED_RATE_LIMIT);
             return false;
         }
 
@@ -246,6 +286,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             metrics.record(Result.SUBMITTED);
             return true;
         } catch (RejectedExecutionException e) {
+            releaseRateLimit(minute);
             concurrencyGuard.release();
             if (dedupeCache != null) {
                 dedupeCache.invalidate(fingerprint);
@@ -268,19 +309,44 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
 
     private boolean isRateLimited() {
         long minute = clock.millis() / 60_000L;
-        synchronized (rateLimitLock) {
-            return minute == currentMinute && countInMinute >= config.maxPerMinute();
+        long packed = rateLimitState.get();
+        if (packed < 0L) {
+            return false;
+        }
+        long stateMinute = packed >>> 32;
+        int count = (int) packed;
+        return stateMinute == minute && count >= config.maxPerMinute();
+    }
+
+    private boolean tryConsumeRateLimit(long minute) {
+        while (true) {
+            long packed = rateLimitState.get();
+            long stateMinute = packed < 0L ? -1L : (packed >>> 32);
+            int count = (stateMinute == minute) ? (int) packed : 0;
+            if (count >= config.maxPerMinute()) {
+                return false;
+            }
+            long next = (minute << 32) | ((count + 1L) & 0xFFFFFFFFL);
+            if (rateLimitState.compareAndSet(packed, next)) {
+                return true;
+            }
         }
     }
 
-    private boolean tryConsumeRateLimit() {
-        long minute = clock.millis() / 60_000L;
-        synchronized (rateLimitLock) {
-            if (minute != currentMinute) {
-                currentMinute = minute;
-                countInMinute = 0;
+    private void releaseRateLimit(long minute) {
+        while (true) {
+            long packed = rateLimitState.get();
+            if (packed < 0L || (packed >>> 32) != minute) {
+                return;
             }
-            return ++countInMinute <= config.maxPerMinute();
+            int count = (int) packed;
+            if (count <= 0) {
+                return;
+            }
+            long next = (minute << 32) | ((count - 1L) & 0xFFFFFFFFL);
+            if (rateLimitState.compareAndSet(packed, next)) {
+                return;
+            }
         }
     }
 
@@ -295,7 +361,11 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
 
             String explainSql;
             if (rewritten.parameterCount > 0) {
-                int majorVersion = conn.getMetaData().getDatabaseMajorVersion();
+                int majorVersion = cachedPgMajorVersion;
+                if (majorVersion < 0) {
+                    majorVersion = conn.getMetaData().getDatabaseMajorVersion();
+                    cachedPgMajorVersion = majorVersion;
+                }
                 if (majorVersion < 16) {
                     metrics.record(Result.SKIPPED_PARAMETERIZED);
                     return;
