@@ -2,8 +2,11 @@ package io.github.wadiobao.sqloptz.metrics;
 
 import io.github.wadiobao.sqloptz.api.EvaluationMetrics;
 import io.github.wadiobao.sqloptz.api.Finding;
+import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.ParseStatus;
+import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.SqlGuardListener;
+import io.github.wadiobao.sqloptz.api.cache.CacheStatsSnapshot;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics;
 import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 import io.micrometer.core.instrument.Counter;
@@ -14,22 +17,24 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Micrometer instrumentation adapter for {@code sql-optz}.
  *
- * <p>Lives in its own {@code sql-optz-micrometer} module so {@code sql-optz-core} remains free of
- * telemetry dependencies and alternative backends (such as OpenTelemetry) can implement the same
- * pure-JDK interfaces ({@link SqlGuardListener}, {@link ExplainMetrics}, {@link EvaluationMetrics}).
- *
- * <p>All hot-path counters are pre-registered or cached in bounded maps to avoid per-event
- * {@code Counter.Builder} allocations and registry lookups.
+ * <p>All hot-path counters—including the bounded overflow fallback matrix ({@code rule="other"})—
+ * are pre-registered or indexed in lock-free arrays keyed by {@code ruleId}, ensuring zero
+ * string-concatenation allocations and zero {@link MeterRegistry} monitor contention on steady-state
+ * and overflow finding traffic.
  *
  * @since 0.1.0
  */
 public final class MicrometerSqlOptzMetrics implements SqlGuardListener, ExplainMetrics, EvaluationMetrics {
 
-    private static final int MAX_FINDING_COUNTERS = 512;
+    private static final int MAX_FINDING_RULE_SLOTS = 128;
+    private static final int SEVERITY_COUNT = Severity.values().length;
+    private static final int MODE_COUNT = Mode.values().length;
+    private static final int MATRIX_SIZE = SEVERITY_COUNT * MODE_COUNT;
 
     private final MeterRegistry registry;
     private final Counter allowedCounter;
@@ -40,7 +45,9 @@ public final class MicrometerSqlOptzMetrics implements SqlGuardListener, Explain
     private final Counter bypassOtherCounter;
     private final Map<ParseStatus, Counter> parseFailureCounters = new EnumMap<>(ParseStatus.class);
     private final Map<Result, Counter> explainCounters = new EnumMap<>(Result.class);
-    private final ConcurrentHashMap<String, Counter> findingCounters = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Counter[]> findingCountersByRule = new ConcurrentHashMap<>();
+    private final AtomicInteger registeredRuleSlots = new AtomicInteger();
+    private final Counter[] otherFindingCounters = new Counter[MATRIX_SIZE];
 
     /**
      * Creates a metrics collector bound to the given {@link MeterRegistry}.
@@ -75,6 +82,16 @@ public final class MicrometerSqlOptzMetrics implements SqlGuardListener, Explain
                     .description("Total async EXPLAIN lifecycle events")
                     .tag("result", result.name().toLowerCase(Locale.ROOT))
                     .register(registry));
+        }
+        for (Severity sev : Severity.values()) {
+            for (Mode mode : Mode.values()) {
+                otherFindingCounters[matrixIndex(sev, mode)] = Counter.builder("sqloptz.findings.total")
+                        .description("Total findings emitted by sql-optz rules and explain analyzer")
+                        .tag("rule", "other")
+                        .tag("severity", sev.name())
+                        .tag("mode", mode.name())
+                        .register(registry);
+            }
         }
     }
 
@@ -125,26 +142,58 @@ public final class MicrometerSqlOptzMetrics implements SqlGuardListener, Explain
     @Override
     public void onFinding(Finding finding) {
         Objects.requireNonNull(finding, "finding");
-        String key = finding.ruleId() + ':' + finding.severity().name() + ':' + finding.mode().name();
-        Counter counter = findingCounters.get(key);
+        int idx = matrixIndex(finding.severity(), finding.mode());
+        String ruleId = finding.ruleId();
+        Counter[] slot = findingCountersByRule.get(ruleId);
+        if (slot == null) {
+            slot = tryAllocateRuleSlot(ruleId);
+        }
+        if (slot == null) {
+            otherFindingCounters[idx].increment();
+            return;
+        }
+        Counter counter = slot[idx];
         if (counter == null) {
-            if (findingCounters.size() < MAX_FINDING_COUNTERS) {
-                counter = findingCounters.computeIfAbsent(key, k -> Counter.builder("sqloptz.findings.total")
-                        .description("Total findings emitted by sql-optz rules and explain analyzer")
-                        .tag("rule", finding.ruleId())
-                        .tag("severity", finding.severity().name())
-                        .tag("mode", finding.mode().name())
-                        .register(registry));
-            } else {
-                counter = Counter.builder("sqloptz.findings.total")
-                        .description("Total findings emitted by sql-optz rules and explain analyzer")
-                        .tag("rule", "other")
-                        .tag("severity", finding.severity().name())
-                        .tag("mode", finding.mode().name())
-                        .register(registry);
+            synchronized (slot) {
+                counter = slot[idx];
+                if (counter == null) {
+                    counter = Counter.builder("sqloptz.findings.total")
+                            .description("Total findings emitted by sql-optz rules and explain analyzer")
+                            .tag("rule", ruleId)
+                            .tag("severity", finding.severity().name())
+                            .tag("mode", finding.mode().name())
+                            .register(registry);
+                    slot[idx] = counter;
+                }
             }
         }
         counter.increment();
+    }
+
+    private Counter[] tryAllocateRuleSlot(String ruleId) {
+        Counter[] existing = findingCountersByRule.get(ruleId);
+        if (existing != null) {
+            return existing;
+        }
+        while (true) {
+            int current = registeredRuleSlots.get();
+            if (current >= MAX_FINDING_RULE_SLOTS) {
+                return null;
+            }
+            if (registeredRuleSlots.compareAndSet(current, current + 1)) {
+                Counter[] fresh = new Counter[MATRIX_SIZE];
+                Counter[] prev = findingCountersByRule.putIfAbsent(ruleId, fresh);
+                if (prev != null) {
+                    registeredRuleSlots.decrementAndGet();
+                    return prev;
+                }
+                return fresh;
+            }
+        }
+    }
+
+    private static int matrixIndex(Severity severity, Mode mode) {
+        return severity.ordinal() * MODE_COUNT + mode.ordinal();
     }
 
     @Override

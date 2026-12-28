@@ -51,7 +51,13 @@ public final class RulePackLoader {
         }
         found.sort(Comparator.comparing(p -> p.id().toLowerCase(Locale.ROOT)));
         for (RulePack pack : found) {
-            byId.putIfAbsent(pack.id().toLowerCase(Locale.ROOT), pack);
+            String id = pack.id().toLowerCase(Locale.ROOT);
+            RulePack existing = byId.putIfAbsent(id, pack);
+            if (existing != null && existing.getClass() != pack.getClass()) {
+                throw new IllegalStateException(
+                        "Duplicate RulePack ID '" + id + "' registered by both "
+                                + existing.getClass().getName() + " and " + pack.getClass().getName());
+            }
         }
         return List.copyOf(byId.values());
     }

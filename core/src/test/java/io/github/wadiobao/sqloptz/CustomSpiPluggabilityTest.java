@@ -1,6 +1,7 @@
 package io.github.wadiobao.sqloptz;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.wadiobao.sqloptz.api.Effects;
 import io.github.wadiobao.sqloptz.api.Mode;
@@ -14,6 +15,7 @@ import io.github.wadiobao.sqloptz.api.cache.CacheStatsSnapshot;
 import io.github.wadiobao.sqloptz.api.cache.SqlOptzCache;
 import io.github.wadiobao.sqloptz.api.cache.SqlOptzCacheFactory;
 import io.github.wadiobao.sqloptz.api.metadata.SemanticTagParser;
+import io.github.wadiobao.sqloptz.api.pack.RulePackConfig;
 import io.github.wadiobao.sqloptz.api.parse.ParserConfig;
 import io.github.wadiobao.sqloptz.api.parse.SqlParserBackend;
 import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
@@ -96,7 +98,16 @@ class CustomSpiPluggabilityTest {
 
         assertThat(SemanticTagParser.parse("regular comment without annotations")).isEmpty();
         assertThat(SemanticTagParser.parse(null)).isEmpty();
-        assertThat(SemanticTagParser.parse("x".repeat(10_000) + "@sqloptz:pii")).isEmpty();
+        assertThat(SemanticTagParser.parse("x".repeat(20_000) + "@sqloptz:pii")).isEmpty();
+        // M-4: Reject spaces/commas inside tag arguments
+        assertThat(SemanticTagParser.parse("@sqloptz:tenant-scoped(a, b)")).containsEntry("tenant-scoped", "");
+
+        // M-1: RulePackConfig.getBoolean rejects typos ("yes", "1", "ture") instead of failing open
+        RulePackConfig badCfg = new RulePackConfig(Map.of("require-limit", "yes", "enabled", "ture"));
+        assertThatThrownBy(() -> badCfg.getBoolean("require-limit", true))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> badCfg.getBoolean("enabled", true))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

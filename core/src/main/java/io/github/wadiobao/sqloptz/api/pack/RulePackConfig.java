@@ -54,16 +54,37 @@ public final class RulePackConfig {
         return key != null && normalizedValues.containsKey(normalizeKey(key));
     }
 
-    /** Returns the boolean value for {@code key}, or {@code defaultValue} when absent/unparseable. */
+    /**
+     * Returns the boolean value for {@code key}, or {@code defaultValue} when absent.
+     *
+     * <p>Strictly requires {@code "true"} or {@code "false"} (case-insensitive) for string values
+     * so typos such as {@code "yes"}, {@code "1"}, or {@code "ture"} fail fast at startup instead
+     * of silently resolving to {@code false} (fail-open).
+     *
+     * @throws IllegalArgumentException if a non-boolean value is configured
+     */
     public boolean getBoolean(String key, boolean defaultValue) {
         Object val = lookup(key);
+        if (val == null) {
+            return defaultValue;
+        }
         if (val instanceof Boolean b) {
             return b;
         }
-        if (val instanceof String s && !s.isBlank()) {
-            return Boolean.parseBoolean(s.trim());
+        if (val instanceof String s) {
+            String trimmed = s.trim();
+            if (trimmed.isEmpty()) {
+                return defaultValue;
+            }
+            if ("true".equalsIgnoreCase(trimmed)) {
+                return true;
+            }
+            if ("false".equalsIgnoreCase(trimmed)) {
+                return false;
+            }
         }
-        return defaultValue;
+        throw new IllegalArgumentException(
+                "Invalid boolean value for sql-optz pack property '" + key + "': expected true or false");
     }
 
     /** Returns the integer value for {@code key}, or {@code defaultValue} when absent/unparseable. */

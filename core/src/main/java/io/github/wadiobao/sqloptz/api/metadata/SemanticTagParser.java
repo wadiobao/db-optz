@@ -24,7 +24,7 @@ public final class SemanticTagParser {
     /** Prefix marking semantic tags inside free-form schema comments. */
     public static final String PREFIX = "@sqloptz:";
 
-    private static final int MAX_COMMENT_LENGTH = 4_096;
+    private static final int MAX_COMMENT_LENGTH = 16_384;
     private static final int MAX_TAG_LENGTH = 64;
     private static final int MAX_ARG_LENGTH = 128;
 
@@ -93,7 +93,7 @@ public final class SemanticTagParser {
             char c = arg.charAt(i);
             boolean ok = (c >= 'a' && c <= 'z')
                     || (c >= '0' && c <= '9')
-                    || c == '_' || c == '-' || c == '.' || c == ',' || c == ' ';
+                    || c == '_' || c == '-' || c == '.';
             if (!ok) {
                 return false;
             }

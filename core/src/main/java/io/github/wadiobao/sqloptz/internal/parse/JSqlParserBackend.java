@@ -20,8 +20,11 @@ import net.sf.jsqlparser.statement.Statements;
  */
 public final class JSqlParserBackend implements SqlParserBackend {
 
-    /** Shared stateless instance (analyzer is constructed per parse config's pure-function set). */
+    /** Shared stateless instance (reuses DEFAULT_ANALYZER when config uses DEFAULT_PURE_FUNCTIONS). */
     public static final JSqlParserBackend INSTANCE = new JSqlParserBackend();
+
+    private static final StatementAnalyzer DEFAULT_ANALYZER =
+            new StatementAnalyzer(ParserConfig.DEFAULT_PURE_FUNCTIONS);
 
     @Override
     public String name() {
@@ -30,7 +33,9 @@ public final class JSqlParserBackend implements SqlParserBackend {
 
     @Override
     public SqlStatementInfo parseUncached(String sql, String fingerprint, ParserConfig config) {
-        StatementAnalyzer analyzer = new StatementAnalyzer(config.pureFunctions());
+        StatementAnalyzer analyzer = config.pureFunctions() == ParserConfig.DEFAULT_PURE_FUNCTIONS
+                ? DEFAULT_ANALYZER
+                : new StatementAnalyzer(config.pureFunctions());
         long budgetNanos = config.parseTimeout().toNanos();
         long start = System.nanoTime();
         try {
@@ -86,7 +91,7 @@ public final class JSqlParserBackend implements SqlParserBackend {
         return new SqlStatementInfo(ParseStatus.OK, infos, null, hasInteriorSemicolon(sql), fingerprint);
     }
 
-    /** True if a semicolon appears anywhere except as the last non-blank character. */
+    /** True if a semicolon appears anywhere except as the last non-blank character (zero-copy). */
     static boolean hasInteriorSemicolon(String sql) {
         int end = sql.length();
         while (end > 0 && Character.isWhitespace(sql.charAt(end - 1))) {
@@ -95,7 +100,8 @@ public final class JSqlParserBackend implements SqlParserBackend {
         if (end > 0 && sql.charAt(end - 1) == ';') {
             end--;
         }
-        return sql.substring(0, end).indexOf(';') >= 0;
+        int idx = sql.indexOf(';');
+        return idx >= 0 && idx < end;
     }
 
     /** Returns only the exception simple class name so parser error messages never leak SQL literals. */

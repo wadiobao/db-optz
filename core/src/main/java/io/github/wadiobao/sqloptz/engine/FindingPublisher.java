@@ -98,7 +98,9 @@ public final class FindingPublisher {
     }
 
     private boolean shouldLog(Finding finding) {
-        if (recentlyLogged == null) {
+        if (recentlyLogged == null
+                || "ENGINE_CONTROL_CHANGE".equals(finding.ruleId())
+                || "ENGINE_BYPASS".equals(finding.ruleId())) {
             return true;
         }
         String key = finding.ruleId() + ':' + finding.fingerprint() + ':' + finding.mode();
@@ -121,8 +123,21 @@ public final class FindingPublisher {
      * one log line.
      */
     static String sanitize(String text) {
-        StringBuilder out = new StringBuilder(text.length());
-        for (int i = 0; i < text.length(); i++) {
+        // Zero-allocation fast path when no control characters are present (99.9%+ of findings).
+        int len = text.length();
+        int firstControl = -1;
+        for (int i = 0; i < len; i++) {
+            if (Character.isISOControl(text.charAt(i))) {
+                firstControl = i;
+                break;
+            }
+        }
+        if (firstControl < 0) {
+            return text;
+        }
+        StringBuilder out = new StringBuilder(len);
+        out.append(text, 0, firstControl);
+        for (int i = firstControl; i < len; i++) {
             char c = text.charAt(i);
             out.append(Character.isISOControl(c) ? ' ' : c);
         }

@@ -12,6 +12,7 @@ import io.github.wadiobao.sqloptz.internal.parse.JSqlParserBackend;
 import java.util.Comparator;
 import java.util.Objects;
 import java.util.ServiceLoader;
+import java.util.function.Function;
 
 /**
  * Standard {@link SqlStatementParser} combining length/blank guards, weight-bounded caching via
@@ -24,9 +25,14 @@ import java.util.ServiceLoader;
  */
 public final class CachingSqlParser implements SqlStatementParser {
 
+    /** Fixed per-entry object overhead (bytes) included when cacheMaxWeight >= 4096. */
+    private static final int ENTRY_OVERHEAD_WEIGHT = 512;
+
     private final ParserConfig config;
     private final SqlParserBackend backend;
     private final SqlOptzCache<String, SqlStatementInfo> cache;
+    /** Pre-bound loader eliminates per-call lambda allocation on warm cache hits. */
+    private final Function<String, SqlStatementInfo> loader = this::parseUncached;
 
     /**
      * Creates a parser with explicit backend and cache factory.
@@ -42,9 +48,12 @@ public final class CachingSqlParser implements SqlStatementParser {
         this.config = Objects.requireNonNull(config, "config");
         this.backend = Objects.requireNonNull(backend, "backend");
         Objects.requireNonNull(cacheFactory, "cacheFactory");
+        long maxWeight = config.cacheMaxWeight();
         this.cache = cacheFactory.createWeightBounded(
-                config.cacheMaxWeight(),
-                String::length,
+                maxWeight,
+                maxWeight >= 4_096L
+                        ? sql -> ENTRY_OVERHEAD_WEIGHT + Math.min(sql.length(), 1_000_000) * 2
+                        : String::length,
                 config.cacheExpireAfterAccess(),
                 true);
     }
@@ -103,7 +112,7 @@ public final class CachingSqlParser implements SqlStatementParser {
             return SqlStatementInfo.failed(ParseStatus.TOO_LONG,
                     "sql longer than " + config.maxSqlLength() + " characters");
         }
-        return cache.get(sql, this::parseUncached);
+        return cache.get(sql, loader);
     }
 
     @Override
