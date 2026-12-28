@@ -10,7 +10,7 @@
   <packaging>pom</packaging>
 
   <name>sql-optz</name>
-  <description>SQL guard and lint library for JDBC: blocks unsafe statements, flags anti-patterns and explains slow queries.</description>
+  <description>Fail-closed SQL security guard, PostgreSQL performance linter, provably-safe SQL rewriter, and async EXPLAIN (FORMAT JSON) analyzer for Java 17+ and Spring Boot 3.</description>
   <url>https://github.com/wadiobao/sql-optz</url>
 
   <licenses>
@@ -114,6 +114,26 @@
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-configuration-processor</artifactId>
         <version>${spring-boot.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-actuator</artifactId>
+        <version>${spring-boot.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-aop</artifactId>
+        <version>${spring-boot.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.flywaydb</groupId>
+        <artifactId>flyway-core</artifactId>
+        <version>11.7.2</version>
+      </dependency>
+      <dependency>
+        <groupId>com.zaxxer</groupId>
+        <artifactId>HikariCP</artifactId>
+        <version>6.3.0</version>
       </dependency>
 
       <!-- Test -->

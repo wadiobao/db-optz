@@ -12,58 +12,47 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Runs the registered rules against a SQL text and decides whether it may
- * proceed.
+ * Runs the registered rules against a SQL text and decides whether it may proceed.
  *
  * <h2>What each {@link Mode} does</h2>
  * <ul>
- * <li>{@link Mode#OFF}: the rule is not run.</li>
- * <li>{@link Mode#OBSERVE}: findings are recorded, without suggestions; nothing
- * is blocked.</li>
- * <li>{@link Mode#SUGGEST}: findings are recorded with suggestions; nothing is
- * blocked.</li>
- * <li>{@link Mode#ENFORCE}: as above, and a rule that asks for blocking blocks
- * the statement.</li>
+ *   <li>{@link Mode#OFF}: the rule is not run.</li>
+ *   <li>{@link Mode#OBSERVE}: findings are recorded, without suggestions; nothing is blocked.</li>
+ *   <li>{@link Mode#SUGGEST}: findings are recorded with suggestions; nothing is blocked.</li>
+ *   <li>{@link Mode#ENFORCE}: as above, and a rule that asks for blocking blocks the statement.</li>
  * </ul>
  *
- * <h2>Fail-closed policy</h2>
- * A statement that cannot be analysed is blocked when at least one
- * {@link RuleCategory#GUARD}
- * rule runs in {@link Mode#ENFORCE}. Otherwise it is let through and a finding
- * is recorded. The
- * same applies when a guard rule or the engine itself fails while analysing.
+ * <h2>Fail-closed policy &amp; escape hatches</h2>
+ * A statement that cannot be analysed is blocked when at least one {@link RuleCategory#GUARD} rule
+ * runs in {@link Mode#ENFORCE}. Operators can temporarily bypass checks via:
+ * <ul>
+ *   <li>{@link RuntimeControl}: live global kill-switch, {@code dryRun} toggle, or per-rule mode
+ *       overrides without restarting the JVM.</li>
+ *   <li>{@link SqlOptzBypass}: thread-scoped programmatic bypass for trusted code paths (always
+ *       records an {@code ENGINE_BYPASS} audit finding).</li>
+ * </ul>
  *
- * <h2>Dry run</h2>
- * With {@code dryRun}, every decision to block is made and reported as a
- * finding, but nothing is
- * actually blocked. Use it to see what {@link Mode#ENFORCE} would do before
- * turning it on.
- *
- * <p>
- * Instances are thread-safe if the rules are.
+ * <p>Instances are thread-safe if the rules are.
  */
 public final class RuleEngine {
 
     private static final String ENGINE = "engine";
+    private static final int MAX_REASON_LENGTH = 120;
 
     private final SqlParser parser;
     private final RuleRegistry registry;
     private final ModeResolver modes;
     private final Clock clock;
-    private final boolean dryRun;
+    private final RuntimeControl runtimeControl;
     private final SchemaMetadata schemaMetadata;
     private final EvaluationMetrics evaluationMetrics;
 
-    /**
-     * Creates an engine without database schema metadata.
-     */
+    /** Creates an engine without database schema metadata. */
     public RuleEngine(SqlParser parser, RuleRegistry registry, ModeResolver modes, Clock clock, boolean dryRun) {
         this(parser, registry, modes, clock, dryRun, SchemaMetadata.EMPTY, EvaluationMetrics.NOOP);
     }
 
-    /**
-     * Creates an engine with optional database schema metadata for metadata-aware rules.
-     */
+    /** Creates an engine with optional database schema metadata for metadata-aware rules. */
     public RuleEngine(
             SqlParser parser,
             RuleRegistry registry,
@@ -74,17 +63,7 @@ public final class RuleEngine {
         this(parser, registry, modes, clock, dryRun, schemaMetadata, EvaluationMetrics.NOOP);
     }
 
-    /**
-     * Creates an engine with optional schema metadata and evaluation metrics callback.
-     *
-     * @param parser            parses and caches SQL texts
-     * @param registry          the rules to run
-     * @param modes             decides the mode of each rule
-     * @param clock             source of timestamps for findings
-     * @param dryRun            if {@code true}, report what would be blocked without blocking it
-     * @param schemaMetadata    read-only schema metadata lookup; never {@code null}
-     * @param evaluationMetrics optional evaluation metrics callback; {@code null} treated as no-op
-     */
+    /** Creates an engine with optional schema metadata and evaluation metrics callback. */
     public RuleEngine(
             SqlParser parser,
             RuleRegistry registry,
@@ -93,21 +72,44 @@ public final class RuleEngine {
             boolean dryRun,
             SchemaMetadata schemaMetadata,
             EvaluationMetrics evaluationMetrics) {
+        this(parser, registry, modes, clock, RuntimeControl.defaultControl(dryRun), schemaMetadata, evaluationMetrics);
+    }
+
+    /**
+     * Creates an engine with a shared {@link RuntimeControl} for live kill-switch and mode updates.
+     *
+     * @param parser            parses and caches SQL texts
+     * @param registry          the rules to run
+     * @param modes             base static mode resolver
+     * @param clock             source of timestamps for findings
+     * @param runtimeControl    live runtime kill-switch and mode override controller; never {@code null}
+     * @param schemaMetadata    read-only schema metadata lookup; never {@code null}
+     * @param evaluationMetrics optional evaluation metrics callback; {@code null} treated as no-op
+     * @since 0.2.0
+     */
+    public RuleEngine(
+            SqlParser parser,
+            RuleRegistry registry,
+            ModeResolver modes,
+            Clock clock,
+            RuntimeControl runtimeControl,
+            SchemaMetadata schemaMetadata,
+            EvaluationMetrics evaluationMetrics) {
         this.parser = Objects.requireNonNull(parser, "parser");
         this.registry = Objects.requireNonNull(registry, "registry");
         this.modes = Objects.requireNonNull(modes, "modes");
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.dryRun = dryRun;
+        this.runtimeControl = Objects.requireNonNull(runtimeControl, "runtimeControl");
         this.schemaMetadata = Objects.requireNonNull(schemaMetadata, "schemaMetadata");
         this.evaluationMetrics = evaluationMetrics == null ? EvaluationMetrics.NOOP : evaluationMetrics;
     }
 
-    /**
-     * Analyses a SQL text without bound parameter hints.
-     *
-     * @param sql the text about to be sent to the database; may be {@code null}
-     * @return the findings and, if the statement must not run, the exception to throw
-     */
+    /** Returns the {@link RuntimeControl} governing this engine. */
+    public RuntimeControl runtimeControl() {
+        return runtimeControl;
+    }
+
+    /** Analyses a SQL text without bound parameter hints. */
     public Outcome evaluate(String sql) {
         return evaluate(sql, ParamHints.EMPTY);
     }
@@ -116,39 +118,54 @@ public final class RuleEngine {
      * Analyses a SQL text together with optional literal-free parameter hints from a
      * {@link java.sql.PreparedStatement}. Never throws; an unexpected failure is handled by the
      * same fail-closed policy.
-     *
-     * @param sql        the text about to be sent to the database; may be {@code null}
-     * @param paramHints literal-free hints about bound parameters; {@code null} treated as empty
-     * @return the findings and, if the statement must not run, the exception to throw
      */
     public Outcome evaluate(String sql, ParamHints paramHints) {
+        if (!runtimeControl.isEnabled()) {
+            safeRecordBypass("kill_switch");
+            return new Outcome(List.of(), null);
+        }
+
         String id = Fingerprints.hash(sql == null ? "" : sql);
+        SqlOptzBypass.Scope bypass = SqlOptzBypass.current();
+        if (bypass != null && bypass.suppressAll()) {
+            safeRecordBypass("all");
+            safeRecordEvaluation(true);
+            return new Outcome(List.of(bypassNotice(id, "all", bypass.reason())), null);
+        }
+
         ParamHints hints = paramHints == null ? ParamHints.EMPTY : paramHints;
         List<Finding> findings = new ArrayList<>();
         Outcome outcome;
         try {
-            outcome = doEvaluate(sql, id, hints, findings);
+            outcome = doEvaluate(sql, id, hints, bypass, findings);
         } catch (RuntimeException e) {
             outcome = failure(findings, id, "internal error while analysing the statement");
         }
-        try {
-            evaluationMetrics.recordEvaluation(outcome.allowed());
-        } catch (RuntimeException ignored) {
-            // Metrics failures must never interfere with evaluation outcomes.
-        }
+        safeRecordEvaluation(outcome.allowed());
         return outcome;
     }
 
-    private Outcome doEvaluate(String sql, String id, ParamHints paramHints, List<Finding> findings) {
+    private Outcome doEvaluate(
+            String sql,
+            String id,
+            ParamHints paramHints,
+            SqlOptzBypass.Scope bypass,
+            List<Finding> findings) {
         SqlStatementInfo info = parser.parse(sql);
 
         if (!analysable(info)) {
-            return unanalysable(info, id, findings);
+            safeRecordParseFailure(info.parsed() ? ParseStatus.FAILED : info.status());
+            return unanalysable(info, id, bypass, findings);
         }
 
         RuleContext context = new RuleContext(info, id, schemaMetadata, paramHints);
         for (SqlRule rule : registry.rules()) {
-            Mode mode = modes.modeOf(rule);
+            if (bypass != null && bypass.suppresses(rule.id())) {
+                safeRecordBypass("rule");
+                findings.add(bypassNotice(id, rule.id(), bypass.reason()));
+                continue;
+            }
+            Mode mode = runtimeControl.effectiveMode(rule, modes);
             if (mode == Mode.OFF) {
                 continue;
             }
@@ -171,7 +188,7 @@ public final class RuleEngine {
                 findings.add(finding(rule.id(), detected.severity(), mode, id, detected.message(), suggestion));
 
                 if (detected.blocking() && mode == Mode.ENFORCE) {
-                    if (dryRun) {
+                    if (runtimeControl.isDryRun()) {
                         findings.add(dryRunNotice(rule.id(), id));
                     } else {
                         return blocked(findings, rule.id(), Reason.RULE_VIOLATION, id,
@@ -188,15 +205,19 @@ public final class RuleEngine {
                 && info.statements().stream().noneMatch(s -> s.kind() == StatementKind.UNKNOWN);
     }
 
-    private Outcome unanalysable(SqlStatementInfo info, String id, List<Finding> findings) {
-        // Deliberately generic: the parser's own message may contain fragments of the
-        // SQL text.
+    private Outcome unanalysable(
+            SqlStatementInfo info,
+            String id,
+            SqlOptzBypass.Scope bypass,
+            List<Finding> findings) {
         String why = info.parsed()
                 ? "contains a statement that could not be interpreted"
                 : "could not be parsed (" + info.status() + ")";
 
         SqlRule enforcingGuard = registry.rules().stream()
-                .filter(r -> r.category() == RuleCategory.GUARD && modes.modeOf(r) == Mode.ENFORCE)
+                .filter(r -> r.category() == RuleCategory.GUARD
+                        && runtimeControl.effectiveMode(r, modes) == Mode.ENFORCE
+                        && (bypass == null || !bypass.suppresses(r.id())))
                 .findFirst()
                 .orElse(null);
 
@@ -212,7 +233,8 @@ public final class RuleEngine {
 
     private Outcome failure(List<Finding> findings, String id, String message) {
         boolean enforcesGuard = registry.rules().stream()
-                .anyMatch(r -> r.category() == RuleCategory.GUARD && modes.modeOf(r) == Mode.ENFORCE);
+                .anyMatch(r -> r.category() == RuleCategory.GUARD
+                        && runtimeControl.effectiveMode(r, modes) == Mode.ENFORCE);
         if (enforcesGuard) {
             findings.add(finding(ENGINE, Severity.ERROR, Mode.ENFORCE, id, message, null));
             return blocked(findings, ENGINE, Reason.ANALYSIS_ERROR, id, "Statement blocked: " + message);
@@ -221,12 +243,8 @@ public final class RuleEngine {
         return new Outcome(findings, null);
     }
 
-    /**
-     * Ends evaluation with a block, or with a notice only when running in dry-run
-     * mode.
-     */
     private Outcome blocked(List<Finding> findings, String ruleId, Reason reason, String id, String message) {
-        if (dryRun) {
+        if (runtimeControl.isDryRun()) {
             findings.add(dryRunNotice(ruleId, id));
             return new Outcome(findings, null);
         }
@@ -238,7 +256,36 @@ public final class RuleEngine {
                 "dry run: the statement would have been blocked (" + ruleId + ")", null);
     }
 
+    private Finding bypassNotice(String id, String scope, String reason) {
+        String safeReason = reason.length() > MAX_REASON_LENGTH
+                ? reason.substring(0, MAX_REASON_LENGTH) + "..."
+                : reason;
+        return finding("ENGINE_BYPASS", Severity.WARN, Mode.OBSERVE, id,
+                "bypassed (" + scope + "): " + safeReason, null);
+    }
+
     private Finding finding(String ruleId, Severity severity, Mode mode, String id, String message, String suggestion) {
         return new Finding(ruleId, severity, mode, id, message, suggestion, null, Instant.now(clock));
+    }
+
+    private void safeRecordEvaluation(boolean allowed) {
+        try {
+            evaluationMetrics.recordEvaluation(allowed);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void safeRecordParseFailure(ParseStatus status) {
+        try {
+            evaluationMetrics.recordParseFailure(status);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void safeRecordBypass(String scope) {
+        try {
+            evaluationMetrics.recordBypass(scope);
+        } catch (RuntimeException ignored) {
+        }
     }
 }

@@ -1,12 +1,15 @@
 package io.github.wadiobao.sqloptz.bench;
 
+import io.github.wadiobao.sqloptz.api.EvaluationMetrics;
 import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.SqlRule;
 import io.github.wadiobao.sqloptz.api.SqlStatementInfo;
+import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.Outcome;
 import io.github.wadiobao.sqloptz.engine.RuleEngine;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
+import io.github.wadiobao.sqloptz.engine.RuntimeControl;
 import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
 import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import io.github.wadiobao.sqloptz.jdbc.proxy.SmartDataSourceProxy;
@@ -34,9 +37,13 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
 /**
- * JMH microbenchmarks measuring per-statement overhead of {@code sql-optz}.
+ * JMH microbenchmarks measuring per-statement average and percentile latency (p50/p95/p99)
+ * of {@code sql-optz} against a raw JDBC PreparedStatement baseline.
  */
-@BenchmarkMode(org.openjdk.jmh.annotations.Mode.AverageTime)
+@BenchmarkMode({
+    org.openjdk.jmh.annotations.Mode.AverageTime,
+    org.openjdk.jmh.annotations.Mode.SampleTime
+})
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 2, time = 1)
 @Measurement(iterations = 3, time = 1)
@@ -48,50 +55,102 @@ public class SqlOptzBenchmark {
             "SELECT u.id, u.email, o.total FROM users u JOIN orders o ON o.user_id = u.id "
                     + "WHERE u.id = ? AND o.status = ? ORDER BY o.created_at DESC LIMIT 20 OFFSET 0";
 
+    private DataSource rawDataSource;
     private SqlParser cachedParser;
+    private SqlParser missParser;
     private RuleEngine engine;
     private SmartDataSourceProxy proxy;
+    private SmartDataSourceProxy disabledProxy;
     private long missCounter;
 
+    /** Initializes parsers, full rule pack engine, raw baseline, and proxied DataSources. */
     @Setup
     public void setup() {
+        rawDataSource = stubDataSource();
         cachedParser = new SqlParser(ParserConfig.defaults());
         cachedParser.parse(SAMPLE_SQL); // warm cache
+
+        // Small cache ensures each unique SQL triggers a genuine JSqlParser parse without
+        // measuring Caffeine builder allocation inside the benchmark loop.
+        missParser = new SqlParser(new ParserConfig(
+                100_000, Duration.ofSeconds(2), 1, Duration.ofSeconds(1)));
 
         List<SqlRule> rules = new ArrayList<>(RulePresets.allRecommended());
         rules.add(LedgerAppendOnlyRule.of("ledger_entries"));
         rules.add(PiiColumnAccessRule.advisory());
 
+        RuleRegistry registry = new RuleRegistry(rules);
+        ModeResolver modeResolver = new ModeResolver(Mode.ENFORCE, Map.of());
+
         engine = new RuleEngine(
                 cachedParser,
-                new RuleRegistry(rules),
-                new ModeResolver(Mode.ENFORCE, Map.of()),
+                registry,
+                modeResolver,
                 Clock.systemUTC(),
-                false);
+                RuntimeControl.defaultControl(false),
+                SchemaMetadata.EMPTY,
+                EvaluationMetrics.NOOP);
+        proxy = new SmartDataSourceProxy(rawDataSource, engine);
 
-        proxy = new SmartDataSourceProxy(stubDataSource(), engine);
+        RuntimeControl disabledControl = new RuntimeControl(false, false);
+        RuleEngine disabledEngine = new RuleEngine(
+                cachedParser,
+                registry,
+                modeResolver,
+                Clock.systemUTC(),
+                disabledControl,
+                SchemaMetadata.EMPTY,
+                EvaluationMetrics.NOOP);
+        disabledProxy = new SmartDataSourceProxy(rawDataSource, disabledEngine);
     }
 
+    /** Raw JDBC baseline without {@code sql-optz} proxy wrapping. */
+    @Benchmark
+    public boolean rawPreparedStatementBaseline() throws Exception {
+        try (Connection conn = rawDataSource.getConnection();
+                PreparedStatement ps = conn.prepareStatement(SAMPLE_SQL)) {
+            ps.setLong(1, 42L);
+            ps.setString(2, "PAID");
+            return ps.execute();
+        }
+    }
+
+    /** Warm Caffeine AST cache lookup latency. */
     @Benchmark
     public SqlStatementInfo parseCacheHit() {
         return cachedParser.parse(SAMPLE_SQL);
     }
 
+    /** Cold JSqlParser parse latency on a cache miss for a realistic join query. */
     @Benchmark
     public SqlStatementInfo parseCacheMiss() {
-        SqlParser fresh = new SqlParser(new ParserConfig(
-                100_000, Duration.ofSeconds(2), 1, Duration.ofSeconds(1)));
-        return fresh.parse("SELECT id, name FROM users WHERE id = " + (++missCounter));
+        return missParser.parse(
+                "SELECT u.id, u.email, o.total FROM users u JOIN orders o ON o.user_id = u.id "
+                        + "WHERE u.id = " + (++missCounter)
+                        + " AND o.status = ? ORDER BY o.created_at DESC LIMIT 20");
     }
 
+    /** Full rule-pack evaluation (all recommended + fintech rules) on a cached AST. */
     @Benchmark
     public Outcome evaluateFullRulePackCached() {
         return engine.evaluate(SAMPLE_SQL);
     }
 
+    /** End-to-end JDBC proxy PreparedStatement lifecycle with full rule evaluation. */
     @Benchmark
     public boolean proxyPreparedStatementExecute() throws Exception {
         try (Connection conn = proxy.getConnection();
+                PreparedStatement ps = conn.prepareStatement(SAMPLE_SQL)) {
+            ps.setLong(1, 42L);
+            ps.setString(2, "PAID");
+            return ps.execute();
+        }
+    }
+
+    /** End-to-end JDBC proxy PreparedStatement lifecycle when emergency kill-switch is disabled. */
+    @Benchmark
+    public boolean runtimeKillSwitchDisabled() throws Exception {
+        try (Connection conn = disabledProxy.getConnection();
                 PreparedStatement ps = conn.prepareStatement(SAMPLE_SQL)) {
             ps.setLong(1, 42L);
             ps.setString(2, "PAID");

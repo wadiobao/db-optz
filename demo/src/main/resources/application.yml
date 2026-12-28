@@ -1,8 +1,11 @@
+server:
+  port: 8080
+
 spring:
   datasource:
-    url: jdbc:postgresql://localhost:5432/fintech_demo
-    username: app_user
-    password: app_password
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/fintech_demo}
+    username: ${SPRING_DATASOURCE_USERNAME:app_user}
+    password: ${SPRING_DATASOURCE_PASSWORD:app_password}
 
 management:
   endpoints:
@@ -14,6 +17,7 @@ sql-optz:
   enabled: true
   default-mode: ENFORCE
   strict-semicolon: true
+  log-throttle: 0s
   lint:
     large-offset: 1000
   metadata:
@@ -23,8 +27,10 @@ sql-optz:
     enabled: true
     max-concurrency: 2
     sample-rate: 1.0
-    max-per-minute: 60
+    max-per-minute: 120
+    dedupe-ttl: 5s
     min-rows-threshold: 1000
+    statement-timeout: 1s
   fintech:
     ledger-tables:
       - ledger_entries
