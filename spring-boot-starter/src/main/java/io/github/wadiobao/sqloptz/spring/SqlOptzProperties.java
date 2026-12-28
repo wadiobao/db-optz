@@ -3,6 +3,7 @@ package io.github.wadiobao.sqloptz.spring;
 import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.explain.ExplainConfig;
+import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
 import io.github.wadiobao.sqloptz.jdbc.metadata.JdbcMetadataExtractor;
 import io.github.wadiobao.sqloptz.rule.lint.LargeOffsetRule;
 import java.time.Duration;
@@ -58,6 +59,12 @@ public class SqlOptzProperties {
 
     /** Structured JSON audit log settings. */
     private Audit audit = new Audit();
+
+    /** SQL parser and Caffeine cache settings. */
+    private Parser parser = new Parser();
+
+    /** DataSource proxying and migration compatibility settings. */
+    private DataSourceOptions datasource = new DataSourceOptions();
 
     public boolean isEnabled() {
         return enabled;
@@ -161,6 +168,22 @@ public class SqlOptzProperties {
 
     public void setAudit(Audit audit) {
         this.audit = audit;
+    }
+
+    public Parser getParser() {
+        return parser;
+    }
+
+    public void setParser(Parser parser) {
+        this.parser = parser;
+    }
+
+    public DataSourceOptions getDatasource() {
+        return datasource;
+    }
+
+    public void setDatasource(DataSourceOptions datasource) {
+        this.datasource = datasource;
     }
 
     public static class Lint {
@@ -362,6 +385,102 @@ public class SqlOptzProperties {
 
         public void setMinSeverity(Severity minSeverity) {
             this.minSeverity = minSeverity;
+        }
+    }
+
+    public static class Parser {
+
+        private static final ParserConfig DEFAULTS = ParserConfig.defaults();
+
+        /** Maximum SQL text length accepted by the parser (increase for very large ORM queries). */
+        private int maxSqlLength = DEFAULTS.maxSqlLength();
+
+        /** Maximum time budget per SQL parse call. */
+        private Duration parseTimeout = DEFAULTS.parseTimeout();
+
+        /** Maximum Caffeine cache weight in SQL characters. */
+        private long cacheMaxWeight = DEFAULTS.cacheMaxWeight();
+
+        /** Idle expiration for cached SQL summaries. */
+        private Duration cacheExpireAfterAccess = DEFAULTS.cacheExpireAfterAccess();
+
+        /** Additional harmless PostgreSQL functions to add to the pure-function allow-list. */
+        private List<String> pureFunctions = new ArrayList<>();
+
+        public int getMaxSqlLength() {
+            return maxSqlLength;
+        }
+
+        public void setMaxSqlLength(int maxSqlLength) {
+            this.maxSqlLength = maxSqlLength;
+        }
+
+        public Duration getParseTimeout() {
+            return parseTimeout;
+        }
+
+        public void setParseTimeout(Duration parseTimeout) {
+            this.parseTimeout = parseTimeout;
+        }
+
+        public long getCacheMaxWeight() {
+            return cacheMaxWeight;
+        }
+
+        public void setCacheMaxWeight(long cacheMaxWeight) {
+            this.cacheMaxWeight = cacheMaxWeight;
+        }
+
+        public Duration getCacheExpireAfterAccess() {
+            return cacheExpireAfterAccess;
+        }
+
+        public void setCacheExpireAfterAccess(Duration cacheExpireAfterAccess) {
+            this.cacheExpireAfterAccess = cacheExpireAfterAccess;
+        }
+
+        public List<String> getPureFunctions() {
+            return pureFunctions;
+        }
+
+        public void setPureFunctions(List<String> pureFunctions) {
+            this.pureFunctions = pureFunctions;
+        }
+
+        public ParserConfig toParserConfig() {
+            ParserConfig base = new ParserConfig(
+                    maxSqlLength, parseTimeout, cacheMaxWeight, cacheExpireAfterAccess);
+            return pureFunctions.isEmpty() ? base : base.withPureFunctions(pureFunctions);
+        }
+    }
+
+    public static class DataSourceOptions {
+
+        /** DataSource bean names that must NOT be wrapped by {@code SmartDataSourceProxy}. */
+        private List<String> excludeBeanNames = new ArrayList<>(
+                List.of("flywayDataSource", "liquibaseDataSource"));
+
+        /**
+         * When {@code true}, automatically unwraps {@code SmartDataSourceProxy} for Flyway and
+         * Liquibase migrations so startup DDL never trips {@code GUARD_READ_ONLY} or
+         * {@code GUARD_MULTI_STATEMENT}.
+         */
+        private boolean unwrapForMigrations = true;
+
+        public List<String> getExcludeBeanNames() {
+            return excludeBeanNames;
+        }
+
+        public void setExcludeBeanNames(List<String> excludeBeanNames) {
+            this.excludeBeanNames = excludeBeanNames;
+        }
+
+        public boolean isUnwrapForMigrations() {
+            return unwrapForMigrations;
+        }
+
+        public void setUnwrapForMigrations(boolean unwrapForMigrations) {
+            this.unwrapForMigrations = unwrapForMigrations;
         }
     }
 }

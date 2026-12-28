@@ -8,8 +8,10 @@ import io.github.wadiobao.sqloptz.audit.AuditLogListener;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
+import io.github.wadiobao.sqloptz.engine.RuntimeControl;
 import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
 import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
+import io.github.wadiobao.sqloptz.jdbc.proxy.SmartDataSourceProxy;
 import io.github.wadiobao.sqloptz.metrics.MicrometerSqlOptzMetrics;
 import io.github.wadiobao.sqloptz.rule.fintech.LedgerAppendOnlyRule;
 import io.github.wadiobao.sqloptz.rule.fintech.PiiColumnAccessRule;
@@ -26,12 +28,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import javax.sql.DataSource;
+import org.aspectj.lang.annotation.Aspect;
+import org.flywaydb.core.Flyway;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.flyway.FlywayConfigurationCustomizer;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -39,23 +47,29 @@ import org.springframework.context.annotation.Configuration;
 /**
  * Spring Boot auto-configuration for {@code sql-optz}.
  *
- * <p>Automatically registers {@link SqlParser}, {@link RuleRegistry} (merging built-in rules with
- * any user-defined {@link SqlRule} beans), {@link ModeResolver}, {@link FindingPublisher},
- * optional Micrometer metrics when a {@link MeterRegistry} bean is present, and a
- * {@link SqlOptzDataSourceBeanPostProcessor} that wraps every {@link DataSource} bean.
+ * <p>Registers {@link ParserConfig}, {@link SqlParser}, {@link RuleRegistry}, {@link ModeResolver},
+ * {@link RuntimeControl}, {@link FindingPublisher}, {@link SqlOptzDataSourceBeanPostProcessor},
+ * and optional integrations for Micrometer, Spring Boot Actuator ({@code /actuator/sqloptz}),
+ * Spring AOP ({@code @SqlOptzBypass}), and Flyway migration DataSource unwrapping.
  *
  * @since 0.1.0
  */
-@AutoConfiguration
+@AutoConfiguration(afterName = {
+        "org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.export.simple.SimpleMetricsExportAutoConfiguration"
+})
 @ConditionalOnClass(DataSource.class)
 @ConditionalOnProperty(prefix = "sql-optz", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(SqlOptzProperties.class)
 public class SqlOptzAutoConfiguration {
 
+    private static final Logger LOG = LoggerFactory.getLogger(SqlOptzAutoConfiguration.class);
+
     @Bean
     @ConditionalOnMissingBean
-    public ParserConfig sqlOptzParserConfig() {
-        return ParserConfig.defaults();
+    public ParserConfig sqlOptzParserConfig(SqlOptzProperties properties) {
+        return properties.getParser().toParserConfig();
     }
 
     @Bean
@@ -68,6 +82,12 @@ public class SqlOptzAutoConfiguration {
     @ConditionalOnMissingBean
     public ModeResolver sqlOptzModeResolver(SqlOptzProperties properties) {
         return new ModeResolver(properties.getDefaultMode(), properties.getRules());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public RuntimeControl sqlOptzRuntimeControl(SqlOptzProperties properties) {
+        return new RuntimeControl(properties.isEnabled(), properties.isDryRun());
     }
 
     @Bean
@@ -119,6 +139,7 @@ public class SqlOptzAutoConfiguration {
             ObjectProvider<SqlParser> parserProvider,
             ObjectProvider<RuleRegistry> registryProvider,
             ObjectProvider<ModeResolver> modeResolverProvider,
+            ObjectProvider<RuntimeControl> runtimeControlProvider,
             ObjectProvider<FindingPublisher> publisherProvider,
             ObjectProvider<ExplainMetrics> explainMetricsProvider,
             ObjectProvider<EvaluationMetrics> evaluationMetricsProvider) {
@@ -127,6 +148,7 @@ public class SqlOptzAutoConfiguration {
                 parserProvider,
                 registryProvider,
                 modeResolverProvider,
+                runtimeControlProvider,
                 publisherProvider,
                 explainMetricsProvider,
                 evaluationMetricsProvider);
@@ -143,6 +165,51 @@ public class SqlOptzAutoConfiguration {
             MicrometerSqlOptzMetrics metrics = new MicrometerSqlOptzMetrics(registry);
             metrics.bindParserCache(parser);
             return metrics;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(Endpoint.class)
+    static class ActuatorConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean
+        SqlOptzActuatorEndpoint sqlOptzActuatorEndpoint(
+                RuntimeControl runtimeControl,
+                RuleRegistry registry,
+                ModeResolver modeResolver,
+                SqlParser parser) {
+            return new SqlOptzActuatorEndpoint(runtimeControl, registry, modeResolver, parser);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(Aspect.class)
+    static class AopBypassConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean
+        SqlOptzBypassAspect sqlOptzBypassAspect() {
+            return new SqlOptzBypassAspect();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass({Flyway.class, FlywayConfigurationCustomizer.class})
+    static class FlywayMigrationConfiguration {
+
+        @Bean
+        FlywayConfigurationCustomizer sqlOptzFlywayDataSourceUnwrapper(SqlOptzProperties properties) {
+            return configuration -> {
+                if (!properties.getDatasource().isUnwrapForMigrations()) {
+                    return;
+                }
+                DataSource ds = configuration.getDataSource();
+                if (ds instanceof SmartDataSourceProxy proxy) {
+                    configuration.dataSource(proxy.delegate());
+                    LOG.info("unwrapped SmartDataSourceProxy for Flyway migrations");
+                }
+            };
         }
     }
 
