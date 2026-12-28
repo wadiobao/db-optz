@@ -74,18 +74,23 @@ public final class UnindexedForeignKeyRule implements SqlRule {
 
             // 2. Multi-table SELECT (JOIN) -> check outgoing FKs between joined tables
             if (stmt.kind() == StatementKind.SELECT && stmt.tables().size() >= 2) {
-                Set<String> queriedNorm = stmt.tables().stream()
-                        .map(t -> stripSchema(t).toLowerCase(Locale.ROOT))
-                        .collect(Collectors.toSet());
+                Set<String> queriedNorm = null;
                 for (String table : stmt.tables()) {
                     Optional<TableMetadata> metaOpt = schema.findTable(table);
-                    if (metaOpt.isEmpty()) {
+                    if (metaOpt.isEmpty() || metaOpt.get().outgoingForeignKeys().isEmpty()) {
                         continue;
                     }
                     for (ForeignKeyMetadata fk : metaOpt.get().outgoingForeignKeys()) {
-                        if (!fk.indexedOnChild()
-                                && !fk.childColumns().isEmpty()
-                                && queriedNorm.contains(fk.referencedTable())) {
+                        if (fk.indexedOnChild() || fk.childColumns().isEmpty()) {
+                            continue;
+                        }
+                        if (queriedNorm == null) {
+                            queriedNorm = new java.util.HashSet<>(stmt.tables().size());
+                            for (String t : stmt.tables()) {
+                                queriedNorm.add(stripSchema(t).toLowerCase(Locale.ROOT));
+                            }
+                        }
+                        if (queriedNorm.contains(fk.referencedTable())) {
                             String cols = String.join(", ", fk.childColumns());
                             return RuleResult.report(
                                     Severity.WARN,

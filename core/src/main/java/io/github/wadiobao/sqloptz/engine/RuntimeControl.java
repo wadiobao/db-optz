@@ -15,11 +15,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * immediately disable enforcement, switch to {@code dryRun}, or downgrade a single noisy rule to
  * {@link Mode#OBSERVE} without restarting the JVM.
  *
- * <p>Instances are thread-safe and optimised for the hot path ({@link AtomicBoolean} reads).
+ * <p>Instances are thread-safe and optimised for the hot path ({@link AtomicBoolean} reads and
+ * zero-allocation empty-map fast paths).
  *
  * @since 0.2.0
  */
 public final class RuntimeControl {
+
+    /** Hard cap on distinct runtime mode overrides to prevent unbounded heap growth. */
+    public static final int MAX_MODE_OVERRIDES = 256;
 
     private final AtomicBoolean enabled;
     private final AtomicBoolean dryRun;
@@ -70,6 +74,7 @@ public final class RuntimeControl {
      *
      * @param ruleId rule identifier; never {@code null} or blank
      * @param mode   override mode, or {@code null} to restore configured mode
+     * @throws IllegalStateException if adding a new override exceeds {@link #MAX_MODE_OVERRIDES}
      */
     public void overrideRuleMode(String ruleId, Mode mode) {
         Objects.requireNonNull(ruleId, "ruleId");
@@ -80,6 +85,10 @@ public final class RuntimeControl {
         if (mode == null) {
             modeOverrides.remove(key);
         } else {
+            if (!modeOverrides.containsKey(key) && modeOverrides.size() >= MAX_MODE_OVERRIDES) {
+                throw new IllegalStateException(
+                        "runtime mode override limit reached (" + MAX_MODE_OVERRIDES + ")");
+            }
             modeOverrides.put(key, mode);
         }
     }
@@ -89,8 +98,25 @@ public final class RuntimeControl {
         modeOverrides.clear();
     }
 
-    /** Returns an immutable snapshot of active runtime per-rule mode overrides. */
+    /**
+     * Zero-allocation lookup of a runtime override by already-normalised uppercase rule ID.
+     *
+     * @param normalizedUpperRuleId uppercase rule identifier
+     * @return active runtime override, or {@code null}
+     * @since 0.3.0
+     */
+    public Mode overrideFor(String normalizedUpperRuleId) {
+        if (modeOverrides.isEmpty()) {
+            return null;
+        }
+        return modeOverrides.get(normalizedUpperRuleId);
+    }
+
+    /** Returns an immutable snapshot of active runtime per-rule mode overrides (for inspection UIs). */
     public Map<String, Mode> modeOverrides() {
+        if (modeOverrides.isEmpty()) {
+            return Map.of();
+        }
         return Map.copyOf(modeOverrides);
     }
 
@@ -99,7 +125,13 @@ public final class RuntimeControl {
      * statically configured {@link ModeResolver}.
      */
     public Mode effectiveMode(SqlRule rule, ModeResolver baseResolver) {
-        Mode override = modeOverrides.get(rule.id().toUpperCase(Locale.ROOT));
+        if (modeOverrides.isEmpty()) {
+            return baseResolver.modeOf(rule);
+        }
+        Mode override = modeOverrides.get(rule.id());
+        if (override == null) {
+            override = modeOverrides.get(rule.id().toUpperCase(Locale.ROOT));
+        }
         return override != null ? override : baseResolver.modeOf(rule);
     }
 }

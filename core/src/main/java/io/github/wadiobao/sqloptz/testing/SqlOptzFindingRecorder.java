@@ -10,24 +10,47 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
- * Thread-safe {@link SqlGuardListener} that records {@code sql-optz} findings during automated
- * tests and asserts that no disallowed guard, lint, N+1, or explain findings were emitted.
+ * Thread-safe, bounded {@link SqlGuardListener} that records {@code sql-optz} findings during
+ * automated tests and asserts that no disallowed guard, lint, N+1, or explain findings were
+ * emitted.
  *
- * <p>Has zero test-framework dependencies so it can be wired directly into production-like Spring
- * Boot test contexts or plain JDBC integration tests, and is automatically consumed by
- * {@code sql-optz-junit}'s {@code @AssertSqlOptzClean} extension.
+ * <p>Uses a bounded {@link ConcurrentLinkedQueue} (capped at {@value #MAX_RECORDED_FINDINGS}) for
+ * O(1) lock-free appends and OOM protection, and exposes a try-with-resources
+ * {@link #bind(SqlOptzFindingRecorder)} scope to prevent {@link ThreadLocal} leaks across tests.
  *
  * @since 0.3.0
  */
 public final class SqlOptzFindingRecorder implements SqlGuardListener {
 
+    /** Maximum number of findings buffered before additional findings are dropped safely. */
+    public static final int MAX_RECORDED_FINDINGS = 10_000;
+
     private static final ThreadLocal<SqlOptzFindingRecorder> ACTIVE = new ThreadLocal<>();
 
-    private final CopyOnWriteArrayList<Finding> findings = new CopyOnWriteArrayList<>();
+    private final ConcurrentLinkedQueue<Finding> findings = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger size = new AtomicInteger(0);
+
+    /**
+     * Binds {@code recorder} to the current thread and returns an {@link AutoCloseable} handle
+     * that restores the previous binding on close.
+     */
+    public static Binding bind(SqlOptzFindingRecorder recorder) {
+        SqlOptzFindingRecorder previous = ACTIVE.get();
+        setActive(recorder);
+        return () -> setActive(previous);
+    }
+
+    /** Auto-closeable thread binding returned by {@link #bind(SqlOptzFindingRecorder)}. */
+    @FunctionalInterface
+    public interface Binding extends AutoCloseable {
+        @Override
+        void close();
+    }
 
     /**
      * Registers {@code recorder} as the active thread-local recorder (used by plain JDBC JUnit 5
@@ -48,14 +71,23 @@ public final class SqlOptzFindingRecorder implements SqlGuardListener {
 
     @Override
     public void onFinding(Finding finding) {
-        if (finding != null) {
+        if (finding == null) {
+            return;
+        }
+        if (size.get() >= MAX_RECORDED_FINDINGS) {
+            return;
+        }
+        if (size.incrementAndGet() <= MAX_RECORDED_FINDINGS) {
             findings.add(finding);
+        } else {
+            size.decrementAndGet();
         }
     }
 
     /** Clears all findings captured so far. */
     public void clear() {
         findings.clear();
+        size.set(0);
     }
 
     /** Returns an immutable snapshot of all captured findings. */

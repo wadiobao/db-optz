@@ -81,18 +81,8 @@ public final class UnboundedSelectRule implements SqlRule {
                 continue;
             }
             String singleTable = stmt.tables().size() == 1 ? stmt.tables().iterator().next() : null;
-            Map<String, Set<String>> eqColsByTable = new HashMap<>();
-            for (ColumnComparisonRef cmp : stmt.columnComparisons()) {
-                if (!cmp.equality()) {
-                    continue;
-                }
-                String table = cmp.table() != null ? cmp.table() : singleTable;
-                if (table != null) {
-                    eqColsByTable
-                            .computeIfAbsent(table.toLowerCase(Locale.ROOT), k -> new HashSet<>())
-                            .add(cmp.column().toLowerCase(Locale.ROOT));
-                }
-            }
+            Map<String, Set<String>> eqColsByTable = null;
+
             for (String table : stmt.tables()) {
                 Optional<TableMetadata> metaOpt = schema.findTable(table);
                 if (metaOpt.isEmpty()) {
@@ -102,6 +92,10 @@ public final class UnboundedSelectRule implements SqlRule {
                 long estRows = meta.stats().bestRowEstimate();
                 if (estRows < minEstimatedRows) {
                     continue;
+                }
+                // Build equality column map lazily only when a large table is actually hit
+                if (eqColsByTable == null) {
+                    eqColsByTable = collectEqualityColumns(stmt, singleTable);
                 }
                 Set<String> eqCols = eqColsByTable.getOrDefault(table.toLowerCase(Locale.ROOT), Set.of());
                 if (eqCols.isEmpty()) {
@@ -119,5 +113,23 @@ public final class UnboundedSelectRule implements SqlRule {
             }
         }
         return RuleResult.pass();
+    }
+
+    private static Map<String, Set<String>> collectEqualityColumns(StatementInfo stmt, String singleTable) {
+        if (stmt.columnComparisons().isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Set<String>> map = new HashMap<>(4);
+        for (ColumnComparisonRef cmp : stmt.columnComparisons()) {
+            if (!cmp.equality()) {
+                continue;
+            }
+            String table = cmp.table() != null ? cmp.table() : singleTable;
+            if (table != null) {
+                map.computeIfAbsent(table.toLowerCase(Locale.ROOT), k -> new HashSet<>(4))
+                        .add(cmp.column().toLowerCase(Locale.ROOT));
+            }
+        }
+        return map;
     }
 }

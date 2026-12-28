@@ -6,6 +6,7 @@ import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.extension.AfterTestExecutionCallback;
 import org.junit.jupiter.api.extension.BeforeTestExecutionCallback;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.platform.commons.support.AnnotationSupport;
 
@@ -14,8 +15,9 @@ import org.junit.platform.commons.support.AnnotationSupport;
  *
  * <p>Uses {@link BeforeTestExecutionCallback} and {@link AfterTestExecutionCallback} so test
  * fixture seeding in {@code @BeforeEach} and cleanup in {@code @AfterEach} are excluded from the
- * test assertion window, and any active {@link SqlOptzFindingRecorder} set up in
- * {@code @BeforeEach} is still bound when assertions execute.
+ * test assertion window. Prefers a Spring {@code ApplicationContext}'s
+ * {@link SqlOptzFindingRecorder} bean when the test class uses {@code SpringExtension}, preventing
+ * any leaked {@link ThreadLocal} binding from causing silent false passes.
  *
  * @since 0.3.0
  */
@@ -34,7 +36,6 @@ public final class SqlOptzCleanExtension implements BeforeTestExecutionCallback,
 
     @Override
     public void afterTestExecution(ExtensionContext context) {
-        // Do not mask an existing test exception with an assertion error.
         if (context.getExecutionException().isPresent()) {
             return;
         }
@@ -47,7 +48,7 @@ public final class SqlOptzCleanExtension implements BeforeTestExecutionCallback,
             throw new IllegalStateException(
                     "@AssertSqlOptzClean requires a SqlOptzFindingRecorder bean in the Spring "
                             + "ApplicationContext (enable sql-optz.testing.record-findings=true) "
-                            + "or registered via SqlOptzFindingRecorder.setActive(...)");
+                            + "or registered via SqlOptzFindingRecorder.bind(...)");
         }
         AssertSqlOptzClean ann = annOpt.get();
         recorder.assertClean(
@@ -68,11 +69,29 @@ public final class SqlOptzCleanExtension implements BeforeTestExecutionCallback,
     }
 
     private static SqlOptzFindingRecorder resolveRecorder(ExtensionContext context) {
-        SqlOptzFindingRecorder active = SqlOptzFindingRecorder.active();
-        if (active != null) {
-            return active;
+        // Prefer Spring ApplicationContext when the test uses SpringExtension so a leaked
+        // ThreadLocal from a prior plain-JDBC test cannot silently hijack @SpringBootTest assertions.
+        if (usesSpringExtension(context)) {
+            SqlOptzFindingRecorder springRecorder = tryResolveFromSpringContext(context);
+            if (springRecorder != null) {
+                return springRecorder;
+            }
         }
-        return tryResolveFromSpringContext(context);
+        return SqlOptzFindingRecorder.active();
+    }
+
+    private static boolean usesSpringExtension(ExtensionContext context) {
+        return context.getTestClass()
+                .map(cls -> AnnotationSupport.findRepeatableAnnotations(cls, ExtendWith.class).stream()
+                        .anyMatch(ew -> {
+                            for (Class<?> ext : ew.value()) {
+                                if (SPRING_EXTENSION_CLASS.equals(ext.getName())) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }))
+                .orElse(false);
     }
 
     private static SqlOptzFindingRecorder tryResolveFromSpringContext(ExtensionContext context) {
