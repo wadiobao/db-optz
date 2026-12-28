@@ -2,6 +2,8 @@ package io.github.wadiobao.sqloptz.jdbc.proxy;
 
 import io.github.wadiobao.sqloptz.api.ParamHints;
 import io.github.wadiobao.sqloptz.api.ParamType;
+import io.github.wadiobao.sqloptz.api.SqlOptzBypass;
+import io.github.wadiobao.sqloptz.api.SqlStatementInfo;
 import io.github.wadiobao.sqloptz.api.TransactionMonitorConfig;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.Outcome;
@@ -51,7 +53,14 @@ final class JdbcProxyHandlers {
             AsyncExplainAnalyzer explainAnalyzer,
             TransactionMonitorConfig txConfig,
             Clock clock) {
-        ConnectionTransactionTracker tracker = new ConnectionTransactionTracker(txConfig, engine, publisher, clock);
+        boolean initialAutoCommit = true;
+        try {
+            initialAutoCommit = delegate.getAutoCommit();
+        } catch (SQLException | RuntimeException ignored) {
+            // Stubs or closed connections default to autoCommit=true.
+        }
+        ConnectionTransactionTracker tracker = new ConnectionTransactionTracker(
+                txConfig, engine, publisher, clock, initialAutoCommit);
         return (Connection) Proxy.newProxyInstance(
                 LOADER,
                 new Class<?>[] {Connection.class},
@@ -60,6 +69,7 @@ final class JdbcProxyHandlers {
 
     private static Statement wrapStatement(
             Statement delegate,
+            Connection proxiedConnection,
             RuleEngine engine,
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer,
@@ -67,11 +77,12 @@ final class JdbcProxyHandlers {
         return (Statement) Proxy.newProxyInstance(
                 LOADER,
                 new Class<?>[] {Statement.class},
-                new StatementHandler(delegate, engine, publisher, explainAnalyzer, tracker));
+                new StatementHandler(delegate, proxiedConnection, engine, publisher, explainAnalyzer, tracker));
     }
 
     private static PreparedStatement wrapPreparedStatement(
             PreparedStatement delegate,
+            Connection proxiedConnection,
             String sql,
             RuleEngine engine,
             FindingPublisher publisher,
@@ -80,11 +91,13 @@ final class JdbcProxyHandlers {
         return (PreparedStatement) Proxy.newProxyInstance(
                 LOADER,
                 new Class<?>[] {PreparedStatement.class},
-                new PreparedStatementHandler(delegate, sql, engine, publisher, explainAnalyzer, tracker));
+                new PreparedStatementHandler(
+                        delegate, proxiedConnection, sql, engine, publisher, explainAnalyzer, tracker));
     }
 
     private static CallableStatement wrapCallableStatement(
             CallableStatement delegate,
+            Connection proxiedConnection,
             String sql,
             RuleEngine engine,
             FindingPublisher publisher,
@@ -93,7 +106,8 @@ final class JdbcProxyHandlers {
         return (CallableStatement) Proxy.newProxyInstance(
                 LOADER,
                 new Class<?>[] {CallableStatement.class},
-                new PreparedStatementHandler(delegate, sql, engine, publisher, explainAnalyzer, tracker));
+                new PreparedStatementHandler(
+                        delegate, proxiedConnection, sql, engine, publisher, explainAnalyzer, tracker));
     }
 
     private static void evaluateAndEnforce(
@@ -111,11 +125,25 @@ final class JdbcProxyHandlers {
         if (!outcome.allowed()) {
             throw outcome.violation();
         }
-        if (tracker != null) {
-            tracker.onBeforeExecute(sql, isBatchAdd);
+
+        boolean engineEnabled = engine.runtimeControl().isEnabled();
+        if (!engineEnabled) {
+            return;
         }
-        if (explainAnalyzer != null) {
-            explainAnalyzer.submitIfEligible(sql);
+
+        // Reuse the cached SqlStatementInfo & pre-computed SHA-256 fingerprint from SqlParser
+        // so neither tracker nor explainAnalyzer repeats parsing or cryptographic hashing.
+        SqlStatementInfo cachedInfo = (tracker != null || explainAnalyzer != null) ? engine.parse(sql) : null;
+        String cachedFingerprint = cachedInfo != null ? cachedInfo.fingerprint() : null;
+
+        if (tracker != null) {
+            tracker.onBeforeExecute(sql, cachedFingerprint, isBatchAdd);
+        }
+        if (explainAnalyzer != null && !isBatchAdd) {
+            SqlOptzBypass.Scope bypass = SqlOptzBypass.current();
+            if (bypass == null || !bypass.suppressAll()) {
+                explainAnalyzer.submitIfEligible(sql, cachedInfo, cachedFingerprint);
+            }
         }
     }
 
@@ -133,6 +161,10 @@ final class JdbcProxyHandlers {
                 || "executeUpdate".equals(name)
                 || "executeLargeUpdate".equals(name)
                 || "addBatch".equals(name);
+    }
+
+    private static boolean isBatchExecMethod(String name) {
+        return "executeBatch".equals(name) || "executeLargeBatch".equals(name);
     }
 
     private static final class ConnectionHandler implements InvocationHandler {
@@ -161,15 +193,25 @@ final class JdbcProxyHandlers {
             String name = method.getName();
             if ("createStatement".equals(name)) {
                 Statement stmt = (Statement) invokeTarget(target, method, args);
-                return wrapStatement(stmt, engine, publisher, explainAnalyzer, tracker);
+                return wrapStatement(stmt, (Connection) proxy, engine, publisher, explainAnalyzer, tracker);
             }
             if ("prepareStatement".equals(name) && args != null && args.length >= 1 && args[0] instanceof String sql) {
                 PreparedStatement ps = (PreparedStatement) invokeTarget(target, method, args);
-                return wrapPreparedStatement(ps, sql, engine, publisher, explainAnalyzer, tracker);
+                return wrapPreparedStatement(ps, (Connection) proxy, sql, engine, publisher, explainAnalyzer, tracker);
             }
             if ("prepareCall".equals(name) && args != null && args.length >= 1 && args[0] instanceof String sql) {
                 CallableStatement cs = (CallableStatement) invokeTarget(target, method, args);
-                return wrapCallableStatement(cs, sql, engine, publisher, explainAnalyzer, tracker);
+                return wrapCallableStatement(cs, (Connection) proxy, sql, engine, publisher, explainAnalyzer, tracker);
+            }
+            if ("unwrap".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface) {
+                if (iface.isInstance(proxy)) {
+                    return iface.cast(proxy);
+                }
+            }
+            if ("isWrapperFor".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface) {
+                if (iface.isInstance(proxy)) {
+                    return Boolean.TRUE;
+                }
             }
             if ("setAutoCommit".equals(name) && args != null && args.length == 1 && args[0] instanceof Boolean ac) {
                 Object result = invokeTarget(target, method, args);
@@ -180,7 +222,6 @@ final class JdbcProxyHandlers {
                 try {
                     return invokeTarget(target, method, args);
                 } finally {
-                    // Only treat full rollback() (not rollback(Savepoint)) as transaction end.
                     if (args == null || args.length == 0) {
                         tracker.onCommitOrRollback();
                     }
@@ -200,6 +241,7 @@ final class JdbcProxyHandlers {
     private static final class StatementHandler implements InvocationHandler {
 
         private final Statement target;
+        private final Connection proxiedConnection;
         private final RuleEngine engine;
         private final FindingPublisher publisher;
         private final AsyncExplainAnalyzer explainAnalyzer;
@@ -207,11 +249,13 @@ final class JdbcProxyHandlers {
 
         StatementHandler(
                 Statement target,
+                Connection proxiedConnection,
                 RuleEngine engine,
                 FindingPublisher publisher,
                 AsyncExplainAnalyzer explainAnalyzer,
                 ConnectionTransactionTracker tracker) {
             this.target = target;
+            this.proxiedConnection = proxiedConnection;
             this.engine = engine;
             this.publisher = publisher;
             this.explainAnalyzer = explainAnalyzer;
@@ -221,39 +265,58 @@ final class JdbcProxyHandlers {
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
             String name = method.getName();
+            if ("getConnection".equals(name)) {
+                return proxiedConnection;
+            }
+            if ("unwrap".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface
+                    && iface.isInstance(proxy)) {
+                return iface.cast(proxy);
+            }
+            if ("isWrapperFor".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface
+                    && iface.isInstance(proxy)) {
+                return Boolean.TRUE;
+            }
             if (isSqlExecMethod(name) && args != null && args.length >= 1 && args[0] instanceof String sql) {
                 evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, sql, ParamHints.EMPTY,
                         "addBatch".equals(name));
+            } else if (isBatchExecMethod(name) && tracker != null) {
+                tracker.onExecuteBatch();
             }
             return invokeTarget(target, method, args);
         }
     }
 
     /**
-     * Handles both {@link PreparedStatement} and {@link CallableStatement}, capturing lightweight
+     * Handles both {@link PreparedStatement} and {@link CallableStatement}, lazily capturing
      * literal-free {@link ParamHints} (including {@link ParamType}) on parameter setters and
-     * evaluating before execution or batching.
+     * caching the immutable hints snapshot across repeated executions without parameter changes.
      */
     private static final class PreparedStatementHandler implements InvocationHandler {
 
         private final PreparedStatement target;
+        private final Connection proxiedConnection;
         private final String preparedSql;
         private final RuleEngine engine;
         private final FindingPublisher publisher;
         private final AsyncExplainAnalyzer explainAnalyzer;
         private final ConnectionTransactionTracker tracker;
-        private final Set<Integer> leadingWildcardParams = new HashSet<>();
-        private final Map<Integer, Long> numericParams = new HashMap<>();
-        private final Map<Integer, ParamType> paramTypes = new HashMap<>();
+
+        private Set<Integer> leadingWildcardParams;
+        private Map<Integer, Long> numericParams;
+        private Map<Integer, ParamType> paramTypes;
+        private ParamHints cachedHints = ParamHints.EMPTY;
+        private boolean hintsDirty;
 
         PreparedStatementHandler(
                 PreparedStatement target,
+                Connection proxiedConnection,
                 String preparedSql,
                 RuleEngine engine,
                 FindingPublisher publisher,
                 AsyncExplainAnalyzer explainAnalyzer,
                 ConnectionTransactionTracker tracker) {
             this.target = target;
+            this.proxiedConnection = proxiedConnection;
             this.preparedSql = preparedSql;
             this.engine = engine;
             this.publisher = publisher;
@@ -264,14 +327,36 @@ final class JdbcProxyHandlers {
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
             String name = method.getName();
+            if ("getConnection".equals(name)) {
+                return proxiedConnection;
+            }
+            if ("unwrap".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface
+                    && iface.isInstance(proxy)) {
+                return iface.cast(proxy);
+            }
+            if ("isWrapperFor".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface
+                    && iface.isInstance(proxy)) {
+                return Boolean.TRUE;
+            }
             if ("clearParameters".equals(name)) {
-                leadingWildcardParams.clear();
-                numericParams.clear();
-                paramTypes.clear();
+                if (leadingWildcardParams != null) {
+                    leadingWildcardParams.clear();
+                }
+                if (numericParams != null) {
+                    numericParams.clear();
+                }
+                if (paramTypes != null) {
+                    paramTypes.clear();
+                }
+                cachedHints = ParamHints.EMPTY;
+                hintsDirty = false;
                 return invokeTarget(target, method, args);
             }
 
-            captureParamHint(name, args);
+            if (name.startsWith("set")) {
+                captureParamHint(name, args);
+                return invokeTarget(target, method, args);
+            }
 
             if (isSqlExecMethod(name)) {
                 boolean isBatchAdd = "addBatch".equals(name);
@@ -279,14 +364,27 @@ final class JdbcProxyHandlers {
                     evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, adhocSql, ParamHints.EMPTY,
                             isBatchAdd);
                 } else {
-                    ParamHints hints = (leadingWildcardParams.isEmpty() && numericParams.isEmpty()
-                            && paramTypes.isEmpty())
-                            ? ParamHints.EMPTY
-                            : new ParamHints(leadingWildcardParams, numericParams, paramTypes);
-                    evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, preparedSql, hints, isBatchAdd);
+                    evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, preparedSql, currentHints(),
+                            isBatchAdd);
                 }
+            } else if (isBatchExecMethod(name) && tracker != null) {
+                tracker.onExecuteBatch();
             }
             return invokeTarget(target, method, args);
+        }
+
+        private ParamHints currentHints() {
+            if (!hintsDirty) {
+                return cachedHints;
+            }
+            Set<Integer> wc = leadingWildcardParams == null ? Set.of() : leadingWildcardParams;
+            Map<Integer, Long> num = numericParams == null ? Map.of() : numericParams;
+            Map<Integer, ParamType> types = paramTypes == null ? Map.of() : paramTypes;
+            cachedHints = (wc.isEmpty() && num.isEmpty() && types.isEmpty())
+                    ? ParamHints.EMPTY
+                    : new ParamHints(wc, num, types);
+            hintsDirty = false;
+            return cachedHints;
         }
 
         private void captureParamHint(String methodName, Object[] args) {
@@ -295,139 +393,188 @@ final class JdbcProxyHandlers {
             }
             switch (methodName) {
                 case "setString", "setNString" -> {
-                    numericParams.remove(index);
+                    removeNumeric(index);
                     if (args[1] instanceof String s) {
-                        paramTypes.put(index, ParamType.STRING);
+                        putType(index, ParamType.STRING);
                         if (s.startsWith("%")) {
-                            leadingWildcardParams.add(index);
+                            addWildcard(index);
                         } else {
-                            leadingWildcardParams.remove(index);
+                            removeWildcard(index);
                         }
                     } else {
-                        leadingWildcardParams.remove(index);
-                        paramTypes.remove(index);
+                        removeWildcard(index);
+                        removeType(index);
                     }
+                    hintsDirty = true;
                 }
                 case "setInt", "setLong", "setShort", "setByte" -> {
-                    leadingWildcardParams.remove(index);
+                    removeWildcard(index);
                     if (args[1] instanceof Number n) {
-                        numericParams.put(index, n.longValue());
-                        paramTypes.put(index, ParamType.INTEGER);
+                        putNumeric(index, n.longValue());
+                        putType(index, ParamType.INTEGER);
                     }
+                    hintsDirty = true;
                 }
                 case "setBigDecimal", "setDouble", "setFloat" -> {
-                    leadingWildcardParams.remove(index);
-                    numericParams.remove(index);
+                    removeWildcard(index);
+                    removeNumeric(index);
                     if (args[1] != null) {
-                        paramTypes.put(index, ParamType.DECIMAL);
+                        putType(index, ParamType.DECIMAL);
                     } else {
-                        paramTypes.remove(index);
+                        removeType(index);
                     }
+                    hintsDirty = true;
                 }
                 case "setBoolean" -> {
-                    leadingWildcardParams.remove(index);
-                    numericParams.remove(index);
-                    paramTypes.put(index, ParamType.BOOLEAN);
+                    removeWildcard(index);
+                    removeNumeric(index);
+                    putType(index, ParamType.BOOLEAN);
+                    hintsDirty = true;
                 }
                 case "setDate" -> {
-                    leadingWildcardParams.remove(index);
-                    numericParams.remove(index);
+                    removeWildcard(index);
+                    removeNumeric(index);
                     if (args[1] != null) {
-                        paramTypes.put(index, ParamType.DATE);
+                        putType(index, ParamType.DATE);
                     } else {
-                        paramTypes.remove(index);
+                        removeType(index);
                     }
+                    hintsDirty = true;
                 }
                 case "setTime" -> {
-                    leadingWildcardParams.remove(index);
-                    numericParams.remove(index);
+                    removeWildcard(index);
+                    removeNumeric(index);
                     if (args[1] != null) {
-                        paramTypes.put(index, ParamType.TIME);
+                        putType(index, ParamType.TIME);
                     } else {
-                        paramTypes.remove(index);
+                        removeType(index);
                     }
+                    hintsDirty = true;
                 }
                 case "setTimestamp" -> {
-                    leadingWildcardParams.remove(index);
-                    numericParams.remove(index);
+                    removeWildcard(index);
+                    removeNumeric(index);
                     if (args[1] != null) {
-                        paramTypes.put(index, ParamType.TIMESTAMP);
+                        putType(index, ParamType.TIMESTAMP);
                     } else {
-                        paramTypes.remove(index);
+                        removeType(index);
                     }
+                    hintsDirty = true;
                 }
                 case "setBytes" -> {
-                    leadingWildcardParams.remove(index);
-                    numericParams.remove(index);
+                    removeWildcard(index);
+                    removeNumeric(index);
                     if (args[1] != null) {
-                        paramTypes.put(index, ParamType.BYTES);
+                        putType(index, ParamType.BYTES);
                     } else {
-                        paramTypes.remove(index);
+                        removeType(index);
                     }
+                    hintsDirty = true;
                 }
                 case "setObject" -> {
                     Object val = args[1];
                     if (val == null) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.remove(index);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        removeType(index);
                     } else if (val instanceof String s) {
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.STRING);
+                        removeNumeric(index);
+                        putType(index, ParamType.STRING);
                         if (s.startsWith("%")) {
-                            leadingWildcardParams.add(index);
+                            addWildcard(index);
                         } else {
-                            leadingWildcardParams.remove(index);
+                            removeWildcard(index);
                         }
                     } else if (val instanceof Integer || val instanceof Long
                             || val instanceof Short || val instanceof Byte) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.put(index, ((Number) val).longValue());
-                        paramTypes.put(index, ParamType.INTEGER);
+                        removeWildcard(index);
+                        putNumeric(index, ((Number) val).longValue());
+                        putType(index, ParamType.INTEGER);
                     } else if (val instanceof BigDecimal || val instanceof Double || val instanceof Float) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.DECIMAL);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        putType(index, ParamType.DECIMAL);
                     } else if (val instanceof Boolean) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.BOOLEAN);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        putType(index, ParamType.BOOLEAN);
                     } else if (val instanceof UUID) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.UUID);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        putType(index, ParamType.UUID);
                     } else if (val instanceof Date || val instanceof LocalDate) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.DATE);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        putType(index, ParamType.DATE);
                     } else if (val instanceof Time || val instanceof LocalTime) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.TIME);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        putType(index, ParamType.TIME);
                     } else if (val instanceof Timestamp || val instanceof Instant
                             || val instanceof OffsetDateTime || val instanceof LocalDateTime
                             || val instanceof ZonedDateTime) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.TIMESTAMP);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        putType(index, ParamType.TIMESTAMP);
                     } else if (val instanceof byte[]) {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.BYTES);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        putType(index, ParamType.BYTES);
                     } else {
-                        leadingWildcardParams.remove(index);
-                        numericParams.remove(index);
-                        paramTypes.put(index, ParamType.OTHER);
+                        removeWildcard(index);
+                        removeNumeric(index);
+                        putType(index, ParamType.OTHER);
                     }
+                    hintsDirty = true;
                 }
                 case "setNull" -> {
-                    leadingWildcardParams.remove(index);
-                    numericParams.remove(index);
-                    paramTypes.remove(index);
+                    removeWildcard(index);
+                    removeNumeric(index);
+                    removeType(index);
+                    hintsDirty = true;
                 }
                 default -> {
-                    // Other parameter types do not affect hints.
+                    // Other setters (e.g. setFetchSize) do not affect ParamHints.
                 }
+            }
+        }
+
+        private void addWildcard(Integer index) {
+            if (leadingWildcardParams == null) {
+                leadingWildcardParams = new HashSet<>(4);
+            }
+            leadingWildcardParams.add(index);
+        }
+
+        private void removeWildcard(Integer index) {
+            if (leadingWildcardParams != null) {
+                leadingWildcardParams.remove(index);
+            }
+        }
+
+        private void putNumeric(Integer index, long value) {
+            if (numericParams == null) {
+                numericParams = new HashMap<>(4);
+            }
+            numericParams.put(index, value);
+        }
+
+        private void removeNumeric(Integer index) {
+            if (numericParams != null) {
+                numericParams.remove(index);
+            }
+        }
+
+        private void putType(Integer index, ParamType type) {
+            if (paramTypes == null) {
+                paramTypes = new HashMap<>(4);
+            }
+            paramTypes.put(index, type);
+        }
+
+        private void removeType(Integer index) {
+            if (paramTypes != null) {
+                paramTypes.remove(index);
             }
         }
     }

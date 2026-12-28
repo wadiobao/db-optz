@@ -102,4 +102,18 @@ class ExplainDeepIntelligenceTest {
                     Result.STALE_STATS);
         }
     }
+
+    @Test
+    void sanitizesSortKeyLiteralsAndHandlesNestedBlockCommentsInPlaceholderRewrite() {
+        String sanitized = AsyncExplainAnalyzer.sanitizeSortKeys(
+                List.of("((ssn = '123-45-6789'::text)) DESC", "orders.created_at DESC"));
+        assertThat(sanitized).doesNotContain("123-45-6789");
+        assertThat(sanitized).isEqualTo("<expr>, orders.created_at DESC");
+
+        // Nested PostgreSQL block comment containing '?' must not confuse placeholder rewriting
+        AsyncExplainAnalyzer.PlaceholderRewrite rewritten = AsyncExplainAnalyzer.rewriteJdbcPlaceholders(
+                "SELECT /* outer /* inner ? */ still comment ? */ id FROM users WHERE id = ?");
+        assertThat(rewritten.parameterCount()).isEqualTo(1);
+        assertThat(rewritten.sql()).endsWith("WHERE id = $1");
+    }
 }
