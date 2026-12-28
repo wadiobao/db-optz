@@ -2,6 +2,7 @@ package io.github.wadiobao.sqloptz.metrics;
 
 import io.github.wadiobao.sqloptz.api.EvaluationMetrics;
 import io.github.wadiobao.sqloptz.api.Finding;
+import io.github.wadiobao.sqloptz.api.ParseStatus;
 import io.github.wadiobao.sqloptz.api.SqlGuardListener;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics;
 import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
@@ -14,8 +15,7 @@ import java.util.Objects;
 /**
  * Micrometer instrumentation for {@code sql-optz}.
  *
- * <p>Implements both {@link SqlGuardListener} (to count emitted findings by rule, severity, and
- * mode) and {@link ExplainMetrics} (to track async explain submissions, drops, and Seq Scans),
+ * <p>Implements {@link SqlGuardListener}, {@link ExplainMetrics}, and {@link EvaluationMetrics},
  * and can bind {@link SqlParser} Caffeine cache statistics as function counters.
  *
  * <p>Requires {@code io.micrometer:micrometer-core} on the classpath.
@@ -45,17 +45,33 @@ public final class MicrometerSqlOptzMetrics implements SqlGuardListener, Explain
                 .register(registry);
     }
 
-    /**
-     * Records whether an evaluated statement was allowed or blocked.
-     *
-     * @param allowed {@code true} if allowed, {@code false} if blocked
-     */
+    @Override
     public void recordEvaluation(boolean allowed) {
         if (allowed) {
             allowedCounter.increment();
         } else {
             blockedCounter.increment();
         }
+    }
+
+    @Override
+    public void recordParseFailure(ParseStatus status) {
+        Objects.requireNonNull(status, "status");
+        Counter.builder("sqloptz.parser.failures.total")
+                .description("Total statements that failed SQL parsing or analysis")
+                .tag("status", status.name().toLowerCase(Locale.ROOT))
+                .register(registry)
+                .increment();
+    }
+
+    @Override
+    public void recordBypass(String scope) {
+        Objects.requireNonNull(scope, "scope");
+        Counter.builder("sqloptz.bypass.total")
+                .description("Total SQL evaluations affected by programmatic bypass or runtime kill-switch")
+                .tag("scope", scope.toLowerCase(Locale.ROOT))
+                .register(registry)
+                .increment();
     }
 
     @Override

@@ -1,0 +1,112 @@
+package io.github.wadiobao.sqloptz.engine;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import io.github.wadiobao.sqloptz.api.Finding;
+import io.github.wadiobao.sqloptz.api.Mode;
+import io.github.wadiobao.sqloptz.api.ParseStatus;
+import io.github.wadiobao.sqloptz.api.SqlOptzBypass;
+import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
+import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
+import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
+import io.github.wadiobao.sqloptz.metrics.MicrometerSqlOptzMetrics;
+import io.github.wadiobao.sqloptz.rule.guard.MultiStatementRule;
+import io.github.wadiobao.sqloptz.rule.guard.WriteWithoutWhereRule;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Clock;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+
+class EscapeHatchAndRuntimeControlTest {
+
+    @Test
+    void runtimeKillSwitchAndDryRunToggleTakeEffectImmediately() {
+        RuntimeControl control = new RuntimeControl(true, false);
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        MicrometerSqlOptzMetrics metrics = new MicrometerSqlOptzMetrics(meterRegistry);
+
+        RuleEngine engine = new RuleEngine(
+                new SqlParser(ParserConfig.defaults()),
+                new RuleRegistry(List.of(new WriteWithoutWhereRule(), new MultiStatementRule(false))),
+                new ModeResolver(Mode.ENFORCE, Map.of()),
+                Clock.systemUTC(),
+                control,
+                SchemaMetadata.EMPTY,
+                metrics);
+
+        // Initially enforced
+        assertThat(engine.evaluate("DELETE FROM users").allowed()).isFalse();
+
+        // Live toggle to dryRun -> allowed with ENGINE_DRY_RUN finding
+        control.setDryRun(true);
+        Outcome dry = engine.evaluate("DELETE FROM users");
+        assertThat(dry.allowed()).isTrue();
+        assertThat(dry.findings()).extracting(Finding::ruleId).contains("ENGINE_DRY_RUN");
+        control.setDryRun(false);
+
+        // Live per-rule override -> downgrade GUARD_WRITE_WITHOUT_WHERE to OBSERVE
+        control.overrideRuleMode("GUARD_WRITE_WITHOUT_WHERE", Mode.OBSERVE);
+        assertThat(engine.evaluate("DELETE FROM users").allowed()).isTrue();
+        assertThat(engine.evaluate("SELECT 1; DROP TABLE users").allowed()).isFalse();
+        control.clearModeOverrides();
+
+        // Emergency global kill-switch -> bypasses everything immediately
+        control.setEnabled(false);
+        assertThat(engine.evaluate("SELECT 1; DROP TABLE users").allowed()).isTrue();
+        assertThat(meterRegistry.get("sqloptz.bypass.total").tag("scope", "kill_switch").counter().count())
+                .isEqualTo(1.0);
+    }
+
+    @Test
+    void scopedProgrammaticBypassSupportsAllAndPerRuleSuppressionAndAudits() {
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        MicrometerSqlOptzMetrics metrics = new MicrometerSqlOptzMetrics(meterRegistry);
+        RuleEngine engine = new RuleEngine(
+                new SqlParser(ParserConfig.defaults()),
+                new RuleRegistry(List.of(new WriteWithoutWhereRule(), new MultiStatementRule(false))),
+                new ModeResolver(Mode.ENFORCE, Map.of()),
+                Clock.systemUTC(),
+                RuntimeControl.defaultControl(false),
+                SchemaMetadata.EMPTY,
+                metrics);
+
+        // Suppress only GUARD_WRITE_WITHOUT_WHERE -> DELETE without WHERE allowed, multi-statement still blocked
+        Outcome partial = SqlOptzBypass.suppressRules(
+                Set.of("GUARD_WRITE_WITHOUT_WHERE"),
+                "TICKET-42: nightly temp table purge",
+                () -> {
+                    assertThat(engine.evaluate("SELECT 1; DROP TABLE t").allowed()).isFalse();
+                    return engine.evaluate("DELETE FROM temp_cache");
+                });
+        assertThat(partial.allowed()).isTrue();
+        assertThat(partial.findings())
+                .extracting(Finding::ruleId)
+                .contains("ENGINE_BYPASS");
+
+        // Outside scope, guard is active again
+        assertThat(engine.evaluate("DELETE FROM temp_cache").allowed()).isFalse();
+
+        // Full unchecked bypass lets even unparseable PG syntax through and records ENGINE_BYPASS
+        Outcome unchecked = SqlOptzBypass.runUnchecked(
+                "TICKET-99: PG exotic syntax",
+                () -> engine.evaluate("SELEC ??? NOT PARSEABLE"));
+        assertThat(unchecked.allowed()).isTrue();
+        assertThat(unchecked.findings()).extracting(Finding::ruleId).containsExactly("ENGINE_BYPASS");
+        assertThat(SqlOptzBypass.current()).isNull();
+
+        // Outside scope, unparseable SQL fails closed and increments parse failure metric
+        assertThat(engine.evaluate("SELEC ??? NOT PARSEABLE").allowed()).isFalse();
+        assertThat(meterRegistry.get("sqloptz.parser.failures.total")
+                .tag("status", ParseStatus.FAILED.name().toLowerCase())
+                .counter().count()).isEqualTo(1.0);
+    }
+
+    @Test
+    void bypassRequiresNonBlankReason() {
+        assertThatThrownBy(() -> SqlOptzBypass.runUnchecked("   ", () -> {
+        })).isInstanceOf(IllegalArgumentException.class);
+    }
+}
