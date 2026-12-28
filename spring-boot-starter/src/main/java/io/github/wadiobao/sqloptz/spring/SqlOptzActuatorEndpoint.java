@@ -1,17 +1,24 @@
 package io.github.wadiobao.sqloptz.spring;
 
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
+import io.github.wadiobao.sqloptz.api.Finding;
 import io.github.wadiobao.sqloptz.api.Mode;
+import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.SqlRule;
+import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
 import io.github.wadiobao.sqloptz.engine.RuntimeControl;
 import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
@@ -24,10 +31,19 @@ import org.springframework.lang.Nullable;
  * and an emergency runtime kill-switch (disable enforcement, enable {@code dryRun}, or downgrade
  * individual rules without restarting the application).
  *
+ * <p>Validates {@code ruleId} against registered rules and proxy lifecycle monitors to prevent
+ * unbounded override-map growth, strips control characters before logging, and publishes a
+ * {@code Severity.ERROR} {@code ENGINE_CONTROL_CHANGE} audit event through
+ * {@link FindingPublisher} so SIEM logs always capture runtime guard mutations.
+ *
  * @since 0.2.0
  */
 @Endpoint(id = "sqloptz")
 public final class SqlOptzActuatorEndpoint {
+
+    static final Set<String> LIFECYCLE_RULE_IDS = Set.of(
+            "LINT_N_PLUS_ONE",
+            "GUARD_LONG_TRANSACTION");
 
     private static final Logger LOG = LoggerFactory.getLogger(SqlOptzActuatorEndpoint.class);
 
@@ -35,16 +51,34 @@ public final class SqlOptzActuatorEndpoint {
     private final RuleRegistry registry;
     private final ModeResolver baseModeResolver;
     private final SqlParser parser;
+    private final FindingPublisher publisher;
+    private final Set<String> allowedRuleIds;
 
     public SqlOptzActuatorEndpoint(
             RuntimeControl runtimeControl,
             RuleRegistry registry,
             ModeResolver baseModeResolver,
             SqlParser parser) {
+        this(runtimeControl, registry, baseModeResolver, parser, null);
+    }
+
+    public SqlOptzActuatorEndpoint(
+            RuntimeControl runtimeControl,
+            RuleRegistry registry,
+            ModeResolver baseModeResolver,
+            SqlParser parser,
+            @Nullable FindingPublisher publisher) {
         this.runtimeControl = Objects.requireNonNull(runtimeControl, "runtimeControl");
         this.registry = Objects.requireNonNull(registry, "registry");
         this.baseModeResolver = Objects.requireNonNull(baseModeResolver, "baseModeResolver");
         this.parser = Objects.requireNonNull(parser, "parser");
+        this.publisher = publisher;
+        Set<String> known = new HashSet<>();
+        for (SqlRule rule : registry.rules()) {
+            known.add(rule.id().toUpperCase(Locale.ROOT));
+        }
+        known.addAll(LIFECYCLE_RULE_IDS);
+        this.allowedRuleIds = Set.copyOf(known);
     }
 
     /** Returns live status, effective per-rule modes, and parser cache statistics. */
@@ -78,14 +112,6 @@ public final class SqlOptzActuatorEndpoint {
 
     /**
      * Live runtime control mutation (kill-switch, dry-run toggle, or per-rule mode override).
-     *
-     * <p>Example POST body:
-     * <pre>{@code
-     * { "enabled": false }
-     * { "dryRun": true }
-     * { "ruleId": "GUARD_READ_ONLY", "mode": "OBSERVE" }
-     * { "clearOverrides": true }
-     * }</pre>
      */
     @WriteOperation
     public Map<String, Object> update(
@@ -97,19 +123,51 @@ public final class SqlOptzActuatorEndpoint {
         if (enabled != null) {
             runtimeControl.setEnabled(enabled);
             LOG.warn("sql-optz runtime kill-switch updated via Actuator: enabled={}", enabled);
+            auditControlChange("kill-switch updated via Actuator: enabled=" + enabled);
         }
         if (dryRun != null) {
             runtimeControl.setDryRun(dryRun);
             LOG.warn("sql-optz runtime dryRun updated via Actuator: dryRun={}", dryRun);
+            auditControlChange("dryRun updated via Actuator: dryRun=" + dryRun);
         }
         if (Boolean.TRUE.equals(clearOverrides)) {
             runtimeControl.clearModeOverrides();
             LOG.warn("sql-optz runtime per-rule mode overrides cleared via Actuator");
+            auditControlChange("per-rule mode overrides cleared via Actuator");
         }
         if (ruleId != null && !ruleId.isBlank()) {
-            runtimeControl.overrideRuleMode(ruleId, mode);
-            LOG.warn("sql-optz runtime rule mode updated via Actuator: ruleId={} mode={}", ruleId, mode);
+            String normalized = sanitize(ruleId).trim().toUpperCase(Locale.ROOT);
+            if (!allowedRuleIds.contains(normalized)) {
+                throw new IllegalArgumentException("Unknown ruleId: " + normalized);
+            }
+            runtimeControl.overrideRuleMode(normalized, mode);
+            LOG.warn("sql-optz runtime rule mode updated via Actuator: ruleId={} mode={}", normalized, mode);
+            auditControlChange("rule mode updated via Actuator: ruleId=" + normalized + " mode=" + mode);
         }
         return status();
+    }
+
+    private void auditControlChange(String message) {
+        if (publisher != null) {
+            publisher.publish(List.of(new Finding(
+                    "ENGINE_CONTROL_CHANGE",
+                    Severity.ERROR,
+                    Mode.ENFORCE,
+                    "actuator",
+                    message,
+                    null,
+                    null,
+                    Instant.now())));
+        }
+    }
+
+    private static String sanitize(String raw) {
+        int max = Math.min(raw.length(), 120);
+        StringBuilder sb = new StringBuilder(max);
+        for (int i = 0; i < max; i++) {
+            char c = raw.charAt(i);
+            sb.append(Character.isISOControl(c) ? ' ' : c);
+        }
+        return sb.toString();
     }
 }

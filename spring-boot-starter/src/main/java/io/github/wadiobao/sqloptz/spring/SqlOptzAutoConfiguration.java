@@ -141,6 +141,17 @@ public class SqlOptzAutoConfiguration {
 
         // User-provided SqlRule beans are added (and override built-ins with the same ID).
         customRulesProvider.orderedStream().forEach(rule -> byId.put(rule.id(), rule));
+
+        // Warn on any unknown rule IDs in sql-optz.rules so typos never silently fail open.
+        for (String configuredId : properties.getRules().keySet()) {
+            String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(java.util.Locale.ROOT);
+            if (!normalized.isEmpty()
+                    && !byId.containsKey(normalized)
+                    && !SqlOptzActuatorEndpoint.LIFECYCLE_RULE_IDS.contains(normalized)) {
+                LOG.warn("sql-optz.rules contains unknown ruleId '{}' — check for typos to avoid silent fail-open",
+                        normalized);
+            }
+        }
         return new RuleRegistry(new ArrayList<>(byId.values()));
     }
 
@@ -148,6 +159,7 @@ public class SqlOptzAutoConfiguration {
     @ConditionalOnMissingBean
     @ConditionalOnProperty(prefix = "sql-optz.testing", name = "record-findings", havingValue = "true")
     public SqlOptzFindingRecorder sqlOptzFindingRecorder() {
+        LOG.warn("sql-optz.testing.record-findings=true is enabled; use only in automated test environments");
         return new SqlOptzFindingRecorder();
     }
 
@@ -196,8 +208,10 @@ public class SqlOptzAutoConfiguration {
                 RuntimeControl runtimeControl,
                 RuleRegistry registry,
                 ModeResolver modeResolver,
-                SqlParser parser) {
-            return new SqlOptzActuatorEndpoint(runtimeControl, registry, modeResolver, parser);
+                SqlParser parser,
+                ObjectProvider<FindingPublisher> publisherProvider) {
+            return new SqlOptzActuatorEndpoint(
+                    runtimeControl, registry, modeResolver, parser, publisherProvider.getIfAvailable());
         }
     }
 

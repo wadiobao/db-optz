@@ -56,6 +56,7 @@ public final class SqlOptzDataSourceBeanPostProcessor
     private final ObjectProvider<ExplainMetrics> explainMetricsProvider;
     private final ObjectProvider<EvaluationMetrics> evaluationMetricsProvider;
     private final Map<String, AsyncExplainAnalyzer> explainAnalyzersByBean = new ConcurrentHashMap<>();
+    private final Map<String, JdbcMetadataExtractor> metadataExtractorsByBean = new ConcurrentHashMap<>();
     private volatile ConfigurableListableBeanFactory beanFactory;
 
     public SqlOptzDataSourceBeanPostProcessor(
@@ -113,12 +114,20 @@ public final class SqlOptzDataSourceBeanPostProcessor
         SqlParser parser = parserProvider.getObject();
         FindingPublisher publisher = publisherProvider.getIfAvailable();
 
-        SchemaMetadata metadata = props.getMetadata().isEnabled()
-                ? new JdbcMetadataExtractor(
-                        dataSource,
-                        props.getMetadata().getCacheTtl(),
-                        props.getMetadata().getMaxCacheSize())
-                : SchemaMetadata.EMPTY;
+        SchemaMetadata metadata;
+        if (props.getMetadata().isEnabled()) {
+            JdbcMetadataExtractor extractor = JdbcMetadataExtractor.nonBlocking(
+                    dataSource,
+                    props.getMetadata().getCacheTtl(),
+                    props.getMetadata().getMaxCacheSize());
+            JdbcMetadataExtractor previousExtractor = metadataExtractorsByBean.put(beanName, extractor);
+            if (previousExtractor != null) {
+                previousExtractor.close();
+            }
+            metadata = extractor;
+        } else {
+            metadata = SchemaMetadata.EMPTY;
+        }
 
         EvaluationMetrics evaluationMetrics = evaluationMetricsProvider.getIfAvailable(() -> EvaluationMetrics.NOOP);
         RuntimeControl runtimeControl = runtimeControlProvider.getIfAvailable(
@@ -201,5 +210,9 @@ public final class SqlOptzDataSourceBeanPostProcessor
             analyzer.close();
         }
         explainAnalyzersByBean.clear();
+        for (JdbcMetadataExtractor extractor : metadataExtractorsByBean.values()) {
+            extractor.close();
+        }
+        metadataExtractorsByBean.clear();
     }
 }

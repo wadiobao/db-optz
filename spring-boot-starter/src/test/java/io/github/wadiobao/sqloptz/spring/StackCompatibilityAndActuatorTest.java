@@ -130,6 +130,24 @@ class StackCompatibilityAndActuatorTest {
         }
     }
 
+    @Test
+    void actuatorRejectsUnknownRuleIdsAndAuditsControlChanges() {
+        try (AnnotationConfigApplicationContext ctx = createContext(
+                Map.of("sql-optz.metadata.enabled", "false",
+                        "sql-optz.testing.record-findings", "true"),
+                MultiDataSourceConfig.class)) {
+            SqlOptzActuatorEndpoint endpoint = ctx.getBean(SqlOptzActuatorEndpoint.class);
+            var recorder = ctx.getBean(io.github.wadiobao.sqloptz.testing.SqlOptzFindingRecorder.class);
+
+            assertThatThrownBy(() -> endpoint.update(null, null, "NON_EXISTENT_RULE_XYZ", Mode.OFF, null))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Unknown ruleId");
+
+            endpoint.update(false, null, null, null, null);
+            assertThat(recorder.findings()).anyMatch(f -> f.ruleId().equals("ENGINE_CONTROL_CHANGE"));
+        }
+    }
+
     private static AnnotationConfigApplicationContext createContext(Map<String, Object> props, Class<?>... configs) {
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
         ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test", props));
