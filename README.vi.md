@@ -52,13 +52,13 @@ flowchart LR
 <dependency>
   <groupId>io.github.wadiobao</groupId>
   <artifactId>sql-optz-spring-boot-starter</artifactId>
-  <version>0.1.1</version>
+  <version>0.4.0</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:sql-optz-spring-boot-starter:0.1.1")
+implementation("io.github.wadiobao:sql-optz-spring-boot-starter:0.4.0")
 ```
 
 ### 2. Cấu hình tối thiểu trong `application.yml`
@@ -239,6 +239,9 @@ curl -s http://localhost:8080/actuator/sqloptz
 curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"enabled": false}'
 curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"ruleId": "GUARD_WRITE_WITHOUT_WHERE", "mode": "OBSERVE"}'
 ```
+
+> [!WARNING]
+> **Bảo mật — Bắt buộc khóa chặt `/actuator/sqloptz` trên production:** Bất kỳ ai gọi được `POST /actuator/sqloptz` đều có thể tắt toàn bộ lớp bảo vệ SQL (`{"enabled": false}`) hoặc hạ bậc luật về `OBSERVE`. Tuyệt đối không mở endpoint này ra Internet công khai: hãy khóa bằng **Spring Security** (chỉ cho role quản trị/SRE qua `EndpointRequest.to("sqloptz")`) và/hoặc cô lập Actuator trên cổng management nội bộ (`management.server.port=8081`, `management.server.address=127.0.0.1`).
 
 ### Cổng chất lượng trên CI (`sql-optz-junit`)
 

@@ -52,13 +52,13 @@ Available on **Maven Central** (no extra `<repositories>` required):
 <dependency>
   <groupId>io.github.wadiobao</groupId>
   <artifactId>sql-optz-spring-boot-starter</artifactId>
-  <version>0.1.1</version>
+  <version>0.4.0</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:sql-optz-spring-boot-starter:0.1.1")
+implementation("io.github.wadiobao:sql-optz-spring-boot-starter:0.4.0")
 ```
 
 ### 2. Enable in `application.yml`
@@ -239,6 +239,9 @@ curl -s http://localhost:8080/actuator/sqloptz
 curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"enabled": false}'
 curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"ruleId": "GUARD_WRITE_WITHOUT_WHERE", "mode": "OBSERVE"}'
 ```
+
+> [!WARNING]
+> **Security — Lock down `/actuator/sqloptz` in production:** Anyone who can invoke `POST /actuator/sqloptz` can disable SQL guards globally (`{"enabled": false}`) or downgrade rules to `OBSERVE`. Never expose this endpoint on public ingress: restrict it with **Spring Security** (admin/SRE role only, e.g. `EndpointRequest.to("sqloptz")`) and/or isolate Actuator on an internal management port (`management.server.port=8081`, `management.server.address=127.0.0.1`).
 
 ### Shift-Left CI Gate (`sql-optz-junit`)
 
