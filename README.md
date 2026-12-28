@@ -1,37 +1,53 @@
+<div align="center">
+
+# sql-optz
+
+**Fail-closed SQL security guard, PostgreSQL performance linter, provably-safe SQL rewriter, and async `EXPLAIN (FORMAT JSON)` analyzer for Java 17+ & Spring Boot 3.**
+
 [![CI](https://github.com/wadiobao/sql-optz/actions/workflows/ci.yml/badge.svg)](https://github.com/wadiobao/sql-optz/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.wadiobao/sql-optz-spring-boot-starter?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.wadiobao/sql-optz-spring-boot-starter)
 [![Java](https://img.shields.io/badge/Java-17%2B-ED8B00?logo=openjdk&logoColor=white)](https://adoptium.net/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 **English** | [Tiếng Việt](README.vi.md)
 
-# sql-optz
+[Quick Start](#quick-start-2-minutes) • [Domain Packs](#pluggable-domain-packs) • [Architecture](#architecture--spi-independence) • [Benchmarks](#performance--memory-footprint) • [Rule Reference](docs/rules.md) • [Demo](#full-stack-demo)
 
-Fail-closed SQL security guard, PostgreSQL performance linter, provably-safe SQL rewriter, and async `EXPLAIN (FORMAT JSON)` analyzer for Java 17+ and Spring Boot 3.
+</div>
 
-## Modules
+---
 
-| Module | Purpose |
-|---|---|
-| `core` | Microkernel: pure-JDK public API & SPIs (`SqlStatementParser`, `SqlParserBackend`, `SqlOptzCache`, `RulePack`, `SchemaMetadata`, `SemanticTagParser`), fail-closed `RuleEngine`, universal guard/lint rules, `SafeSqlRewriter`, and `AuditLogListener` (only 3 runtime deps: `jsqlparser`, `caffeine`, `slf4j-api`) |
-| `micrometer` | Standalone Micrometer metrics adapter (`MicrometerSqlOptzMetrics`) decoupled from `core` so alternative telemetry backends (e.g. OpenTelemetry) can implement the same pure-JDK interfaces |
-| `jdbc-proxy` | `SmartDataSourceProxy` (`Connection` / `Statement` / `PreparedStatement` / `CallableStatement` / batch), non-blocking PostgreSQL `JdbcMetadataExtractor` (with `pg_description` semantic tags & startup warm-up), and `AsyncExplainAnalyzer` |
-| `packs/fintech` | Pluggable Fintech pack (`sql-optz-pack-fintech`): `GUARD_LEDGER_APPEND_ONLY` (`@sqloptz:append-only`) and `PII` column access protection (`@sqloptz:pii`) |
-| `packs/saas` | Pluggable Multi-Tenant SaaS pack (`sql-optz-pack-saas`): per-scope `GUARD_TENANT_ISOLATION` (CTEs/subqueries/joins, `@sqloptz:tenant-scoped`) and `GUARD_TENANT_INSERT_REQUIRED` |
-| `packs/ai-sandbox` | Pluggable AI / Text-to-SQL Sandbox pack (`sql-optz-pack-ai-sandbox`): strict read-only + row-cap `GUARD_AI_SANDBOX` and `GUARD_COMPLEXITY_BUDGET` |
-| `spring-boot-starter` | Zero-code Spring Boot 3 auto-configuration via `SqlOptzDataSourceBeanPostProcessor`, auto-discovery of `RulePack` modules under `sql-optz.packs.*`, `/actuator/sqloptz`, AOP `@SqlOptzBypass`, and Flyway/Liquibase unwrapping |
-| `junit` | Shift-left JUnit 5 extension (`@AssertSqlOptzClean`) failing CI builds on disallowed `GUARD_*`, `LINT_*`, `LINT_N_PLUS_ONE`, and `EXPLAIN_*` findings |
-| `testkit` | Shared Testcontainers PostgreSQL fixture (`PostgresFixture`) for integration & differential tests *(not published)* |
-| `benchmarks` | JMH microbenchmarks (`-Pbenchmark`) measuring per-statement overhead *(not published)* |
-| `demo` | Standalone Spring Boot 3 + Docker Compose fintech demo application |
+## Why `sql-optz`?
 
-## Installation
+Most SQL mistakes slip through code review because ORM-generated queries, bound `?` parameter types, live PostgreSQL indexes, and N+1 loops only exist **at runtime**. `sql-optz` wraps your JDBC `DataSource` in-process with **~1.7 µs** overhead and zero network hops:
+
+- **Fail-Closed Security Guards:** Blocks dangerous writes (`DELETE`/`UPDATE` without `WHERE` or tautologies like `1 = 1`), multi-statement injection, non-pure functions (`pg_sleep`, `pg_read_file`), and unparseable SQL *before* reaching PostgreSQL (`SO001`–`SO003`).
+- **JDBC-Exclusive Performance Intelligence:** Catches index-breaking implicit type casts (via bound `PreparedStatement` `ParamType`), composite index leftmost-prefix misses, unindexed foreign keys, unbounded reads, N+1 loops, long/`idle in transaction` sessions, and 5 planner-only `EXPLAIN (FORMAT JSON)` signals (never `ANALYZE`).
+- **Zero-Literal Observability & Live Kill-Switch:** Logs only SHA-256 query fingerprints (PCI-DSS/GDPR safe), ships structured SIEM JSON audit logs, and supports instant runtime overrides via `/actuator/sqloptz` and audited `@SqlOptzBypass`.
+- **Microkernel + Pluggable Domain Packs:** Add drop-in packs for [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), and [Fintech](packs/fintech/README.md) — configured via YAML or PostgreSQL `COMMENT ON TABLE / COLUMN` (`@sqloptz:*`).
+- **Shift-Left CI Gate:** Fail Pull Requests automatically on N+1 queries or lint regressions using `@AssertSqlOptzClean` (`sql-optz-junit`).
+
+```mermaid
+flowchart LR
+    App["Spring Boot / JDBC App"] --> Proxy["SmartDataSourceProxy\n(~1.7 µs hot path)"]
+    Proxy --> Engine["RuleEngine (Fail-Closed Guards + Lints)\n+ Per-Connection N+1 / Tx Monitor"]
+    Engine -->|Blocked: SO001–SO003| Reject["SqlGuardViolationException\n(Before DB)"]
+    Engine -->|Allowed| PG[("PostgreSQL 15–17")]
+    Proxy -.->|Async Non-Blocking| Meta["JdbcMetadataExtractor\n(pg_catalog + @sqloptz:* tags)"]
+    Proxy -.->|Async 5-Gate Backpressure| Explain["AsyncExplainAnalyzer\n(Planner-only EXPLAIN JSON)"]
+```
+
+---
+
+## Quick Start (< 2 Minutes)
+
+### 1. Add the Spring Boot Starter
 
 Available on **Maven Central** (no extra `<repositories>` required):
 
-**Maven:**
+**Maven**
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
@@ -40,46 +56,62 @@ Available on **Maven Central** (no extra `<repositories>` required):
 </dependency>
 ```
 
-**Gradle (Kotlin DSL):**
+**Gradle (Kotlin DSL)**
 ```kotlin
 implementation("io.github.wadiobao:sql-optz-spring-boot-starter:0.1.1")
 ```
 
-**Gradle (Groovy DSL):**
-```groovy
-implementation 'io.github.wadiobao:sql-optz-spring-boot-starter:0.1.1'
+### 2. Enable in `application.yml`
+
+```yaml
+sql-optz:
+  default-mode: SUGGEST          # OFF | OBSERVE | SUGGEST | ENFORCE
+  rules:
+    GUARD_MULTI_STATEMENT: ENFORCE
+    GUARD_WRITE_WITHOUT_WHERE: ENFORCE
+  explain:
+    enabled: true                # Planner-only EXPLAIN (FORMAT JSON) — never ANALYZE
+    sample-rate: 0.1
 ```
 
-For plain Java / JDBC without Spring Boot, depend on `sql-optz-core` or `sql-optz-jdbc-proxy` directly.
+Every Spring-managed `DataSource` (HikariCP, etc.) is wrapped automatically, while Flyway and Liquibase migrations are auto-unwrapped so startup DDL never fails.
 
-## Quick Start (Spring Boot)
+<details>
+<summary><strong>View full Spring Boot configuration reference (all options)</strong></summary>
 
 ```yaml
 sql-optz:
   enabled: true
-  default-mode: SUGGEST       # OFF | OBSERVE | SUGGEST | ENFORCE
-  dry-run: false
+  default-mode: SUGGEST          # OFF | OBSERVE | SUGGEST | ENFORCE
+  dry-run: false                 # Log would-be blocks as ENGINE_DRY_RUN without throwing
   read-only: false
   strict-semicolon: true
   rules:
     GUARD_MULTI_STATEMENT: ENFORCE
     GUARD_WRITE_WITHOUT_WHERE: ENFORCE
-    GUARD_LEDGER_APPEND_ONLY: ENFORCE
+    GUARD_LONG_TRANSACTION: SUGGEST
   lint:
     large-offset: 1000
+    unbounded-select-rows: 100000
+    large-in-list: 100
   metadata:
     enabled: true
     cache-ttl: 5m
-    warmup-tagged-tables: true # Pre-load @sqloptz:* tagged tables from pg_description on startup
+    warmup-tagged-tables: true   # Pre-load @sqloptz:* tagged tables from pg_description on startup
   explain:
-    enabled: true              # Planner-only EXPLAIN (FORMAT JSON) — never ANALYZE
+    enabled: true
     max-concurrency: 2
     sample-rate: 0.1
     max-per-minute: 30
     dedupe-ttl: 10m
     min-rows-threshold: 1000
     statement-timeout: 500ms
-  packs:                       # Auto-discovered RulePack modules (add sql-optz-pack-* dependency)
+  transaction:
+    enabled: true
+    n-plus-one-threshold: 10
+    max-duration: 5s
+    max-statements: 100
+  packs:                         # Auto-discovered RulePack modules (add sql-optz-pack-* dependency)
     fintech:
       ledger-tables: [ledger_entries]
       pii-enabled: true
@@ -99,22 +131,67 @@ sql-optz:
     enabled: true
     min-severity: ERROR
   parser:
-    max-sql-length: 100000     # Increase for very large ORM/Hibernate queries
+    max-sql-length: 100000
     parse-timeout: 2s
-    cache-max-weight: 8000000  # ~8M chars of SQL templates
+    cache-max-weight: 8000000
     cache-expire-after-access: 1h
   datasource:
-    unwrap-migrations: true    # Auto-unwrap proxy for Flyway & Liquibase
-    exclude-bean-names: []     # Optional DataSource bean names to skip
+    unwrap-for-migrations: true
+    exclude-bean-names: [flywayDataSource, liquibaseDataSource]
 ```
 
-Every Spring-managed `DataSource` bean is automatically wrapped with `SmartDataSourceProxy`. Custom `SqlRule` and `SqlGuardListener` beans are picked up automatically, and Micrometer counters bind automatically whenever a `MeterRegistry` bean is present.
+</details>
 
-## Real-World Usage Examples
+---
 
-### 1. Handling Blocked Queries Globally in Spring Boot (`@RestControllerAdvice`)
+## Pluggable Domain Packs
 
-When an enforcing `GUARD` rule blocks a query, `sql-optz` throws `SqlGuardViolationException` (a subclass of `SQLException`, wrapped by Spring's `DataAccessException` when using `JdbcTemplate` / JPA) **before the statement reaches PostgreSQL**:
+Domain rules live in standalone zero-bloat modules (depending **only** on `sql-optz-core`) that self-register via `java.util.ServiceLoader` and bind automatically under `sql-optz.packs.<id>.*`:
+
+| Pack | Artifact | Key Rules | Guide |
+|---|---|---|---|
+| **Multi-Tenant SaaS** | `sql-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (per-scope CTE/subquery/join enforcement), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
+| **AI / Text-to-SQL Sandbox** | `sql-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (read-only + `LIMIT <= maxRows` + catalog block), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
+| **Fintech & Banking** | `sql-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` | [packs/fintech/README.md](packs/fintech/README.md) |
+
+### PostgreSQL Semantic Tagging (`COMMENT ON TABLE / COLUMN`)
+
+Annotate PostgreSQL once so every microservice automatically enforces the right policy without duplicating table lists in YAML (read via `pg_description` with **zero extra catalog round-trips**):
+
+```sql
+COMMENT ON TABLE ledger_entries IS 'Immutable ledger @sqloptz:append-only';
+COMMENT ON TABLE invoices       IS 'Customer invoices @sqloptz:tenant-scoped(tenant_id)';
+COMMENT ON TABLE plans          IS 'Shared lookup @sqloptz:global';
+COMMENT ON COLUMN users.ssn     IS 'Tax ID @sqloptz:pii';
+```
+
+Enable `sql-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables at startup before serving traffic.
+
+---
+
+## Architecture & SPI Independence
+
+`sql-optz` follows a **Microkernel (Ports & Adapters)** architecture. All third-party libraries (`JSqlParser`, `Caffeine`, `Micrometer`, `Spring`) are sealed behind pure-JDK SPIs and enforced in CI via `PublicApiBoundaryTest` & `JdbcProxyBoundaryTest`:
+
+| Module | Role |
+|---|---|
+| `sql-optz-core` | Pure-JDK API & SPIs (`SqlStatementParser`, `SqlParserBackend`, `SqlOptzCache`, `RulePack`, `SchemaMetadata`), fail-closed `RuleEngine`, universal guard/lint rules, `SafeSqlRewriter`, `AuditLogListener` (3 runtime deps: `jsqlparser`, `caffeine`, `slf4j-api`) |
+| `sql-optz-micrometer` | Standalone Micrometer metrics adapter (`MicrometerSqlOptzMetrics`) decoupled from `core` |
+| `sql-optz-jdbc-proxy` | `SmartDataSourceProxy`, non-blocking `JdbcMetadataExtractor` (`pg_catalog` + `pg_description`), `ConnectionTransactionTracker`, `AsyncExplainAnalyzer` |
+| `sql-optz-pack-*` | Domain packs (`fintech`, `saas`, `ai-sandbox`) depending solely on `sql-optz-core` |
+| `sql-optz-spring-boot-starter` | Spring Boot 3 auto-configuration, `RulePack` discovery, `/actuator/sqloptz`, AOP `@SqlOptzBypass`, Flyway/Liquibase unwrapping |
+| `sql-optz-junit` | Shift-left JUnit 5 extension (`@AssertSqlOptzClean`) |
+
+**Built-in Extension Points (zero core modifications):**
+- **Custom SQL Parser (`SqlParserBackend`):** Provide a `@Bean SqlParserBackend` or `META-INF/services` entry to plug in `libpg_query` (JNI/FFM).
+- **Custom Cache (`SqlOptzCacheFactory`):** Provide a `@Bean SqlOptzCacheFactory` to replace the default Caffeine adapter.
+- **Custom Telemetry (`EvaluationMetrics`, `ExplainMetrics`, `SqlGuardListener`):** Implement directly for OpenTelemetry or custom SIEM pipelines.
+
+---
+
+## Core Usage Examples
+
+### Global Error Handling (`@RestControllerAdvice`)
 
 ```java
 @RestControllerAdvice
@@ -122,13 +199,12 @@ public class SqlGuardExceptionHandler {
 
     @ExceptionHandler(DataAccessException.class)
     public ResponseEntity<Map<String, Object>> handleSqlGuard(DataAccessException ex) {
-        Throwable cause = ex.getRootCause();
-        if (cause instanceof SqlGuardViolationException violation) {
+        if (ex.getRootCause() instanceof SqlGuardViolationException v) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
-                    "code", violation.getSQLState(),         // SO001 | SO002 | SO003
-                    "rule", violation.getRuleId(),           // e.g. GUARD_LEDGER_APPEND_ONLY
-                    "statementId", violation.getStatementId(), // safe SHA-256 prefix, never SQL text
-                    "message", violation.getMessage()
+                    "code", v.getSQLState(),         // SO001 | SO002 | SO003
+                    "rule", v.getRuleId(),
+                    "statementId", v.getStatementId(), // safe SHA-256 prefix, never SQL literals
+                    "message", v.getMessage()
             ));
         }
         throw ex;
@@ -136,293 +212,35 @@ public class SqlGuardExceptionHandler {
 }
 ```
 
-Example structured JSON audit record written to logger `io.github.wadiobao.sqloptz.audit` (zero SQL literals leaked):
+### Audited Escape Hatch & Live Kill-Switch
 
-```json
-{"event":"SQL_GUARD_AUDIT","timestamp":"2026-12-28T02:15:00Z","ruleId":"GUARD_LEDGER_APPEND_ONLY","severity":"ERROR","mode":"ENFORCE","statementId":"a9f31c02b4e1","message":"append-only ledger table cannot be modified or deleted: ledger_entries"}
-```
-
-### 2. Adding a Custom Rule or Table/Column Allow-List Bean (Spring Boot)
-
-Register any `SqlRule` or `SqlGuardListener` as a Spring `@Bean`—auto-configuration merges it automatically into `RuleRegistry` / `FindingPublisher`:
+`sql-optz` intentionally **never** supports SQL comment hints (`/* sql-optz:ignore */`) so untrusted input cannot disable guards. Use audited Java/Spring scopes or Actuator instead:
 
 ```java
-@Configuration
-public class SqlPolicyConfig {
-
-    /** Restrict an analytics service to specific tables and non-sensitive columns. */
-    @Bean
-    SqlRule reportingAllowlist() {
-        return TableColumnAllowlistRule.builder()
-                .allowTable("customers", "id", "full_name", "created_at")
-                .allowTable("orders")
-                .build();
-    }
-
-    /** Forward WARN/ERROR findings to an internal alerting channel (SIEM / Slack). */
-    @Bean
-    SqlGuardListener alertingListener() {
-        return finding -> {
-            if (finding.severity().isAtLeast(Severity.WARN)) {
-                // Safe to forward: finding.message() and finding.fingerprint() never contain literals
-                alertClient.send(finding.ruleId(), finding.fingerprint(), finding.message());
-            }
-        };
-    }
-}
-```
-
-### 3. Plain Java / JDBC Integration (Without Spring Boot)
-
-Wrap any `DataSource` (e.g., HikariCP or `PGSimpleDataSource`) directly with `SmartDataSourceProxy`:
-
-```java
-DataSource rawDs = createHikariDataSource();
-
-SqlStatementParser parser = CachingSqlParser.create(ParserConfig.defaults());
-JdbcMetadataExtractor metadata = JdbcMetadataExtractor.nonBlocking(rawDs, Duration.ofMinutes(5), 1_000L);
-metadata.warmUpTaggedTables(); // pre-load @sqloptz:* schema tags before serving traffic
-
-List<SqlRule> rules = new ArrayList<>(RulePresets.allRecommended());
-rules.add(LedgerAppendOnlyRule.of("ledger_entries"));
-rules.add(PiiColumnAccessRule.advisory());
-
-RuleEngine engine = new RuleEngine(
-        parser,
-        new RuleRegistry(rules),
-        new ModeResolver(Mode.SUGGEST, Map.of(
-                "GUARD_MULTI_STATEMENT", Mode.ENFORCE,
-                "GUARD_WRITE_WITHOUT_WHERE", Mode.ENFORCE,
-                "GUARD_LEDGER_APPEND_ONLY", Mode.ENFORCE
-        )),
-        Clock.systemUTC(),
-        false,
-        metadata
-);
-
-FindingPublisher publisher = new FindingPublisher(
-        Severity.INFO,
-        Duration.ofMinutes(1),
-        List.of(new AuditLogListener(Severity.ERROR))
-);
-
-AsyncExplainAnalyzer explain = new AsyncExplainAnalyzer(
-        rawDs, parser, publisher,
-        new ExplainConfig(true, 2, 0.10, 30, Duration.ofMinutes(10), 1_000L, Duration.ofMillis(500)),
-        ExplainMetrics.NOOP
-);
-
-DataSource guardedDs = new SmartDataSourceProxy(rawDs, engine, publisher, explain);
-
-// Parameterised queries are checked safely via ParamHints (no literals stored)
-try (Connection conn = guardedDs.getConnection();
-     PreparedStatement ps = conn.prepareStatement(
-             "SELECT id FROM customers WHERE email LIKE ? ORDER BY id LIMIT ? OFFSET ?")) {
-    ps.setString(1, "%@example.com"); // triggers LINT_LEADING_WILDCARD
-    ps.setInt(2, 20);
-    ps.setLong(3, 5_000L);            // triggers LINT_LARGE_OFFSET
-    ps.executeQuery();
-}
-```
-
-### 4. Opt-In Safe SQL Rewriting (`SafeSqlRewriter`)
-
-```java
-SafeSqlRewriter rewriter = new SafeSqlRewriter();
-
-// 1) Expands SELECT * in exact PostgreSQL column order (attnum)
-RewriteResult r1 = rewriter.rewrite(
-        "SELECT u.*, o.order_id FROM users u JOIN orders o ON o.user_id = u.id",
-        metadata,
-        RewriteOptions.allSafe());
-// r1.rewritten() == true
-// r1.sql() -> "SELECT u.id, u.email, u.nickname, o.order_id FROM users u JOIN orders o ON o.user_id = u.id"
-
-// 2) Rewrites NOT IN -> NOT EXISTS only when BOTH columns are NOT NULL
-RewriteResult r2 = rewriter.rewrite(
-        "SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM orders)",
-        metadata,
-        RewriteOptions.allSafe());
-// r2.rewritten() == true -> "SELECT id FROM users WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id)"
-
-// 3) Refuses fail-safe when subquery column is nullable (preserves 3-valued NULL semantics)
-RewriteResult r3 = rewriter.rewrite(
-        "SELECT id FROM users WHERE id NOT IN (SELECT promo_user_id FROM orders)",
-        metadata,
-        RewriteOptions.allSafe());
-// r3.rewritten() == false, r3.sql() equals the original SQL verbatim
-```
-
-### 5. Programmatic Escape Hatch & Live Runtime Kill-Switch *(0.2.0)*
-
-`sql-optz` intentionally **never** supports SQL comment hints (`/* sql-optz:ignore */`) so untrusted input can never inject a bypass directive. Instead, use audited Java/Spring scopes or Actuator:
-
-```java
-// Narrowest scope: suppress one specific rule with a mandatory audit reason
+// Programmatic thread-scoped bypass (emits ENGINE_BYPASS to SIEM)
 SqlOptzBypass.suppressRules(
         Set.of("GUARD_WRITE_WITHOUT_WHERE"),
         "JIRA-1420: nightly staging buffer cleanup",
         () -> jdbcTemplate.update("DELETE FROM staging_import_buffer")
 );
 
-// Spring AOP annotation (requires spring-boot-starter-aop on classpath)
+// Or Spring AOP annotation (requires spring-boot-starter-aop)
 @SqlOptzBypass(rules = {"GUARD_WRITE_WITHOUT_WHERE"}, reason = "JIRA-1420: staging cleanup")
 public void purgeStagingBuffer() {
     jdbcTemplate.update("DELETE FROM staging_import_buffer");
 }
 ```
 
-Every bypass emits an `ENGINE_BYPASS` finding and increments `sqloptz.bypass.total{scope="rule"|"all"}`.
-
-**Emergency Kill-Switch via Spring Boot Actuator (`/actuator/sqloptz`)** — mitigate incidents in seconds without restarting the JVM:
-
 ```bash
-# Inspect live state
+# Inspect live status & parser cache stats
 curl -s http://localhost:8080/actuator/sqloptz
 
-# Instant global kill-switch (zero-parse pass-through)
+# Emergency kill-switch or single-rule downgrade (zero restart, SIEM-audited)
 curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"enabled": false}'
-
-# Downgrade a single rule to OBSERVE without disabling other guards
 curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"ruleId": "GUARD_WRITE_WITHOUT_WHERE", "mode": "OBSERVE"}'
 ```
 
-### 6. Safe Production Rollout & Spring Boot 3 Ecosystem Compatibility
-
-| Library / Framework | Status | Behavior |
-|---|---|---|
-| **HikariCP** | Verified | Transparently wrapped; `unwrap(HikariDataSource.class)` & pool lifecycle hooks preserved |
-| **Flyway** | Auto-Handled | Auto-unwraps `SmartDataSourceProxy` via `FlywayConfigurationCustomizer` + skips `@FlywayDataSource` |
-| **Liquibase** | Auto-Handled | Auto-unwraps `SpringLiquibase` before initialization + skips `@LiquibaseDataSource` |
-| **Hibernate / Spring Data JPA** | Supported | Intercepts JDBC transparently; tune `sql-optz.parser.max-sql-length` for very large ORM queries |
-| **JdbcTemplate / jOOQ / MyBatis** | Supported | Checks bound `?` values via `ParamHints`; use `SqlOptzBypass` for maintenance/batch jobs |
-
-See the full 3-week rollout guide in [docs/rollout-playbook.md](docs/rollout-playbook.md).
-
-### 7. Pluggable Domain Rule Packs, PostgreSQL Semantic Tagging & SPI Extensibility *(0.4.0)*
-
-#### Drop-in Domain Rule Packs (`sql-optz-pack-*`)
-Add only the domain pack your service needs — each pack depends solely on `sql-optz-core` and auto-registers via `java.util.ServiceLoader` under `sql-optz.packs.<id>.*`:
-
-```xml
-<!-- Multi-Tenant SaaS isolation (GUARD_TENANT_ISOLATION, GUARD_TENANT_INSERT_REQUIRED) -->
-<dependency>
-  <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-pack-saas</artifactId>
-  <version>${sql-optz.version}</version>
-</dependency>
-
-<!-- AI / Text-to-SQL Sandbox (GUARD_AI_SANDBOX, GUARD_COMPLEXITY_BUDGET) -->
-<dependency>
-  <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-pack-ai-sandbox</artifactId>
-  <version>${sql-optz.version}</version>
-</dependency>
-
-<!-- Fintech & Banking (GUARD_LEDGER_APPEND_ONLY, GUARD/LINT_PII_COLUMN_ACCESS) -->
-<dependency>
-  <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-pack-fintech</artifactId>
-  <version>${sql-optz.version}</version>
-</dependency>
-```
-
-#### PostgreSQL Semantic Tagging (`COMMENT ON TABLE / COLUMN`)
-Instead of repeating sensitive table names across every microservice's YAML, DBAs can annotate PostgreSQL once via standard `COMMENT ON` (read from `pg_description` with **zero extra catalog round-trips**):
-
-```sql
-COMMENT ON TABLE ledger_entries IS 'Immutable financial ledger @sqloptz:append-only';
-COMMENT ON TABLE invoices       IS 'Customer billing @sqloptz:tenant-scoped(tenant_id)';
-COMMENT ON TABLE plans          IS 'Shared catalog @sqloptz:global';
-COMMENT ON COLUMN users.ssn     IS 'Tax ID @sqloptz:pii';
-```
-
-Set `sql-optz.metadata.warmup-tagged-tables: true` to pre-load all `@sqloptz:*`-tagged tables on startup so tag-driven security guards never face a cold-start fail-open window.
-
-#### Architectural Independence SPIs
-`sql-optz-core` seals all third-party libraries behind pure-JDK SPIs (enforced by CI `PublicApiBoundaryTest`):
-- **Swap SQL parser backend:** register a `@Bean SqlParserBackend` (or `META-INF/services/...SqlParserBackend`) to plug in `libpg_query` (JNI/FFM) without touching `RuleEngine`, rules, or `jdbc-proxy`.
-- **Swap cache backend:** register a `@Bean SqlOptzCacheFactory` to replace the default Caffeine adapter (`CaffeineSqlOptzCache`).
-- **Swap telemetry backend:** `sql-optz-core` has zero Micrometer dependency; implement `EvaluationMetrics` / `ExplainMetrics` / `SqlGuardListener` directly for OpenTelemetry or use `sql-optz-micrometer`.
-
-## Performance & Memory Footprint (JMH Benchmarks)
-
-Measured with **JMH 1.37** on **JDK 17.0.12 (HotSpot 64-Bit)** against a realistic 2-table PostgreSQL `JOIN` query (`AverageTime` + `SampleTime`, 1 thread, warm Caffeine AST-summary cache):
-
-| Benchmark | Avg | p50 | p95 | p99 | What It Measures |
-|---|---|---|---|---|---|
-| `rawPreparedStatementBaseline` | `0.004 µs` | `<0.10 µs` | `0.10 µs` | `0.10 µs` | Raw JDBC stub baseline (no proxy) |
-| `parseCacheHit` | `0.064 µs` | `0.10 µs` | `0.20 µs` | `1.10 µs` | Warm Caffeine `SqlStatementInfo` cache lookup |
-| `runtimeKillSwitchDisabled` | `0.213 µs` | `0.20 µs` | `0.40 µs` | `0.50 µs` | Proxy pass-through when `/actuator/sqloptz` kill-switch is off |
-| `evaluateFullRulePackCached` | `1.35 µs` | `1.20 µs` | `3.20 µs` | `3.40 µs` | Full recommended + fintech rule pack on cached AST |
-| `proxyPreparedStatementExecute` | `1.73 µs` | `1.50 µs` | `3.60 µs` | `3.80 µs` | End-to-end `SmartDataSourceProxy` + `ParamHints` + full rules (**+1.72 µs** vs raw JDBC) |
-| `parseCacheMiss` | `392.5 µs` | `354.3 µs` | `547.8 µs` | `1,028.6 µs` | One-time cold JSqlParser parse per distinct SQL template |
-
-**Caffeine Cache Heap Footprint** (`CacheMemoryEstimator` — JSqlParser AST nodes are discarded immediately, only lightweight immutable summaries are cached):
-- **1,000 distinct SQL templates**: `1.32 MB` (~`1.39 KB`/entry, 0 evictions)
-- **10,000 distinct SQL templates**: `12.36 MB` (~`1.30 KB`/entry, 0 evictions)
-
-> On steady-state traffic (warm cache), `sql-optz` adds **~1.7 µs average (`p99 = 3.8 µs`)** per statement — negligible compared to a typical 1–5 ms PostgreSQL network round-trip.
-
-## Observability, Logs & Metrics
-
-Real single-line finding logs (`io.github.wadiobao.sqloptz.findings`, throttled per `rule:stmt:mode`, zero SQL literals):
-
-```text
-ERROR io.github.wadiobao.sqloptz.findings -- rule=GUARD_WRITE_WITHOUT_WHERE severity=ERROR mode=ENFORCE stmt=f4f8f8c2668e message=UPDATE or DELETE without an effective WHERE clause would affect every row suggestion=Add a selective WHERE clause, or run the statement outside the guarded connection
-WARN  io.github.wadiobao.sqloptz.findings -- rule=LINT_LEADING_WILDCARD severity=WARN mode=SUGGEST stmt=8b21c4e9a103 message=LIKE/ILIKE pattern starts with a wildcard and cannot use a standard B-tree index suggestion=Avoid leading % wildcards or use a PostgreSQL pg_trgm GIN/GiST index
-```
-
-Auto-registered Micrometer metrics when a `MeterRegistry` is present:
-- `sqloptz.evaluations.total{outcome="allowed|blocked"}`
-- `sqloptz.findings.total{rule,severity,mode}`
-- `sqloptz.parser.failures.total{status="failed|timeout|too_long"}`
-- `sqloptz.bypass.total{scope="all|rule|kill_switch"}`
-- `sqloptz.explain.total{result="executed|skipped_*|error"}`
-- `sqloptz.parser.cache.{hits,misses,evictions}`
-
-See [docs/observability.md](docs/observability.md) for SQLState codes (`SO001`–`SO003`), Prometheus `AlertRule` YAML, and Grafana PromQL queries.
-
-## Built-in Rules
-
-| Rule ID | Category | Severity | Summary |
-|---|---|---|---|
-| `GUARD_MULTI_STATEMENT` | `GUARD` | `ERROR` | Blocks multi-statement SQL (optional strict interior-semicolon mode) |
-| `GUARD_READ_ONLY` | `GUARD` | `ERROR` | Blocks DML, DDL, session/tx control, opaque statements, and non-allowlisted functions |
-| `GUARD_TABLE_COLUMN_ALLOWLIST` | `GUARD` | `ERROR` | Restricts access to allow-listed tables and per-table columns |
-| `GUARD_WRITE_WITHOUT_WHERE` | `GUARD` | `ERROR` | Blocks `UPDATE`/`DELETE` without `WHERE` or with tautologies (`1 = 1`, `true`), including in CTEs |
-| `GUARD_LEDGER_APPEND_ONLY` *(pack-fintech)* | `GUARD` | `ERROR` | Enforces append-only immutability on configured or `@sqloptz:append-only` ledger tables (blocks `UPDATE`/`DELETE`/`ON CONFLICT DO UPDATE`/CTEs) |
-| `GUARD_TENANT_ISOLATION` *(pack-saas, 0.4.0)* | `GUARD` | `ERROR` | Enforces conjunctive `AND tenant_id = ?` isolation in every `SELECT`/`UPDATE`/`DELETE` scope (including CTEs/subqueries/joins; rejects `OR` & self-comparison bypasses) |
-| `GUARD_TENANT_INSERT_REQUIRED` *(pack-saas, 0.4.0)* | `GUARD` | `ERROR` | Requires explicit `INSERT` target column list containing the tenant column on tenant-scoped tables |
-| `GUARD_AI_SANDBOX` *(pack-ai-sandbox, 0.4.0)* | `GUARD` | `ERROR` | Strict read-only sandbox for LLM/BI SQL: blocks writes, non-pure functions (`pg_sleep`, `pg_read_file`), system catalogs (`pg_catalog`), row locks, and missing/`LIMIT > maxRows` |
-| `GUARD_COMPLEXITY_BUDGET` *(pack-ai-sandbox, 0.4.0)* | `GUARD` | `ERROR` | Caps `JOIN` count, subquery depth, and CTE count; blocks Cartesian joins (`CROSS JOIN` / comma-joins) and `WITH RECURSIVE` DoS |
-| `LINT_SELECT_STAR` | `LINT` | `INFO` | Flags `SELECT *` and `SELECT table.*` (ignores `COUNT(*)`) |
-| `LINT_LEADING_WILDCARD` | `LINT` | `WARN` | Flags `LIKE`/`ILIKE` patterns starting with `%` (literal and `PreparedStatement` `?`) |
-| `LINT_LARGE_OFFSET` | `LINT` | `WARN` | Flags `OFFSET` above threshold (default `1000`, literal and `PreparedStatement` `?`) |
-| `LINT_FUNCTION_ON_INDEXED_COLUMN` | `LINT` | `WARN` | Flags functions wrapping B-tree leading indexed columns (respects PostgreSQL expression indexes) |
-| `LINT_IMPLICIT_TYPE_CAST` *(0.3.0)* | `LINT` | `WARN` | Cross-references PostgreSQL column types with bound `PreparedStatement` `ParamType` to catch index-breaking implicit casts |
-| `LINT_INDEX_LEFTMOST_PREFIX` *(0.3.0)* | `LINT` | `WARN` | Flags predicates filtering non-leading columns of composite B-tree indexes when the leading column is omitted |
-| `LINT_UNBOUNDED_SELECT` *(0.3.0)* | `LINT` | `WARN` | Flags `SELECT` without `LIMIT`/aggregates on large tables (`reltuples >= 100k`), exempting PK/unique point lookups |
-| `LINT_UNINDEXED_FOREIGN_KEY` *(0.3.0)* | `LINT` | `WARN` | Flags parent `DELETE`/`UPDATE` and child `JOIN`s on unindexed PostgreSQL foreign keys with `CREATE INDEX CONCURRENTLY` hint |
-| `LINT_LARGE_IN_LIST` *(0.3.0)* | `LINT` | `WARN` | Flags `IN (?, ...)` lists > 100 items, recommending PostgreSQL array binding (`= ANY(?)`) |
-| `LINT_N_PLUS_ONE` *(0.3.0)* | JDBC Lifecycle | `WARN` | Detects repeated identical `SELECT` loops per transaction/connection session (ignores `addBatch()`) |
-| `GUARD_LONG_TRANSACTION` *(0.3.0)* | JDBC Lifecycle | `WARN` | Detects long-running or `idle in transaction` sessions (> 5s or > 100 statements; opt-in `ENFORCE`) |
-| `LINT_PII_COLUMN_ACCESS` | `LINT` / `GUARD` | `WARN` / `ERROR` | Detects PII column access (and `SELECT *` on tables with PII columns via `SchemaMetadata`) |
-| `EXPLAIN_*` (`SEQ_SCAN`, `HIGH_COST_SORT`, `NESTED_LOOP_HIGH_ROWS`, `INEFFICIENT_INDEX_FILTER`, `STALE_STATS`) | Async Explain | `WARN` | Planner-only `EXPLAIN (FORMAT JSON)` + `pg_stat_user_tables` intelligence (never `ANALYZE`) |
-
-See [docs/rules.md](docs/rules.md) and [docs/limitations.md](docs/limitations.md) for details and security boundaries.
-
-## Safe SQL Rewriter
-
-`SafeSqlRewriter` provides opt-in, fail-safe transformations backed by `SchemaMetadata` and verified by PostgreSQL differential tests (`DifferentialRewriteIT`):
-- **`SELECT *` expansion**: Expands `*` and `alias.*` preserving exact PostgreSQL `attnum` column order when all base tables are known and no `NATURAL`/`USING` join is present.
-- **`NOT IN` -> `NOT EXISTS`**: Rewrites only when **both** outer and subquery columns are proven `NOT NULL` in `SchemaMetadata`; refuses otherwise to preserve SQL three-valued `NULL` semantics.
-- **`OR` chain -> `IN (...)`** *(0.3.0)*: Collapses `col = v1 OR col = v2 ...` on the exact same column against non-null constants or `?` placeholders into `col IN (v1, v2, ...)`.
-- **Redundant subquery `ORDER BY`** *(0.3.0)*: Removes `ORDER BY` inside subqueries lacking `LIMIT`/`OFFSET`/`FETCH` and `DISTINCT`/`DISTINCT ON` (preserving PostgreSQL order-sensitive aggregates like `string_agg`/`array_agg`).
-
-### Shift-Left CI Assertions (`sql-optz-junit`, *0.3.0*)
-
-Fail Pull Requests automatically when an integration test emits `LINT_N_PLUS_ONE`, `LINT_IMPLICIT_TYPE_CAST`, or any `WARN`/`ERROR` finding:
+### Shift-Left CI Gate (`sql-optz-junit`)
 
 ```java
 @SpringBootTest(properties = "sql-optz.testing.record-findings=true")
@@ -430,70 +248,121 @@ class OrderServiceIT {
 
     @Test
     @AssertSqlOptzClean(failOnRules = {"LINT_SELECT_STAR"})
-    void listOrdersShouldHaveNoNPlusOneOrImplicitCasts() {
+    void listOrdersHasNoNPlusOneOrImplicitCasts() {
         orderService.listRecentOrders(42L);
     }
 }
 ```
 
-## Comparison with `datasource-proxy` and `p6spy`
+<details>
+<summary><strong>More examples: Plain Java / JDBC integration &amp; SafeSqlRewriter</strong></summary>
 
-| Capability | `sql-optz` | `datasource-proxy` | `p6spy` |
-|---|---|---|---|
-| **Primary goal** | Fail-closed SQL security guard + PostgreSQL lint/explain | JDBC execution listener & tracing | Transparent SQL logging & timing |
-| **Fail-closed blocking before DB** | Built-in (`SqlGuardViolationException`, `SO001`–`SO003`) | Manual via custom listener | No |
-| **PostgreSQL AST & effect analysis** | Built-in (JSqlParser + Caffeine summary cache) | None | None |
-| **Schema & expression-index aware lint** | Built-in (`JdbcMetadataExtractor` + `pg_catalog`) | None | None |
-| **Fintech rules & JSON audit log** | Built-in (`LedgerAppendOnlyRule`, `PiiColumnAccessRule`, `AuditLogListener`) | None | None |
-| **Literal-safe logging & `ParamHints`** | Never logs SQL literals; inspects `?` safely | Logs parameters if configured | Logs parameters |
-| **Spring Boot auto-configuration** | Built-in `BeanPostProcessor` starter | Third-party starter | Third-party starter / URL driver |
+#### Plain Java / JDBC (No Spring Boot)
 
-## Build, Test, Mutation & JMH Benchmarks
+```java
+DataSource rawDs = createHikariDataSource();
 
-Requires Java 17+:
+SqlStatementParser parser = CachingSqlParser.create(ParserConfig.defaults());
+JdbcMetadataExtractor metadata = JdbcMetadataExtractor.nonBlocking(rawDs, Duration.ofMinutes(5), 1_000L);
+metadata.warmUpTaggedTables();
 
-```bash
-# Unit & property-based tests (no Docker required)
-./mvnw -B test
+RuleEngine engine = new RuleEngine(
+        parser,
+        new RuleRegistry(RulePresets.allRecommended()),
+        new ModeResolver(Mode.SUGGEST, Map.of(
+                "GUARD_MULTI_STATEMENT", Mode.ENFORCE,
+                "GUARD_WRITE_WITHOUT_WHERE", Mode.ENFORCE
+        )),
+        Clock.systemUTC(),
+        false,
+        metadata
+);
 
-# Full verification including PostgreSQL Testcontainers & differential tests
-./mvnw -B verify
+FindingPublisher publisher = new FindingPublisher(
+        Severity.INFO, Duration.ofMinutes(1), List.of(new AuditLogListener(Severity.ERROR)));
 
-# Mutation testing (PIT) on core rules, engine, and rewriter
-./mvnw -B -Pmutation -pl core test-compile org.pitest:pitest-maven:mutationCoverage
-
-# JMH microbenchmarks (avgt + sample p50/p95/p99) & Caffeine heap probe
-./mvnw -B -Pbenchmark -pl benchmarks -am -DskipTests package
-java -jar benchmarks/target/benchmarks.jar
-java -cp benchmarks/target/benchmarks.jar io.github.wadiobao.sqloptz.bench.CacheMemoryEstimator
+DataSource guardedDs = new SmartDataSourceProxy(rawDs, engine, publisher);
 ```
 
-## Full-Stack Demo (PostgreSQL + Spring Boot + Next.js in One Compose)
+#### Opt-In Safe SQL Rewriter (`SafeSqlRewriter`)
 
-Run the entire demo stack (PostgreSQL 16, Spring Boot 3 backend using `sql-optz-spring-boot-starter:0.1.1` from Maven Central, and Next.js interactive dashboard) with a single command:
+Verified by PostgreSQL differential tests (`DifferentialRewriteIT`):
+- Expands `SELECT *` / `alias.*` in exact `attnum` order when `SchemaMetadata` is complete.
+- Rewrites `NOT IN` -> `NOT EXISTS` only when both sides are proven `NOT NULL` and no `OUTER JOIN` is present.
+- Collapses `col = v1 OR col = v2 ...` into `col IN (v1, v2, ...)`.
+- Strips redundant subquery `ORDER BY` (preserving `LIMIT`/`OFFSET`, `DISTINCT`, `FOR UPDATE`, `?` params, and `string_agg`/`array_agg`).
+
+```java
+SafeSqlRewriter rewriter = new SafeSqlRewriter();
+RewriteResult result = rewriter.rewrite(
+        "SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM orders)",
+        metadata,
+        RewriteOptions.allSafe());
+```
+
+</details>
+
+---
+
+## Performance & Memory Footprint
+
+Measured with **JMH 1.37** on **JDK 17.0.12 (HotSpot 64-Bit)** on a 2-table PostgreSQL `JOIN` query (warm summary cache):
+
+| Benchmark | Avg | p50 | p95 | p99 | Scope |
+|---|---|---|---|---|---|
+| `rawPreparedStatementBaseline` | `0.004 µs` | `<0.10 µs` | `0.10 µs` | `0.10 µs` | Raw JDBC baseline |
+| `parseCacheHit` | `0.064 µs` | `0.10 µs` | `0.20 µs` | `1.10 µs` | Warm summary cache lookup |
+| `runtimeKillSwitchDisabled` | `0.213 µs` | `0.20 µs` | `0.40 µs` | `0.50 µs` | Kill-switch pass-through |
+| `evaluateFullRulePackCached` | `1.17 µs` | `1.10 µs` | `2.60 µs` | `3.10 µs` | Full rule pack on cached summary |
+| `proxyPreparedStatementExecute` | `1.69 µs` | `1.50 µs` | `3.40 µs` | `3.70 µs` | Full JDBC proxy + `ParamHints` + rules |
+| `parseCacheMiss` | `392.5 µs` | `354.3 µs` | `547.8 µs` | `1,028.6 µs` | Cold parse (once per distinct SQL template) |
+
+**Cache Heap Footprint (`CacheMemoryEstimator` — AST nodes discarded immediately after single-pass analysis):**
+- `1,000` distinct templates: **1.32 MB** (~1.39 KB/entry)
+- `10,000` distinct templates: **12.36 MB** (~1.30 KB/entry)
+
+---
+
+## Built-in Rules Overview
+
+See [docs/rules.md](docs/rules.md) for full rule semantics, modes, and configuration.
+
+| Category | Rules |
+|---|---|
+| **Core Guards (`GUARD`)** | `GUARD_MULTI_STATEMENT`, `GUARD_READ_ONLY`, `GUARD_TABLE_COLUMN_ALLOWLIST`, `GUARD_WRITE_WITHOUT_WHERE` |
+| **Core Lints (`LINT`)** | `LINT_SELECT_STAR`, `LINT_LEADING_WILDCARD`, `LINT_LARGE_OFFSET`, `LINT_FUNCTION_ON_INDEXED_COLUMN`, `LINT_IMPLICIT_TYPE_CAST`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST` |
+| **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `GUARD_LONG_TRANSACTION` |
+| **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS` |
+| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
+
+---
+
+## Full-Stack Demo
+
+Launch PostgreSQL 16 + Spring Boot 3 backend + Next.js interactive console in one command:
 
 ```bash
 cd demo
 docker compose up --build
 ```
 
-- **Frontend Console**: http://localhost:3000 (live KPIs, one-click guard/lint/EXPLAIN scenarios, SQL Playground + `SafeSqlRewriter` preview, real-time Findings & JSON Audit stream)
-- **Backend API**: http://localhost:8080 (`GET /demo/customers`, `GET /demo/pii`, `GET /demo/non-sargable`, `GET /demo/slow-search`, `GET /demo/seq-scan`, `POST /demo/ledger/append`, `POST /demo/ledger/tamper`, `POST /demo/playground`, `GET /actuator/metrics/sqloptz.evaluations.total`)
-- **PostgreSQL 16**: `localhost:5432` (`fintech_demo`)
+- **Dashboard:** http://localhost:3000 (live guard/lint/EXPLAIN scenarios, SQL Playground, `SafeSqlRewriter` diff, real-time Findings & SIEM JSON stream)
+- **Backend API:** http://localhost:8080
 
-## Roadmap Progress
+---
 
-- [x] **Phase 1**: Multi-module Maven setup, JSqlParser + Caffeine cache, fail-closed `RuleEngine`, Testcontainers + GitHub Actions CI
-- [x] **Phase 2**: Read-only guard, multi-statement guard, `UPDATE`/`DELETE` without `WHERE`, table/column allow-list, basic lint rules, bypass test suite & security docs
-- [x] **Phase 3**: `SchemaMetadata` + PostgreSQL `JdbcMetadataExtractor`, `LINT_FUNCTION_ON_INDEXED_COLUMN`, `ParamHints`, `SmartDataSourceProxy`, Spring Boot starter & comparison table
-- [x] **Phase 4**: Async `EXPLAIN (FORMAT JSON)` analyzer (`Semaphore`, dedupe, sampling, rate-limit, PG 16+ `GENERIC_PLAN`) & Micrometer metrics
-- [x] **Phase 5**: `SafeSqlRewriter`, PostgreSQL differential tests, property-based & PIT mutation testing, JMH benchmarks, Fintech rule pack & JSON audit log, bilingual README, Spring Boot demo & Maven Central release
-- [x] **v0.2.0 Production Readiness**: Programmatic `SqlOptzBypass` & `@SqlOptzBypass` AOP, lock-free `RuntimeControl` & `/actuator/sqloptz` kill-switch, Flyway/Liquibase auto-unwrap & HikariCP compatibility, JMH p50/p95/p99 benchmarks, observability & rollout playbooks
-- [x] **v0.3.0 PostgreSQL Deep Intelligence & Shift-Left CI**: `LINT_IMPLICIT_TYPE_CAST`, `LINT_N_PLUS_ONE`, `GUARD_LONG_TRANSACTION`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST`, 5-signal `AsyncExplainAnalyzer`, `SafeSqlRewriter` (`OR -> IN`, subquery `ORDER BY`), and `sql-optz-junit` (`@AssertSqlOptzClean`)
-- [x] **v0.4.0 Architectural Independence & Pluggable Domain Packs**: Pure-JDK Cache & Parser SPIs (`SqlOptzCache`, `SqlStatementParser`, `SqlParserBackend`), decoupled `sql-optz-micrometer`, CI `PublicApiBoundaryTest`, AST `QueryScopeInfo`/`QueryComplexity`, PostgreSQL `@sqloptz:*` Semantic Tagging + `warmUpTaggedTables()`, `RulePack` SPI (`sql-optz.packs.*`), and `sql-optz-pack-fintech`, `sql-optz-pack-saas`, `sql-optz-pack-ai-sandbox`
+## Build & Verification
+
+Requires **Java 17+**:
+
+```bash
+./mvnw -B test        # Unit, property-based & architectural boundary tests (no Docker needed)
+./mvnw -B verify      # Full suite including PostgreSQL Testcontainers & DifferentialRewriteIT
+./mvnw -B -Pbenchmark -pl benchmarks -am -DskipTests package && java -jar benchmarks/target/benchmarks.jar
+```
 
 ## Documentation & Governance
 
-- [Rule Reference](docs/rules.md) | [Security Limitations](docs/limitations.md)
-- [Observability, Metrics & Alerting](docs/observability.md) | [Production Rollout Playbook](docs/rollout-playbook.md)
-- [Changelog](CHANGELOG.md) | [Security Policy](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Apache-2.0 License](LICENSE)
+- [Rule Reference](docs/rules.md) • [Security Limitations](docs/limitations.md)
+- [Observability, Metrics & Alerting](docs/observability.md) • [Production Rollout Playbook](docs/rollout-playbook.md)
+- [Changelog](CHANGELOG.md) • [Security Policy](SECURITY.md) • [Contributing](CONTRIBUTING.md) • [Apache-2.0 License](LICENSE)
