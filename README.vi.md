@@ -26,12 +26,23 @@ Thư viện bảo vệ SQL theo nguyên tắc **fail-closed**, kiểm tra anti-p
 
 Đã phát hành trên **Maven Central** (chỉ cần thêm `<dependency>`, không cần khai báo `<repositories>`):
 
+**Maven:**
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
   <artifactId>sql-optz-spring-boot-starter</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
 </dependency>
+```
+
+**Gradle (Kotlin DSL):**
+```kotlin
+implementation("io.github.wadiobao:sql-optz-spring-boot-starter:0.1.1")
+```
+
+**Gradle (Groovy DSL):**
+```groovy
+implementation 'io.github.wadiobao:sql-optz-spring-boot-starter:0.1.1'
 ```
 
 Nếu dùng Java/JDBC thuần không qua Spring Boot, thay `artifactId` thành `sql-optz-core` hoặc `sql-optz-jdbc-proxy`.
@@ -70,7 +81,241 @@ sql-optz:
   audit:
     enabled: true
     min-severity: ERROR
+  parser:
+    max-sql-length: 100000     # Tăng thêm nếu dùng truy vấn ORM/Hibernate rất dài
+    parse-timeout: 2s
+    cache-max-weight: 8000000  # ~8M ký tự SQL template
+    cache-expire-after-access: 1h
+  datasource:
+    unwrap-migrations: true    # Tự động unwrap proxy cho Flyway & Liquibase
+    exclude-bean-names: []     # Danh sách tên bean DataSource muốn bỏ qua
 ```
+
+## Ví dụ sử dụng thực tế
+
+### 1. Bắt lỗi câu lệnh bị chặn tập trung trong Spring Boot (`@RestControllerAdvice`)
+
+Khi một `GUARD` rule ở chế độ `ENFORCE` chặn truy vấn, `sql-optz` ném `SqlGuardViolationException` (kế thừa `SQLException`, được Spring bọc trong `DataAccessException` khi dùng `JdbcTemplate` / JPA) **ngay trước khi câu lệnh chạm tới PostgreSQL**:
+
+```java
+@RestControllerAdvice
+public class SqlGuardExceptionHandler {
+
+    @ExceptionHandler(DataAccessException.class)
+    public ResponseEntity<Map<String, Object>> handleSqlGuard(DataAccessException ex) {
+        Throwable cause = ex.getRootCause();
+        if (cause instanceof SqlGuardViolationException violation) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                    "code", violation.getSQLState(),         // SO001 | SO002 | SO003
+                    "rule", violation.getRuleId(),           // vd: GUARD_LEDGER_APPEND_ONLY
+                    "statementId", violation.getStatementId(), // mã băm an toàn, không lộ SQL
+                    "message", violation.getMessage()
+            ));
+        }
+        throw ex;
+    }
+}
+```
+
+Ví dụ log audit JSON một dòng xuất ra logger `io.github.wadiobao.sqloptz.audit` (tuyệt đối không chứa literal nhạy cảm):
+
+```json
+{"event":"SQL_GUARD_AUDIT","timestamp":"2026-12-28T02:15:00Z","ruleId":"GUARD_LEDGER_APPEND_ONLY","severity":"ERROR","mode":"ENFORCE","statementId":"a9f31c02b4e1","message":"append-only ledger table cannot be modified or deleted: ledger_entries"}
+```
+
+### 2. Khai báo Allow-list Bảng/Cột hoặc Listener tùy chỉnh (Spring Boot)
+
+Mọi bean `SqlRule` hoặc `SqlGuardListener` bạn khai báo sẽ được `SqlOptzAutoConfiguration` tự động gom vào `RuleRegistry` / `FindingPublisher`:
+
+```java
+@Configuration
+public class SqlPolicyConfig {
+
+    /** Chỉ cho phép service báo cáo đọc đúng bảng và các cột không nhạy cảm. */
+    @Bean
+    SqlRule reportingAllowlist() {
+        return TableColumnAllowlistRule.builder()
+                .allowTable("customers", "id", "full_name", "created_at")
+                .allowTable("orders")
+                .build();
+    }
+
+    /** Đẩy cảnh báo WARN/ERROR sang hệ thống giám sát nội bộ (SIEM / Slack). */
+    @Bean
+    SqlGuardListener alertingListener() {
+        return finding -> {
+            if (finding.severity().isAtLeast(Severity.WARN)) {
+                // An toàn khi gửi ra ngoài: message và fingerprint không bao giờ chứa dữ liệu literal
+                alertClient.send(finding.ruleId(), finding.fingerprint(), finding.message());
+            }
+        };
+    }
+}
+```
+
+### 3. Tích hợp với Java / JDBC thuần (không dùng Spring Boot)
+
+Bọc trực tiếp `DataSource` (HikariCP hoặc `PGSimpleDataSource`) bằng `SmartDataSourceProxy`:
+
+```java
+DataSource rawDs = createHikariDataSource();
+
+SqlParser parser = new SqlParser(ParserConfig.defaults());
+JdbcMetadataExtractor metadata = new JdbcMetadataExtractor(rawDs);
+
+List<SqlRule> rules = new ArrayList<>(RulePresets.allRecommended());
+rules.add(LedgerAppendOnlyRule.of("ledger_entries"));
+rules.add(PiiColumnAccessRule.advisory());
+
+RuleEngine engine = new RuleEngine(
+        parser,
+        new RuleRegistry(rules),
+        new ModeResolver(Mode.SUGGEST, Map.of(
+                "GUARD_MULTI_STATEMENT", Mode.ENFORCE,
+                "GUARD_WRITE_WITHOUT_WHERE", Mode.ENFORCE,
+                "GUARD_LEDGER_APPEND_ONLY", Mode.ENFORCE
+        )),
+        Clock.systemUTC(),
+        false,
+        metadata
+);
+
+FindingPublisher publisher = new FindingPublisher(
+        Severity.INFO,
+        Duration.ofMinutes(1),
+        List.of(new AuditLogListener(Severity.ERROR))
+);
+
+AsyncExplainAnalyzer explain = new AsyncExplainAnalyzer(
+        rawDs, parser, publisher,
+        new ExplainConfig(true, 2, 0.10, 30, Duration.ofMinutes(10), 1_000L, Duration.ofMillis(500)),
+        ExplainMetrics.NOOP
+);
+
+DataSource guardedDs = new SmartDataSourceProxy(rawDs, engine, publisher, explain);
+
+// Câu truy vấn có tham số '?' vẫn được kiểm tra qua ParamHints mà không lưu giá trị nhạy cảm
+try (Connection conn = guardedDs.getConnection();
+     PreparedStatement ps = conn.prepareStatement(
+             "SELECT id FROM customers WHERE email LIKE ? ORDER BY id LIMIT ? OFFSET ?")) {
+    ps.setString(1, "%@example.com"); // kích hoạt LINT_LEADING_WILDCARD
+    ps.setInt(2, 20);
+    ps.setLong(3, 5_000L);            // kích hoạt LINT_LARGE_OFFSET
+    ps.executeQuery();
+}
+```
+
+### 4. Sử dụng `SafeSqlRewriter` (Rewrite có chứng minh an toàn)
+
+```java
+SafeSqlRewriter rewriter = new SafeSqlRewriter();
+
+// 1) Mở rộng SELECT * theo đúng thứ tự cột (attnum) của PostgreSQL
+RewriteResult r1 = rewriter.rewrite(
+        "SELECT u.*, o.order_id FROM users u JOIN orders o ON o.user_id = u.id",
+        metadata,
+        RewriteOptions.allSafe());
+// r1.rewritten() == true
+// r1.sql() -> "SELECT u.id, u.email, u.nickname, o.order_id FROM users u JOIN orders o ON o.user_id = u.id"
+
+// 2) Chuyển NOT IN -> NOT EXISTS chỉ khi CẢ HAI cột đều NOT NULL
+RewriteResult r2 = rewriter.rewrite(
+        "SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM orders)",
+        metadata,
+        RewriteOptions.allSafe());
+// r2.rewritten() == true -> "SELECT id FROM users WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.user_id = users.id)"
+
+// 3) Tự động từ chối (fail-safe) nếu cột subquery có thể NULL để bảo toàn ngữ nghĩa 3-valued logic
+RewriteResult r3 = rewriter.rewrite(
+        "SELECT id FROM users WHERE id NOT IN (SELECT promo_user_id FROM orders)",
+        metadata,
+        RewriteOptions.allSafe());
+// r3.rewritten() == false, r3.sql() giữ nguyên SQL gốc
+```
+
+### 5. Escape Hatch có kiểm toán & Kill-Switch thời gian thực *(0.2.0)*
+
+`sql-optz` chủ động **không hỗ trợ** comment hint trong SQL (`/* sql-optz:ignore */`) để tránh nguy cơ kẻ tấn công chèn chỉ thị bỏ qua guard qua SQL injection. Thay vào đó, sử dụng scope Java/Spring hoặc Actuator:
+
+```java
+// Phạm vi hẹp nhất: chỉ bỏ qua đúng 1 rule kèm lý do kiểm toán bắt buộc
+SqlOptzBypass.suppressRules(
+        Set.of("GUARD_WRITE_WITHOUT_WHERE"),
+        "JIRA-1420: dọn bảng tạm ban đêm",
+        () -> jdbcTemplate.update("DELETE FROM staging_import_buffer")
+);
+
+// Annotation Spring AOP (khi có spring-boot-starter-aop trên classpath)
+@SqlOptzBypass(rules = {"GUARD_WRITE_WITHOUT_WHERE"}, reason = "JIRA-1420: dọn bảng tạm")
+public void purgeStagingBuffer() {
+    jdbcTemplate.update("DELETE FROM staging_import_buffer");
+}
+```
+
+Mọi lần bypass đều ghi nhận finding `ENGINE_BYPASS` và tăng metric `sqloptz.bypass.total{scope="rule"|"all"}`.
+
+**Emergency Kill-Switch qua Spring Boot Actuator (`/actuator/sqloptz`)** — xử lý sự cố trong vài giây mà không cần restart JVM:
+
+```bash
+# Xem trạng thái hiện tại
+curl -s http://localhost:8080/actuator/sqloptz
+
+# Tắt khẩn cấp toàn cục (zero-parse pass-through)
+curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"enabled": false}'
+
+# Hạ 1 rule cụ thể xuống OBSERVE mà vẫn giữ các guard khác
+curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"ruleId": "GUARD_WRITE_WITHOUT_WHERE", "mode": "OBSERVE"}'
+```
+
+### 6. Lộ trình bật trên Production & Tương thích hệ sinh thái Spring Boot 3
+
+| Thư viện / Framework | Trạng thái | Cơ chế hoạt động |
+|---|---|---|
+| **HikariCP** | Đã kiểm chứng | Bọc trong suốt; giữ nguyên `unwrap(HikariDataSource.class)` và lifecycle của pool |
+| **Flyway** | Tự động xử lý | Tự động unwrap `SmartDataSourceProxy` qua `FlywayConfigurationCustomizer` + bỏ qua `@FlywayDataSource` |
+| **Liquibase** | Tự động xử lý | Tự động unwrap `SpringLiquibase` trước khi khởi chạy + bỏ qua `@LiquibaseDataSource` |
+| **Hibernate / Spring Data JPA** | Hỗ trợ | Chặn JDBC trong suốt; tinh chỉnh `sql-optz.parser.max-sql-length` cho truy vấn ORM lớn |
+| **JdbcTemplate / jOOQ / MyBatis** | Hỗ trợ | Kiểm tra tham số `?` qua `ParamHints`; dùng `SqlOptzBypass` cho tác vụ bảo trì/batch |
+
+Xem hướng dẫn triển khai chi tiết 3 tuần tại [docs/rollout-playbook.md](docs/rollout-playbook.md).
+
+## Hiệu năng & Bộ nhớ (JMH Benchmarks)
+
+Đo thực tế với **JMH 1.37** trên **JDK 17.0.12 (HotSpot 64-Bit)** cho truy vấn PostgreSQL `JOIN` 2 bảng (`AverageTime` + `SampleTime`, 1 luồng, cache AST đã ấm):
+
+| Benchmark | Trung bình | p50 | p95 | p99 | Ý nghĩa |
+|---|---|---|---|---|---|
+| `rawPreparedStatementBaseline` | `0.004 µs` | `<0.10 µs` | `0.10 µs` | `0.10 µs` | JDBC stub thuần (không có proxy) |
+| `parseCacheHit` | `0.064 µs` | `0.10 µs` | `0.20 µs` | `1.10 µs` | Tra cứu Caffeine cache `SqlStatementInfo` |
+| `runtimeKillSwitchDisabled` | `0.213 µs` | `0.20 µs` | `0.40 µs` | `0.50 µs` | Đi thẳng qua proxy khi tắt kill-switch `/actuator/sqloptz` |
+| `evaluateFullRulePackCached` | `1.35 µs` | `1.20 µs` | `3.20 µs` | `3.40 µs` | Chạy trọn bộ rule khuyến nghị + fintech trên AST đã cache |
+| `proxyPreparedStatementExecute` | `1.73 µs` | `1.50 µs` | `3.60 µs` | `3.80 µs` | Toàn trình `SmartDataSourceProxy` + `ParamHints` + full rules (**+1.72 µs** so với JDBC thuần) |
+| `parseCacheMiss` | `392.5 µs` | `354.3 µs` | `547.8 µs` | `1,028.6 µs` | Parse JSqlParser lần đầu (chỉ tốn 1 lần cho mỗi SQL template mới) |
+
+**Dung lượng RAM Caffeine Cache** (`CacheMemoryEstimator` — node AST nặng của JSqlParser được giải phóng ngay, chỉ cache bản tóm tắt immutable nhẹ):
+- **1.000 SQL template khác nhau**: `1.32 MB` (~`1.39 KB`/mục, 0 eviction)
+- **10.000 SQL template khác nhau**: `12.36 MB` (~`1.30 KB`/mục, 0 eviction)
+
+> Ở trạng thái ổn định (warm cache), `sql-optz` chỉ thêm **~1.7 µs trung bình (`p99 = 3.8 µs`)** mỗi câu lệnh — không đáng kể so với 1–5 ms độ trễ mạng tới PostgreSQL.
+
+## Giám sát (Observability), Log & Metrics
+
+Log finding thực tế trên 1 dòng (`io.github.wadiobao.sqloptz.findings`, tự động throttle theo `rule:stmt:mode`, tuyệt đối không lộ literal):
+
+```text
+ERROR io.github.wadiobao.sqloptz.findings -- rule=GUARD_WRITE_WITHOUT_WHERE severity=ERROR mode=ENFORCE stmt=f4f8f8c2668e message=UPDATE or DELETE without an effective WHERE clause would affect every row suggestion=Add a selective WHERE clause, or run the statement outside the guarded connection
+WARN  io.github.wadiobao.sqloptz.findings -- rule=LINT_LEADING_WILDCARD severity=WARN mode=SUGGEST stmt=8b21c4e9a103 message=LIKE/ILIKE pattern starts with a wildcard and cannot use a standard B-tree index suggestion=Avoid leading % wildcards or use a PostgreSQL pg_trgm GIN/GiST index
+```
+
+Danh sách Micrometer metrics tự động đăng ký khi có `MeterRegistry`:
+- `sqloptz.evaluations.total{outcome="allowed|blocked"}`
+- `sqloptz.findings.total{rule,severity,mode}`
+- `sqloptz.parser.failures.total{status="failed|timeout|too_long"}`
+- `sqloptz.bypass.total{scope="all|rule|kill_switch"}`
+- `sqloptz.explain.total{result="executed|skipped_*|error"}`
+- `sqloptz.parser.cache.{hits,misses,evictions}`
+
+Xem chi tiết mã lỗi SQLState (`SO001`–`SO003`), rule cảnh báo Prometheus YAML và PromQL Grafana tại [docs/observability.md](docs/observability.md).
 
 ## Bộ Rule tích hợp
 
@@ -122,17 +367,27 @@ Yêu cầu Java 17+:
 # Mutation testing (PIT)
 ./mvnw -B -Pmutation -pl core test-compile org.pitest:pitest-maven:mutationCoverage
 
-# JMH benchmark
-./mvnw -B -Pbenchmark -pl benchmarks -am test-compile
+# JMH benchmark (avgt + sample p50/p95/p99) & đo bộ nhớ Caffeine cache
+./mvnw -B -Pbenchmark -pl benchmarks -am -DskipTests package
+java -jar benchmarks/target/benchmarks.jar
+java -cp benchmarks/target/benchmarks.jar io.github.wadiobao.sqloptz.bench.CacheMemoryEstimator
 ```
 
-## Chạy Demo App (Spring Boot + Docker Compose)
+## Chạy Demo Full-Stack (PostgreSQL + Spring Boot + Next.js trong 1 Compose)
+
+Khởi chạy trọn bộ **PostgreSQL 16 + Backend Spring Boot 3** (tự kéo `sql-optz-spring-boot-starter:0.1.1` từ Maven Central) **+ Frontend Next.js** chỉ bằng 1 lệnh:
 
 ```bash
-./mvnw -B -DskipTests install
 cd demo
-docker compose up -d
-mvn spring-boot:run
+docker compose up --build
 ```
 
-Các endpoint minh họa: `GET /demo/customers`, `GET /demo/pii`, `GET /demo/non-sargable`, `POST /demo/ledger/append`, `POST /demo/ledger/tamper` (bị chặn `403` với `SO001` + ghi JSON audit log), và `GET /actuator/metrics/sqloptz.evaluations.total`.
+- **Giao diện Demo (Frontend)**: http://localhost:3000 (bảng KPI thời gian thực, kích hoạt nhanh các tình huống Guard / Lint / Fintech / Async EXPLAIN, SQL Playground + xem trước `SafeSqlRewriter`, luồng Findings & Audit JSON trực tiếp)
+- **Backend API**: http://localhost:8080 (`GET /demo/customers`, `GET /demo/pii`, `GET /demo/non-sargable`, `GET /demo/slow-search`, `GET /demo/seq-scan`, `POST /demo/ledger/append`, `POST /demo/ledger/tamper`, `POST /demo/playground`, `GET /actuator/metrics/sqloptz.evaluations.total`)
+- **PostgreSQL 16**: `localhost:5432` (`fintech_demo`)
+
+## Tài liệu & Quản trị mã nguồn mở
+
+- [Danh sách Rule](docs/rules.md) | [Ranh giới bảo mật](docs/limitations.md)
+- [Observability, Metrics & Cảnh báo](docs/observability.md) | [Playbook triển khai Production](docs/rollout-playbook.md)
+- [Changelog](CHANGELOG.md) | [Chính sách bảo mật](SECURITY.md) | [Hướng dẫn đóng góp](CONTRIBUTING.md) | [Giấy phép Apache-2.0](LICENSE)
