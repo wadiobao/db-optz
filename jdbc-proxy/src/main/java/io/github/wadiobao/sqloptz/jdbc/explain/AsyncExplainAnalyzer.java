@@ -1,13 +1,13 @@
 package io.github.wadiobao.sqloptz.jdbc.explain;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.wadiobao.sqloptz.api.Finding;
 import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.SqlStatementInfo;
 import io.github.wadiobao.sqloptz.api.StatementInfo;
 import io.github.wadiobao.sqloptz.api.StatementKind;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCache;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCacheFactory;
 import io.github.wadiobao.sqloptz.api.explain.ExplainConfig;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics.Result;
@@ -15,9 +15,9 @@ import io.github.wadiobao.sqloptz.api.explain.PlanNode;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.TableMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.TableStatsMetadata;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.Fingerprints;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -86,13 +86,13 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
     private static final int MAX_SORT_KEY_LEN = 64;
 
     private final DataSource dataSource;
-    private final SqlParser parser;
+    private final SqlStatementParser parser;
     private final FindingPublisher publisher;
     private final ExplainConfig config;
     private final ExplainMetrics metrics;
     private final SchemaMetadata schemaMetadata;
     private final Clock clock;
-    private final Cache<String, Boolean> dedupeCache;
+    private final SqlOptzCache<String, Boolean> dedupeCache;
     private final Semaphore concurrencyGuard;
     private final ExecutorService executor;
     private final Object rateLimitLock = new Object();
@@ -101,7 +101,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
 
     public AsyncExplainAnalyzer(
             DataSource dataSource,
-            SqlParser parser,
+            SqlStatementParser parser,
             FindingPublisher publisher,
             ExplainConfig config,
             ExplainMetrics metrics) {
@@ -115,7 +115,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
      */
     public AsyncExplainAnalyzer(
             DataSource dataSource,
-            SqlParser parser,
+            SqlStatementParser parser,
             FindingPublisher publisher,
             ExplainConfig config,
             ExplainMetrics metrics,
@@ -125,7 +125,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
 
     AsyncExplainAnalyzer(
             DataSource dataSource,
-            SqlParser parser,
+            SqlStatementParser parser,
             FindingPublisher publisher,
             ExplainConfig config,
             ExplainMetrics metrics,
@@ -135,7 +135,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
 
     AsyncExplainAnalyzer(
             DataSource dataSource,
-            SqlParser parser,
+            SqlStatementParser parser,
             FindingPublisher publisher,
             ExplainConfig config,
             ExplainMetrics metrics,
@@ -148,10 +148,9 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
         this.metrics = metrics == null ? ExplainMetrics.NOOP : metrics;
         this.schemaMetadata = schemaMetadata == null ? SchemaMetadata.EMPTY : schemaMetadata;
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.dedupeCache = Caffeine.newBuilder()
-                .expireAfterWrite(config.dedupeTtl())
-                .maximumSize(10_000)
-                .build();
+        this.dedupeCache = config.dedupeTtl().isZero()
+                ? null
+                : SqlOptzCacheFactory.defaultFactory().createSizeBounded(10_000, config.dedupeTtl(), false);
         this.concurrencyGuard = new Semaphore(config.maxConcurrency());
         ThreadPoolExecutor exec = new ThreadPoolExecutor(
                 config.maxConcurrency(),
@@ -204,7 +203,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
                 : (info.fingerprint() != null ? info.fingerprint() : Fingerprints.hash(sql));
 
         // 1. Read-only dedupe check BEFORE mutating cache so drops never poison future queries
-        if (!config.dedupeTtl().isZero() && dedupeCache.getIfPresent(fingerprint) != null) {
+        if (dedupeCache != null && dedupeCache.getIfPresent(fingerprint) != null) {
             metrics.record(Result.DROPPED_DEDUPE);
             return false;
         }
@@ -230,7 +229,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             return false;
         }
         // 6. Atomic dedupe reservation immediately before dispatch
-        if (!config.dedupeTtl().isZero() && dedupeCache.asMap().putIfAbsent(fingerprint, Boolean.TRUE) != null) {
+        if (dedupeCache != null && !dedupeCache.putIfAbsent(fingerprint, Boolean.TRUE)) {
             concurrencyGuard.release();
             metrics.record(Result.DROPPED_DEDUPE);
             return false;
@@ -248,7 +247,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             return true;
         } catch (RejectedExecutionException e) {
             concurrencyGuard.release();
-            if (!config.dedupeTtl().isZero()) {
+            if (dedupeCache != null) {
                 dedupeCache.invalidate(fingerprint);
             }
             metrics.record(Result.DROPPED_BUSY);

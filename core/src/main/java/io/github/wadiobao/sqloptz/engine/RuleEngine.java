@@ -3,7 +3,7 @@ package io.github.wadiobao.sqloptz.engine;
 import io.github.wadiobao.sqloptz.api.*;
 import io.github.wadiobao.sqloptz.api.SqlGuardViolationException.Reason;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -40,7 +40,7 @@ public final class RuleEngine {
     private static final String ENGINE = "engine";
     private static final int MAX_REASON_LENGTH = 120;
 
-    private final SqlParser parser;
+    private final SqlStatementParser parser;
     private final RuleRegistry registry;
     private final ModeResolver modes;
     private final Clock clock;
@@ -49,13 +49,13 @@ public final class RuleEngine {
     private final EvaluationMetrics evaluationMetrics;
 
     /** Creates an engine without database schema metadata. */
-    public RuleEngine(SqlParser parser, RuleRegistry registry, ModeResolver modes, Clock clock, boolean dryRun) {
+    public RuleEngine(SqlStatementParser parser, RuleRegistry registry, ModeResolver modes, Clock clock, boolean dryRun) {
         this(parser, registry, modes, clock, dryRun, SchemaMetadata.EMPTY, EvaluationMetrics.NOOP);
     }
 
     /** Creates an engine with optional database schema metadata for metadata-aware rules. */
     public RuleEngine(
-            SqlParser parser,
+            SqlStatementParser parser,
             RuleRegistry registry,
             ModeResolver modes,
             Clock clock,
@@ -66,7 +66,7 @@ public final class RuleEngine {
 
     /** Creates an engine with optional schema metadata and evaluation metrics callback. */
     public RuleEngine(
-            SqlParser parser,
+            SqlStatementParser parser,
             RuleRegistry registry,
             ModeResolver modes,
             Clock clock,
@@ -89,7 +89,7 @@ public final class RuleEngine {
      * @since 0.2.0
      */
     public RuleEngine(
-            SqlParser parser,
+            SqlStatementParser parser,
             RuleRegistry registry,
             ModeResolver modes,
             Clock clock,

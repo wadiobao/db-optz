@@ -4,12 +4,12 @@ import io.github.wadiobao.sqloptz.api.EvaluationMetrics;
 import io.github.wadiobao.sqloptz.api.explain.ExplainConfig;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.RuleEngine;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
 import io.github.wadiobao.sqloptz.engine.RuntimeControl;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import io.github.wadiobao.sqloptz.jdbc.explain.AsyncExplainAnalyzer;
 import io.github.wadiobao.sqloptz.jdbc.metadata.JdbcMetadataExtractor;
 import io.github.wadiobao.sqloptz.jdbc.proxy.SmartDataSourceProxy;
@@ -48,7 +48,7 @@ public final class SqlOptzDataSourceBeanPostProcessor
             "liquibase.integration.spring.SpringLiquibase";
 
     private final ObjectProvider<SqlOptzProperties> propertiesProvider;
-    private final ObjectProvider<SqlParser> parserProvider;
+    private final ObjectProvider<SqlStatementParser> parserProvider;
     private final ObjectProvider<RuleRegistry> registryProvider;
     private final ObjectProvider<ModeResolver> modeResolverProvider;
     private final ObjectProvider<RuntimeControl> runtimeControlProvider;
@@ -61,7 +61,7 @@ public final class SqlOptzDataSourceBeanPostProcessor
 
     public SqlOptzDataSourceBeanPostProcessor(
             ObjectProvider<SqlOptzProperties> propertiesProvider,
-            ObjectProvider<SqlParser> parserProvider,
+            ObjectProvider<SqlStatementParser> parserProvider,
             ObjectProvider<RuleRegistry> registryProvider,
             ObjectProvider<ModeResolver> modeResolverProvider,
             ObjectProvider<RuntimeControl> runtimeControlProvider,
@@ -111,7 +111,7 @@ public final class SqlOptzDataSourceBeanPostProcessor
             return bean;
         }
 
-        SqlParser parser = parserProvider.getObject();
+        SqlStatementParser parser = parserProvider.getObject();
         FindingPublisher publisher = publisherProvider.getIfAvailable();
 
         SchemaMetadata metadata;
@@ -120,6 +120,9 @@ public final class SqlOptzDataSourceBeanPostProcessor
                     dataSource,
                     props.getMetadata().getCacheTtl(),
                     props.getMetadata().getMaxCacheSize());
+            if (props.getMetadata().isWarmupTaggedTables()) {
+                extractor.warmUpTaggedTables();
+            }
             JdbcMetadataExtractor previousExtractor = metadataExtractorsByBean.put(beanName, extractor);
             if (previousExtractor != null) {
                 previousExtractor.close();

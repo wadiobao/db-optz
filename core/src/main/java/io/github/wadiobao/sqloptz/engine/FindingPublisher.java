@@ -1,10 +1,10 @@
 package io.github.wadiobao.sqloptz.engine;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.wadiobao.sqloptz.api.Finding;
 import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.SqlGuardListener;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCache;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCacheFactory;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -38,10 +38,10 @@ public final class FindingPublisher {
 
     private final Severity minSeverity;
     private final List<SqlGuardListener> listeners;
-    private final Cache<String, Boolean> recentlyLogged;
+    private final SqlOptzCache<String, Boolean> recentlyLogged;
 
     /**
-     * Creates a publisher.
+     * Creates a publisher using the default {@link SqlOptzCacheFactory}.
      *
      * @param minSeverity lowest severity that is delivered; never {@code null}
      * @param logThrottle minimum time between two identical log lines; zero
@@ -49,11 +49,29 @@ public final class FindingPublisher {
      * @param listeners   listeners to notify; never {@code null}
      */
     public FindingPublisher(Severity minSeverity, Duration logThrottle, List<SqlGuardListener> listeners) {
+        this(minSeverity, logThrottle, listeners, SqlOptzCacheFactory.defaultFactory());
+    }
+
+    /**
+     * Creates a publisher with a custom {@link SqlOptzCacheFactory} for log throttling.
+     *
+     * @param minSeverity  lowest severity that is delivered; never {@code null}
+     * @param logThrottle  minimum time between two identical log lines; zero disables throttling
+     * @param listeners    listeners to notify; never {@code null}
+     * @param cacheFactory cache factory used when throttling is enabled; never {@code null}
+     * @since 0.4.0
+     */
+    public FindingPublisher(
+            Severity minSeverity,
+            Duration logThrottle,
+            List<SqlGuardListener> listeners,
+            SqlOptzCacheFactory cacheFactory) {
         this.minSeverity = Objects.requireNonNull(minSeverity, "minSeverity");
         this.listeners = List.copyOf(listeners);
+        Objects.requireNonNull(cacheFactory, "cacheFactory");
         this.recentlyLogged = logThrottle.isZero() || logThrottle.isNegative()
                 ? null
-                : Caffeine.newBuilder().expireAfterWrite(logThrottle).maximumSize(10_000).build();
+                : cacheFactory.createSizeBounded(10_000, logThrottle, false);
     }
 
     /**
@@ -84,7 +102,7 @@ public final class FindingPublisher {
             return true;
         }
         String key = finding.ruleId() + ':' + finding.fingerprint() + ':' + finding.mode();
-        return recentlyLogged.asMap().putIfAbsent(key, Boolean.TRUE) == null;
+        return recentlyLogged.putIfAbsent(key, Boolean.TRUE);
     }
 
     private void log(Finding f) {

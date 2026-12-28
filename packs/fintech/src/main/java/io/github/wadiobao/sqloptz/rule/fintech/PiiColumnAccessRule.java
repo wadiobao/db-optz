@@ -7,6 +7,7 @@ import io.github.wadiobao.sqloptz.api.RuleResult;
 import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.SqlRule;
 import io.github.wadiobao.sqloptz.api.StatementInfo;
+import io.github.wadiobao.sqloptz.api.metadata.ColumnMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.TableMetadata;
 import java.util.ArrayList;
@@ -20,10 +21,10 @@ import java.util.Set;
 /**
  * Detects access to Personally Identifiable Information (PII) or sensitive financial columns.
  *
- * <p>Supports exact column names and simple {@code *} wildcard globs (for example {@code *_secret},
- * {@code card_*}) to avoid ReDoS risks from arbitrary regular expressions. When
- * {@link SchemaMetadata} is available, also flags {@code SELECT *} against any table containing a
- * matching PII column.
+ * <p>Supports exact column names, ReDoS-free {@code *} wildcard globs (for example {@code *_secret},
+ * {@code card_*}), and PostgreSQL {@code @sqloptz:pii} column semantic tags from
+ * {@link SchemaMetadata}. When {@link SchemaMetadata} is available, also flags {@code SELECT *}
+ * against any table containing a matching or {@code @sqloptz:pii}-tagged column.
  *
  * <p>Defaults to advisory {@link RuleCategory#LINT} ({@link Severity#WARN}); use
  * {@link #strict(Collection)} to enforce blocking as a {@link RuleCategory#GUARD} rule.
@@ -31,6 +32,9 @@ import java.util.Set;
  * @since 0.1.0
  */
 public final class PiiColumnAccessRule implements SqlRule {
+
+    /** Semantic column tag marking PII columns directly in PostgreSQL schema comments. */
+    public static final String SEMANTIC_TAG = "pii";
 
     /** Default sensitive financial / PII column names and wildcard patterns. */
     public static final Set<String> DEFAULT_PII_PATTERNS = Set.of(
@@ -96,30 +100,31 @@ public final class PiiColumnAccessRule implements SqlRule {
 
     @Override
     public RuleResult detect(RuleContext context) {
-        if (patterns.isEmpty()) {
+        SchemaMetadata schema = context.schemaMetadata();
+        boolean hasSchema = schema != null && schema != SchemaMetadata.EMPTY;
+        if (patterns.isEmpty() && !hasSchema) {
             return RuleResult.pass();
         }
-        SchemaMetadata schema = context.schemaMetadata();
         for (StatementInfo statement : context.info().statements()) {
             for (ColumnRef ref : statement.columns()) {
                 String col = stripQuotes(ref.column()).toLowerCase(Locale.ROOT);
-                if (matchesAny(col)) {
+                if (matchesAny(col) || isTaggedPii(ref, col, statement, schema, hasSchema)) {
                     return reportOrBlock(
                             "statement accesses sensitive PII column: " + truncate(col),
                             "Remove the PII column from the query, mask it, or use an audited PII-approved path");
                 }
             }
-            if (statement.selectsAllColumns() && schema != SchemaMetadata.EMPTY) {
+            if (statement.selectsAllColumns() && hasSchema) {
                 for (String tableName : statement.tables()) {
                     Optional<TableMetadata> metaOpt = schema.findTable(tableName);
                     if (metaOpt.isEmpty()) {
                         continue;
                     }
-                    for (String colName : metaOpt.get().columns().keySet()) {
-                        if (matchesAny(colName)) {
+                    for (ColumnMetadata colMeta : metaOpt.get().columns().values()) {
+                        if (matchesAny(colMeta.name()) || colMeta.hasSemanticTag(SEMANTIC_TAG)) {
                             return reportOrBlock(
                                     "SELECT * on table '" + truncate(metaOpt.get().tableName())
-                                            + "' exposes sensitive PII column: " + truncate(colName),
+                                            + "' exposes sensitive PII column: " + truncate(colMeta.name()),
                                     "Replace SELECT * with an explicit list of non-PII columns");
                         }
                     }
@@ -127,6 +132,35 @@ public final class PiiColumnAccessRule implements SqlRule {
             }
         }
         return RuleResult.pass();
+    }
+
+    private static boolean isTaggedPii(
+            ColumnRef ref,
+            String colName,
+            StatementInfo statement,
+            SchemaMetadata schema,
+            boolean hasSchema) {
+        if (!hasSchema) {
+            return false;
+        }
+        if (ref.table() != null) {
+            Optional<TableMetadata> meta = schema.findTable(ref.table());
+            if (meta.isPresent()) {
+                ColumnMetadata cm = meta.get().columns().get(colName);
+                return cm != null && cm.hasSemanticTag(SEMANTIC_TAG);
+            }
+            return false;
+        }
+        for (String tableName : statement.tables()) {
+            Optional<TableMetadata> meta = schema.findTable(tableName);
+            if (meta.isPresent()) {
+                ColumnMetadata cm = meta.get().columns().get(colName);
+                if (cm != null && cm.hasSemanticTag(SEMANTIC_TAG)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private RuleResult reportOrBlock(String message, String suggestion) {

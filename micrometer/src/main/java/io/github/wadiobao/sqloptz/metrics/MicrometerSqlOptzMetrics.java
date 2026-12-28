@@ -5,7 +5,7 @@ import io.github.wadiobao.sqloptz.api.Finding;
 import io.github.wadiobao.sqloptz.api.ParseStatus;
 import io.github.wadiobao.sqloptz.api.SqlGuardListener;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -16,14 +16,14 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Micrometer instrumentation for {@code sql-optz}.
+ * Micrometer instrumentation adapter for {@code sql-optz}.
  *
- * <p>Implements {@link SqlGuardListener}, {@link ExplainMetrics}, and {@link EvaluationMetrics},
- * and can bind {@link SqlParser} Caffeine cache statistics as function counters. All hot-path
- * counters are pre-registered or cached in bounded maps to avoid per-event {@code Counter.Builder}
- * allocations and registry lookups.
+ * <p>Lives in its own {@code sql-optz-micrometer} module so {@code sql-optz-core} remains free of
+ * telemetry dependencies and alternative backends (such as OpenTelemetry) can implement the same
+ * pure-JDK interfaces ({@link SqlGuardListener}, {@link ExplainMetrics}, {@link EvaluationMetrics}).
  *
- * <p>Requires {@code io.micrometer:micrometer-core} on the classpath.
+ * <p>All hot-path counters are pre-registered or cached in bounded maps to avoid per-event
+ * {@code Counter.Builder} allocations and registry lookups.
  *
  * @since 0.1.0
  */
@@ -157,11 +157,11 @@ public final class MicrometerSqlOptzMetrics implements SqlGuardListener, Explain
     }
 
     /**
-     * Binds {@link SqlParser} Caffeine cache hit, miss, and eviction counters to the registry.
+     * Binds {@link SqlStatementParser} cache hit, miss, and eviction counters to the registry.
      *
      * @param parser parser whose cache stats should be exported; never {@code null}
      */
-    public void bindParserCache(SqlParser parser) {
+    public void bindParserCache(SqlStatementParser parser) {
         Objects.requireNonNull(parser, "parser");
         FunctionCounter.builder("sqloptz.parser.cache.hits", parser, p -> p.cacheStats().hitCount())
                 .description("Total SQL parser cache hits")

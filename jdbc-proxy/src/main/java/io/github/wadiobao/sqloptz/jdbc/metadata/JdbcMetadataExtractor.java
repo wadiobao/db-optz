@@ -1,12 +1,13 @@
 package io.github.wadiobao.sqloptz.jdbc.metadata;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
-import com.github.benmanes.caffeine.cache.stats.CacheStats;
+import io.github.wadiobao.sqloptz.api.cache.CacheStatsSnapshot;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCache;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCacheFactory;
 import io.github.wadiobao.sqloptz.api.metadata.ColumnMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.ForeignKeyMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.IndexMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
+import io.github.wadiobao.sqloptz.api.metadata.SemanticTagParser;
 import io.github.wadiobao.sqloptz.api.metadata.TableMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.TableStatsMetadata;
 import java.sql.Array;
@@ -65,14 +66,15 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
     private static final Pattern DOUBLE_PAREN = Pattern.compile("\\(\\(([a-z0-9_]+)\\)\\)");
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
-    /** Uses O(1) pg_stat_get_* functions instead of joining the heavy pg_stat_user_tables view. */
+    /** Uses O(1) pg_stat_get_* and obj_description functions instead of heavy system views. */
     private static final String SQL_FIND_TABLE_IN_SCHEMA = """
             SELECT c.oid,
                    n.nspname,
                    c.relname,
                    CASE WHEN c.reltuples < 0 THEN -1 ELSE c.reltuples::bigint END AS est_rows,
                    COALESCE(pg_catalog.pg_stat_get_live_tuples(c.oid), -1) AS live_tuples,
-                   COALESCE(pg_catalog.pg_stat_get_mod_since_analyze(c.oid), -1) AS mods_since_analyze
+                   COALESCE(pg_catalog.pg_stat_get_mod_since_analyze(c.oid), -1) AS mods_since_analyze,
+                   pg_catalog.obj_description(c.oid, 'pg_class') AS table_comment
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = ? AND c.relname = ?
@@ -87,7 +89,8 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
                    c.relname,
                    CASE WHEN c.reltuples < 0 THEN -1 ELSE c.reltuples::bigint END AS est_rows,
                    COALESCE(pg_catalog.pg_stat_get_live_tuples(c.oid), -1) AS live_tuples,
-                   COALESCE(pg_catalog.pg_stat_get_mod_since_analyze(c.oid), -1) AS mods_since_analyze
+                   COALESCE(pg_catalog.pg_stat_get_mod_since_analyze(c.oid), -1) AS mods_since_analyze,
+                   pg_catalog.obj_description(c.oid, 'pg_class') AS table_comment
             FROM unnest(pg_catalog.current_schemas(false)) WITH ORDINALITY AS sp(nspname, ord)
             JOIN pg_catalog.pg_namespace n ON n.nspname = sp.nspname
             JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
@@ -100,12 +103,29 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
     private static final String SQL_COLUMNS = """
             SELECT a.attname,
                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
-                   NOT a.attnotnull AS is_nullable
+                   NOT a.attnotnull AS is_nullable,
+                   pg_catalog.col_description(a.attrelid, a.attnum) AS col_comment
             FROM pg_catalog.pg_attribute a
             WHERE a.attrelid = ?
               AND a.attnum > 0
               AND NOT a.attisdropped
             ORDER BY a.attnum
+            """;
+
+    /**
+     * Startup warm-up query finding all tables carrying {@code @sqloptz:*} table or column comments
+     * so tag-driven security guards never face a cold-start fail-open window.
+     */
+    private static final String SQL_FIND_TAGGED_TABLES = """
+            SELECT DISTINCT n.nspname, c.relname
+            FROM pg_catalog.pg_description d
+            JOIN pg_catalog.pg_class c ON c.oid = d.objoid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE d.classoid = 'pg_catalog.pg_class'::regclass
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+              AND LOWER(d.description) LIKE '%@sqloptz:%'
+            LIMIT 500
             """;
 
     /** Uses pg_attribute for plain column keys and invokes pg_get_indexdef only for expressions. */
@@ -178,7 +198,7 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
             """;
 
     private final DataSource dataSource;
-    private final Cache<String, CacheEntry> cache;
+    private final SqlOptzCache<String, CacheEntry> cache;
     private final long refreshAfterNanos;
     private final boolean nonBlockingHotPath;
     private final Set<String> inFlightKeys;
@@ -240,11 +260,7 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
         this.refreshAfterNanos = cacheTtl.toNanos();
         // Hard expiry is 4x soft refresh in non-blocking mode so stale entries keep serving while refreshing.
         Duration hardExpiry = nonBlockingHotPath ? cacheTtl.multipliedBy(4) : cacheTtl;
-        this.cache = Caffeine.newBuilder()
-                .expireAfterWrite(hardExpiry)
-                .maximumSize(maxCacheSize)
-                .recordStats()
-                .build();
+        this.cache = SqlOptzCacheFactory.defaultFactory().createSizeBounded(maxCacheSize, hardExpiry, true);
         this.inFlightKeys = nonBlockingHotPath ? ConcurrentHashMap.newKeySet() : null;
         if (nonBlockingHotPath) {
             ThreadPoolExecutor exec = new ThreadPoolExecutor(
@@ -333,9 +349,51 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
         cache.invalidateAll();
     }
 
-    /** Returns Caffeine cache statistics for observability. */
-    public CacheStats cacheStats() {
+    /** Returns cache statistics snapshot for observability. */
+    public CacheStatsSnapshot cacheStats() {
         return cache.stats();
+    }
+
+    /**
+     * Pre-loads metadata for all tables carrying {@code @sqloptz:*} table or column comments in
+     * {@code pg_catalog.pg_description}.
+     *
+     * <p>Invoke once during application startup (before serving traffic) when tag-driven security
+     * guards (such as {@code @sqloptz:tenant-scoped}, {@code @sqloptz:append-only}, or
+     * {@code @sqloptz:phi}) are active so non-blocking mode never exposes a cold-start fail-open
+     * window. Failures are logged and never abort startup.
+     *
+     * @return number of tagged tables successfully pre-loaded into the cache
+     * @since 0.4.0
+     */
+    public int warmUpTaggedTables() {
+        List<String[]> targets = new ArrayList<>();
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(SQL_FIND_TAGGED_TABLES);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                targets.add(new String[]{rs.getString(1), rs.getString(2)});
+            }
+        } catch (SQLException | RuntimeException e) {
+            LOG.warn("failed to warm up @sqloptz-tagged tables: {}", e.getClass().getSimpleName());
+            return 0;
+        }
+        int loadedCount = 0;
+        for (String[] target : targets) {
+            String normSchema = target[0].toLowerCase(Locale.ROOT);
+            String normTable = target[1].toLowerCase(Locale.ROOT);
+            Optional<TableMetadata> loaded = loadTableOrNull(normSchema, normTable);
+            if (loaded != null && loaded.isPresent()) {
+                cacheLoaded(normSchema + ":" + normTable, loaded);
+                // Also warm the unqualified name for default search_path lookups.
+                cache.put(normTable, new CacheEntry(loaded, System.nanoTime()));
+                loadedCount++;
+            }
+        }
+        if (loadedCount > 0) {
+            LOG.info("pre-loaded {} @sqloptz-tagged table(s) into metadata cache", loadedCount);
+        }
+        return loadedCount;
     }
 
     @Override
@@ -367,7 +425,8 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
                     indexes,
                     target.stats,
                     fks.outgoing,
-                    fks.incoming));
+                    fks.incoming,
+                    target.semanticTags));
         } catch (SQLException | RuntimeException e) {
             LOG.warn("failed to extract metadata for table {}.{}: {}",
                     schema, table, e.getClass().getSimpleName());
@@ -375,7 +434,12 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
         }
     }
 
-    private record TableOid(long oid, String schema, String tableName, TableStatsMetadata stats) {
+    private record TableOid(
+            long oid,
+            String schema,
+            String tableName,
+            TableStatsMetadata stats,
+            Map<String, String> semanticTags) {
     }
 
     private record ForeignKeyPair(List<ForeignKeyMetadata> outgoing, List<ForeignKeyMetadata> incoming) {
@@ -402,7 +466,8 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
                         rs.getLong(4),
                         rs.getLong(5),
                         rs.getLong(6));
-                return new TableOid(rs.getLong(1), rs.getString(2), rs.getString(3), stats);
+                Map<String, String> tags = SemanticTagParser.parse(rs.getString(7));
+                return new TableOid(rs.getLong(1), rs.getString(2), rs.getString(3), stats, tags);
             }
         }
         return null;
@@ -417,7 +482,8 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, AutoCloseabl
                     String name = rs.getString(1).toLowerCase(Locale.ROOT);
                     String type = rs.getString(2);
                     boolean nullable = rs.getBoolean(3);
-                    columns.put(name, new ColumnMetadata(name, type, nullable));
+                    Map<String, String> tags = SemanticTagParser.parse(rs.getString(4));
+                    columns.put(name, new ColumnMetadata(name, type, nullable, tags));
                 }
             }
         }

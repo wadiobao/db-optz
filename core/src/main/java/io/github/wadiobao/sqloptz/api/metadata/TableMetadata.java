@@ -19,6 +19,7 @@ import java.util.Set;
  * @param stats               table row-count and analyze statistics; never {@code null}
  * @param outgoingForeignKeys foreign keys defined on this table referencing parent tables
  * @param incomingForeignKeys foreign keys on child tables referencing this table
+ * @param semanticTags        schema-level {@code @sqloptz:*} semantic tags parsed from table comments
  * @since 0.1.0
  */
 public record TableMetadata(
@@ -29,7 +30,8 @@ public record TableMetadata(
         List<IndexMetadata> indexes,
         TableStatsMetadata stats,
         List<ForeignKeyMetadata> outgoingForeignKeys,
-        List<ForeignKeyMetadata> incomingForeignKeys) {
+        List<ForeignKeyMetadata> incomingForeignKeys,
+        Map<String, String> semanticTags) {
 
     public TableMetadata {
         Objects.requireNonNull(schema, "schema");
@@ -40,6 +42,21 @@ public record TableMetadata(
         stats = stats == null ? TableStatsMetadata.UNKNOWN : stats;
         outgoingForeignKeys = outgoingForeignKeys == null ? List.of() : List.copyOf(outgoingForeignKeys);
         incomingForeignKeys = incomingForeignKeys == null ? List.of() : List.copyOf(incomingForeignKeys);
+        semanticTags = semanticTags == null ? Map.of() : Map.copyOf(semanticTags);
+    }
+
+    /** Backward-compatible 8-arg constructor without semantic tags (v0.3.0). */
+    public TableMetadata(
+            String schema,
+            String tableName,
+            Map<String, ColumnMetadata> columns,
+            List<String> columnOrder,
+            List<IndexMetadata> indexes,
+            TableStatsMetadata stats,
+            List<ForeignKeyMetadata> outgoingForeignKeys,
+            List<ForeignKeyMetadata> incomingForeignKeys) {
+        this(schema, tableName, columns, columnOrder, indexes, stats,
+                outgoingForeignKeys, incomingForeignKeys, Map.of());
     }
 
     /** Backward-compatible 5-arg constructor without stats or foreign-key metadata. */
@@ -157,5 +174,32 @@ public record TableMetadata(
             }
         }
         return false;
+    }
+
+    /**
+     * Tells whether this table carries the given {@code @sqloptz:<tag>} semantic annotation.
+     *
+     * @param tag case-insensitive tag name (without the {@code @sqloptz:} prefix)
+     * @return {@code true} if the tag is present on this table
+     * @since 0.4.0
+     */
+    public boolean hasSemanticTag(String tag) {
+        return tag != null && semanticTags.containsKey(tag.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Returns the optional argument of a semantic tag (for example {@code "org_id"} for
+     * {@code @sqloptz:tenant-scoped(org_id)}), or {@code null} if the tag is absent or has no arg.
+     *
+     * @param tag case-insensitive tag name (without the {@code @sqloptz:} prefix)
+     * @return non-blank tag argument or {@code null}
+     * @since 0.4.0
+     */
+    public String semanticTagArgument(String tag) {
+        if (tag == null) {
+            return null;
+        }
+        String arg = semanticTags.get(tag.toLowerCase(Locale.ROOT));
+        return (arg == null || arg.isBlank()) ? null : arg;
     }
 }

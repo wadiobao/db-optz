@@ -3,18 +3,22 @@ package io.github.wadiobao.sqloptz.spring;
 import io.github.wadiobao.sqloptz.api.EvaluationMetrics;
 import io.github.wadiobao.sqloptz.api.SqlGuardListener;
 import io.github.wadiobao.sqloptz.api.SqlRule;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCacheFactory;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics;
+import io.github.wadiobao.sqloptz.api.pack.RulePack;
+import io.github.wadiobao.sqloptz.api.pack.RulePackConfig;
+import io.github.wadiobao.sqloptz.api.pack.RulePackLoader;
+import io.github.wadiobao.sqloptz.api.parse.ParserConfig;
+import io.github.wadiobao.sqloptz.api.parse.SqlParserBackend;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 import io.github.wadiobao.sqloptz.audit.AuditLogListener;
+import io.github.wadiobao.sqloptz.engine.CachingSqlParser;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
 import io.github.wadiobao.sqloptz.engine.RuntimeControl;
-import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import io.github.wadiobao.sqloptz.jdbc.proxy.SmartDataSourceProxy;
 import io.github.wadiobao.sqloptz.metrics.MicrometerSqlOptzMetrics;
-import io.github.wadiobao.sqloptz.rule.fintech.LedgerAppendOnlyRule;
-import io.github.wadiobao.sqloptz.rule.fintech.PiiColumnAccessRule;
 import io.github.wadiobao.sqloptz.rule.guard.MultiStatementRule;
 import io.github.wadiobao.sqloptz.rule.guard.ReadOnlyGuardRule;
 import io.github.wadiobao.sqloptz.rule.guard.WriteWithoutWhereRule;
@@ -30,9 +34,12 @@ import io.github.wadiobao.sqloptz.rule.lint.UnindexedForeignKeyRule;
 import io.github.wadiobao.sqloptz.testing.SqlOptzFindingRecorder;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import javax.sql.DataSource;
 import org.aspectj.lang.annotation.Aspect;
 import org.flywaydb.core.Flyway;
@@ -53,10 +60,13 @@ import org.springframework.context.annotation.Configuration;
 /**
  * Spring Boot auto-configuration for {@code sql-optz}.
  *
- * <p>Registers {@link ParserConfig}, {@link SqlParser}, {@link RuleRegistry}, {@link ModeResolver},
- * {@link RuntimeControl}, {@link FindingPublisher}, {@link SqlOptzDataSourceBeanPostProcessor},
- * and optional integrations for Micrometer, Spring Boot Actuator ({@code /actuator/sqloptz}),
- * Spring AOP ({@code @SqlOptzBypass}), and Flyway migration DataSource unwrapping.
+ * <p>Registers {@link ParserConfig}, {@link SqlStatementParser} (honoring custom
+ * {@link SqlParserBackend} and {@link SqlOptzCacheFactory} beans), {@link RuleRegistry}
+ * (auto-discovering {@link RulePack} modules via {@link java.util.ServiceLoader} and Spring beans
+ * under {@code sql-optz.packs.*}), {@link ModeResolver}, {@link RuntimeControl},
+ * {@link FindingPublisher}, {@link SqlOptzDataSourceBeanPostProcessor}, and optional integrations
+ * for Micrometer, Spring Boot Actuator ({@code /actuator/sqloptz}), Spring AOP
+ * ({@code @SqlOptzBypass}), and Flyway migration DataSource unwrapping.
  *
  * @since 0.1.0
  */
@@ -80,8 +90,13 @@ public class SqlOptzAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public SqlParser sqlOptzSqlParser(ParserConfig parserConfig) {
-        return new SqlParser(parserConfig);
+    public SqlStatementParser sqlOptzSqlParser(
+            ParserConfig parserConfig,
+            ObjectProvider<SqlParserBackend> backendProvider,
+            ObjectProvider<SqlOptzCacheFactory> cacheFactoryProvider) {
+        SqlParserBackend backend = backendProvider.getIfAvailable(CachingSqlParser::discoverDefaultBackend);
+        SqlOptzCacheFactory cacheFactory = cacheFactoryProvider.getIfAvailable(SqlOptzCacheFactory::defaultFactory);
+        return new CachingSqlParser(parserConfig, backend, cacheFactory);
     }
 
     @Bean
@@ -100,28 +115,28 @@ public class SqlOptzAutoConfiguration {
     @ConditionalOnMissingBean
     public FindingPublisher sqlOptzFindingPublisher(
             SqlOptzProperties properties,
-            ObjectProvider<SqlGuardListener> listenersProvider) {
+            ObjectProvider<SqlGuardListener> listenersProvider,
+            ObjectProvider<SqlOptzCacheFactory> cacheFactoryProvider) {
         List<SqlGuardListener> listeners = new ArrayList<>(listenersProvider.orderedStream().toList());
         if (properties.getAudit().isEnabled()) {
             listeners.add(new AuditLogListener(properties.getAudit().getMinSeverity()));
         }
-        return new FindingPublisher(properties.getMinSeverity(), properties.getLogThrottle(), listeners);
+        SqlOptzCacheFactory cacheFactory = cacheFactoryProvider.getIfAvailable(SqlOptzCacheFactory::defaultFactory);
+        return new FindingPublisher(properties.getMinSeverity(), properties.getLogThrottle(), listeners, cacheFactory);
     }
 
     @Bean
     @ConditionalOnMissingBean
     public RuleRegistry sqlOptzRuleRegistry(
             SqlOptzProperties properties,
-            ObjectProvider<SqlRule> customRulesProvider) {
+            ObjectProvider<SqlRule> customRulesProvider,
+            ObjectProvider<RulePack> packBeansProvider) {
         Map<String, SqlRule> byId = new LinkedHashMap<>();
         register(byId, new MultiStatementRule(properties.isStrictSemicolon()));
         if (properties.isReadOnly()) {
             register(byId, new ReadOnlyGuardRule());
         }
         register(byId, new WriteWithoutWhereRule());
-        if (!properties.getFintech().getLedgerTables().isEmpty()) {
-            register(byId, new LedgerAppendOnlyRule(properties.getFintech().getLedgerTables()));
-        }
         register(byId, new SelectStarRule());
         register(byId, new LeadingWildcardRule());
         register(byId, new LargeOffsetRule(properties.getLint().getLargeOffset()));
@@ -131,22 +146,49 @@ public class SqlOptzAutoConfiguration {
         register(byId, new UnboundedSelectRule(properties.getLint().getUnboundedSelectRows()));
         register(byId, new UnindexedForeignKeyRule());
         register(byId, new LargeInListRule(properties.getLint().getLargeInList()));
-        if (properties.getFintech().isPiiEnabled()) {
-            List<String> piiCols = properties.getFintech().getPiiColumns();
-            var patterns = piiCols.isEmpty() ? PiiColumnAccessRule.DEFAULT_PII_PATTERNS : piiCols;
-            register(byId, properties.getFintech().isPiiBlocking()
-                    ? PiiColumnAccessRule.strict(patterns)
-                    : PiiColumnAccessRule.advisory(patterns));
+
+        // Discover pluggable RulePacks (ServiceLoader + Spring @Bean RulePack overrides).
+        Map<String, RulePack> packs = discoverPacks(packBeansProvider);
+        Map<String, Map<String, Object>> effectivePackConfigs = resolvePackConfigs(properties, packs);
+        Set<String> packKnownRuleIds = new HashSet<>();
+        for (Map.Entry<String, RulePack> entry : packs.entrySet()) {
+            String packId = entry.getKey();
+            RulePack pack = entry.getValue();
+            for (String knownId : pack.knownRuleIds()) {
+                if (knownId != null && !knownId.isBlank()) {
+                    packKnownRuleIds.add(knownId.trim().toUpperCase(Locale.ROOT));
+                }
+            }
+            Map<String, Object> rawCfg = effectivePackConfigs.get(packId);
+            RulePackConfig cfg = rawCfg == null ? RulePackConfig.EMPTY : new RulePackConfig(rawCfg);
+            List<SqlRule> packRules = pack.createRules(cfg);
+            if (packRules != null && !packRules.isEmpty()) {
+                for (SqlRule rule : packRules) {
+                    register(byId, rule);
+                }
+                LOG.info("registered {} rule(s) from sql-optz pack '{}' ({})",
+                        packRules.size(), packId, pack.displayName());
+            }
         }
 
-        // User-provided SqlRule beans are added (and override built-ins with the same ID).
+        // Warn when YAML configures a pack that is not on the classpath.
+        for (String configuredPackId : effectivePackConfigs.keySet()) {
+            if (!packs.containsKey(configuredPackId)) {
+                LOG.warn("sql-optz.packs.{} is configured, but no RulePack with id '{}' was found on the classpath "
+                        + "(add io.github.wadiobao:sql-optz-pack-{})",
+                        configuredPackId, configuredPackId, configuredPackId);
+            }
+        }
+
+        // User-provided SqlRule beans are added last (and override built-ins/pack rules with the same ID).
         customRulesProvider.orderedStream().forEach(rule -> byId.put(rule.id(), rule));
 
         // Warn on any unknown rule IDs in sql-optz.rules so typos never silently fail open.
         for (String configuredId : properties.getRules().keySet()) {
-            String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(java.util.Locale.ROOT);
+            String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(Locale.ROOT);
             if (!normalized.isEmpty()
                     && !byId.containsKey(normalized)
+                    && !packKnownRuleIds.contains(normalized)
                     && !SqlOptzActuatorEndpoint.LIFECYCLE_RULE_IDS.contains(normalized)) {
                 LOG.warn("sql-optz.rules contains unknown ruleId '{}' — check for typos to avoid silent fail-open",
                         normalized);
@@ -166,7 +208,7 @@ public class SqlOptzAutoConfiguration {
     @Bean
     public static SqlOptzDataSourceBeanPostProcessor sqlOptzDataSourceBeanPostProcessor(
             ObjectProvider<SqlOptzProperties> propertiesProvider,
-            ObjectProvider<SqlParser> parserProvider,
+            ObjectProvider<SqlStatementParser> parserProvider,
             ObjectProvider<RuleRegistry> registryProvider,
             ObjectProvider<ModeResolver> modeResolverProvider,
             ObjectProvider<RuntimeControl> runtimeControlProvider,
@@ -185,13 +227,13 @@ public class SqlOptzAutoConfiguration {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(MeterRegistry.class)
+    @ConditionalOnClass({MeterRegistry.class, MicrometerSqlOptzMetrics.class})
     static class MicrometerConfiguration {
 
         @Bean
         @ConditionalOnBean(MeterRegistry.class)
         @ConditionalOnMissingBean
-        MicrometerSqlOptzMetrics sqlOptzMicrometerMetrics(MeterRegistry registry, SqlParser parser) {
+        MicrometerSqlOptzMetrics sqlOptzMicrometerMetrics(MeterRegistry registry, SqlStatementParser parser) {
             MicrometerSqlOptzMetrics metrics = new MicrometerSqlOptzMetrics(registry);
             metrics.bindParserCache(parser);
             return metrics;
@@ -208,10 +250,16 @@ public class SqlOptzAutoConfiguration {
                 RuntimeControl runtimeControl,
                 RuleRegistry registry,
                 ModeResolver modeResolver,
-                SqlParser parser,
-                ObjectProvider<FindingPublisher> publisherProvider) {
+                SqlStatementParser parser,
+                ObjectProvider<FindingPublisher> publisherProvider,
+                ObjectProvider<RulePack> packBeansProvider) {
+            Set<String> packRuleIds = new HashSet<>();
+            for (RulePack pack : discoverPacks(packBeansProvider).values()) {
+                packRuleIds.addAll(pack.knownRuleIds());
+            }
             return new SqlOptzActuatorEndpoint(
-                    runtimeControl, registry, modeResolver, parser, publisherProvider.getIfAvailable());
+                    runtimeControl, registry, modeResolver, parser,
+                    publisherProvider.getIfAvailable(), packRuleIds);
         }
     }
 
@@ -243,6 +291,59 @@ public class SqlOptzAutoConfiguration {
                 }
             };
         }
+    }
+
+    private static Map<String, RulePack> discoverPacks(ObjectProvider<RulePack> packBeansProvider) {
+        Map<String, RulePack> packs = new LinkedHashMap<>();
+        for (RulePack pack : RulePackLoader.discover()) {
+            packs.put(pack.id().toLowerCase(Locale.ROOT), pack);
+        }
+        packBeansProvider.orderedStream().forEach(pack -> {
+            if (pack != null && pack.id() != null && !pack.id().isBlank()) {
+                packs.put(pack.id().toLowerCase(Locale.ROOT), pack);
+            }
+        });
+        return packs;
+    }
+
+    private static Map<String, Map<String, Object>> resolvePackConfigs(
+            SqlOptzProperties properties,
+            Map<String, RulePack> discoveredPacks) {
+        Map<String, Map<String, Object>> merged = new LinkedHashMap<>();
+        if (properties.getPacks() != null) {
+            for (Map.Entry<String, Map<String, Object>> entry : properties.getPacks().entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    merged.put(entry.getKey().trim().toLowerCase(Locale.ROOT), new LinkedHashMap<>(entry.getValue()));
+                }
+            }
+        }
+        // Backward-compatible bridge from legacy sql-optz.fintech.* to sql-optz.packs.fintech.*
+        SqlOptzProperties.Fintech legacyFintech = properties.getFintech();
+        boolean hasLegacyFintech = legacyFintech != null
+                && (!legacyFintech.getLedgerTables().isEmpty()
+                        || legacyFintech.isPiiEnabled()
+                        || !legacyFintech.getPiiColumns().isEmpty()
+                        || legacyFintech.isPiiBlocking());
+        if (hasLegacyFintech) {
+            LOG.warn("sql-optz.fintech.* is deprecated; migrate to sql-optz.packs.fintech.*");
+            Map<String, Object> fintechMap = merged.computeIfAbsent("fintech", k -> new LinkedHashMap<>());
+            if (!legacyFintech.getLedgerTables().isEmpty()) {
+                fintechMap.putIfAbsent("ledger-tables", legacyFintech.getLedgerTables());
+            }
+            if (legacyFintech.isPiiEnabled()) {
+                fintechMap.putIfAbsent("pii-enabled", Boolean.TRUE);
+            }
+            if (!legacyFintech.getPiiColumns().isEmpty()) {
+                fintechMap.putIfAbsent("pii-columns", legacyFintech.getPiiColumns());
+            }
+            if (legacyFintech.isPiiBlocking()) {
+                fintechMap.putIfAbsent("pii-blocking", Boolean.TRUE);
+            }
+        } else if (discoveredPacks.containsKey("fintech") && !merged.containsKey("fintech")) {
+            // Keep default empty config so semantic-tag-only fintech rules can still inspect if enabled
+            merged.put("fintech", Map.of());
+        }
+        return merged;
     }
 
     private static void register(Map<String, SqlRule> byId, SqlRule rule) {

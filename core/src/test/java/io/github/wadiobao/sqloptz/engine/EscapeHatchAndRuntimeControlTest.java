@@ -3,18 +3,18 @@ package io.github.wadiobao.sqloptz.engine;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.wadiobao.sqloptz.api.EvaluationMetrics;
 import io.github.wadiobao.sqloptz.api.Finding;
 import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.ParseStatus;
 import io.github.wadiobao.sqloptz.api.SqlOptzBypass;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
-import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
-import io.github.wadiobao.sqloptz.metrics.MicrometerSqlOptzMetrics;
+import io.github.wadiobao.sqloptz.api.parse.ParserConfig;
 import io.github.wadiobao.sqloptz.rule.guard.MultiStatementRule;
 import io.github.wadiobao.sqloptz.rule.guard.WriteWithoutWhereRule;
-import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
+import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -22,14 +22,32 @@ import org.junit.jupiter.api.Test;
 
 class EscapeHatchAndRuntimeControlTest {
 
+    private static final class RecordingMetrics implements EvaluationMetrics {
+        final Map<String, Integer> bypasses = new HashMap<>();
+        final Map<ParseStatus, Integer> parseFailures = new EnumMap<>(ParseStatus.class);
+
+        @Override
+        public void recordEvaluation(boolean allowed) {
+        }
+
+        @Override
+        public void recordParseFailure(ParseStatus status) {
+            parseFailures.merge(status, 1, Integer::sum);
+        }
+
+        @Override
+        public void recordBypass(String scope) {
+            bypasses.merge(scope, 1, Integer::sum);
+        }
+    }
+
     @Test
     void runtimeKillSwitchAndDryRunToggleTakeEffectImmediately() {
         RuntimeControl control = new RuntimeControl(true, false);
-        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
-        MicrometerSqlOptzMetrics metrics = new MicrometerSqlOptzMetrics(meterRegistry);
+        RecordingMetrics metrics = new RecordingMetrics();
 
         RuleEngine engine = new RuleEngine(
-                new SqlParser(ParserConfig.defaults()),
+                CachingSqlParser.create(ParserConfig.defaults()),
                 new RuleRegistry(List.of(new WriteWithoutWhereRule(), new MultiStatementRule(false))),
                 new ModeResolver(Mode.ENFORCE, Map.of()),
                 Clock.systemUTC(),
@@ -56,16 +74,14 @@ class EscapeHatchAndRuntimeControlTest {
         // Emergency global kill-switch -> bypasses everything immediately
         control.setEnabled(false);
         assertThat(engine.evaluate("SELECT 1; DROP TABLE users").allowed()).isTrue();
-        assertThat(meterRegistry.get("sqloptz.bypass.total").tag("scope", "kill_switch").counter().count())
-                .isEqualTo(1.0);
+        assertThat(metrics.bypasses.getOrDefault("kill_switch", 0)).isEqualTo(1);
     }
 
     @Test
     void scopedProgrammaticBypassSupportsAllAndPerRuleSuppressionAndAudits() {
-        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
-        MicrometerSqlOptzMetrics metrics = new MicrometerSqlOptzMetrics(meterRegistry);
+        RecordingMetrics metrics = new RecordingMetrics();
         RuleEngine engine = new RuleEngine(
-                new SqlParser(ParserConfig.defaults()),
+                CachingSqlParser.create(ParserConfig.defaults()),
                 new RuleRegistry(List.of(new WriteWithoutWhereRule(), new MultiStatementRule(false))),
                 new ModeResolver(Mode.ENFORCE, Map.of()),
                 Clock.systemUTC(),
@@ -99,9 +115,7 @@ class EscapeHatchAndRuntimeControlTest {
 
         // Outside scope, unparseable SQL fails closed and increments parse failure metric
         assertThat(engine.evaluate("SELEC ??? NOT PARSEABLE").allowed()).isFalse();
-        assertThat(meterRegistry.get("sqloptz.parser.failures.total")
-                .tag("status", ParseStatus.FAILED.name().toLowerCase())
-                .counter().count()).isEqualTo(1.0);
+        assertThat(metrics.parseFailures.getOrDefault(ParseStatus.FAILED, 0)).isEqualTo(1);
     }
 
     @Test

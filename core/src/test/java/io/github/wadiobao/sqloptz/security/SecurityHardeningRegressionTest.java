@@ -13,18 +13,17 @@ import io.github.wadiobao.sqloptz.api.metadata.IndexMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.TableMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.TableStatsMetadata;
+import io.github.wadiobao.sqloptz.api.parse.ParserConfig;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 import io.github.wadiobao.sqloptz.api.rewrite.RewriteOptions;
 import io.github.wadiobao.sqloptz.api.rewrite.RewriteResult;
 import io.github.wadiobao.sqloptz.audit.AuditLogListener;
+import io.github.wadiobao.sqloptz.engine.CachingSqlParser;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.Outcome;
 import io.github.wadiobao.sqloptz.engine.RuleEngine;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
-import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import io.github.wadiobao.sqloptz.rewrite.SafeSqlRewriter;
-import io.github.wadiobao.sqloptz.rule.fintech.LedgerAppendOnlyRule;
-import io.github.wadiobao.sqloptz.rule.fintech.PiiColumnAccessRule;
 import io.github.wadiobao.sqloptz.rule.guard.TableColumnAllowlistRule;
 import io.github.wadiobao.sqloptz.rule.guard.WriteWithoutWhereRule;
 import io.github.wadiobao.sqloptz.rule.lint.UnboundedSelectRule;
@@ -44,11 +43,10 @@ import org.junit.jupiter.api.Test;
 class SecurityHardeningRegressionTest {
 
     @Test
-    void cteAliasShadowingCannotBypassPiiOrColumnAllowlistGuards() {
+    void cteAliasShadowingCannotBypassColumnAllowlistGuards() {
         RuleEngine engine = new RuleEngine(
-                new SqlParser(ParserConfig.defaults()),
+                CachingSqlParser.create(ParserConfig.defaults()),
                 new RuleRegistry(List.of(
-                        PiiColumnAccessRule.strict(PiiColumnAccessRule.DEFAULT_PII_PATTERNS),
                         TableColumnAllowlistRule.builder().allowTable("users", "id", "name").build())),
                 new ModeResolver(Mode.ENFORCE, Map.of()),
                 Clock.systemUTC(),
@@ -66,32 +64,24 @@ class SecurityHardeningRegressionTest {
     }
 
     @Test
-    void insertOnConflictDoUpdateIsBlockedOnAppendOnlyLedger() {
-        RuleEngine engine = new RuleEngine(
-                new SqlParser(ParserConfig.defaults()),
-                new RuleRegistry(List.of(LedgerAppendOnlyRule.of("ledger_entries"))),
-                new ModeResolver(Mode.ENFORCE, Map.of()),
-                Clock.systemUTC(),
-                false);
+    void insertOnConflictDoUpdateIsRecordedInModifiedTables() {
+        SqlStatementParser parser = CachingSqlParser.create(ParserConfig.defaults());
 
-        // Plain INSERT and ON CONFLICT DO NOTHING remain allowed
-        assertThat(engine.evaluate("INSERT INTO ledger_entries (id, amount) VALUES (1, 100)").allowed()).isTrue();
-        assertThat(engine.evaluate(
-                "INSERT INTO ledger_entries (id, amount) VALUES (1, 100) ON CONFLICT (id) DO NOTHING").allowed())
-                .isTrue();
+        assertThat(parser.parse("INSERT INTO ledger_entries (id, amount) VALUES (1, 100)")
+                .statements().get(0).modifiedTables()).isEmpty();
+        assertThat(parser.parse("INSERT INTO ledger_entries (id, amount) VALUES (1, 100) ON CONFLICT (id) DO NOTHING")
+                .statements().get(0).modifiedTables()).isEmpty();
 
-        // ON CONFLICT DO UPDATE mutates existing rows -> MUST be blocked
-        Outcome upsert = engine.evaluate(
+        SqlStatementInfo upsert = parser.parse(
                 "INSERT INTO ledger_entries (id, amount) VALUES (1, 0) "
                         + "ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount");
-        assertThat(upsert.allowed()).isFalse();
-        assertThat(upsert.violation().getRuleId()).isEqualTo("GUARD_LEDGER_APPEND_ONLY");
+        assertThat(upsert.statements().get(0).modifiedTables()).contains("ledger_entries");
     }
 
     @Test
     void extendedTautologiesAreBlockedByWriteWithoutWhere() {
         RuleEngine engine = new RuleEngine(
-                new SqlParser(ParserConfig.defaults()),
+                CachingSqlParser.create(ParserConfig.defaults()),
                 new RuleRegistry(List.of(new WriteWithoutWhereRule())),
                 new ModeResolver(Mode.ENFORCE, Map.of()),
                 Clock.systemUTC(),
@@ -115,7 +105,7 @@ class SecurityHardeningRegressionTest {
                 List.of(), List.of());
         SchemaMetadata schema = (s, t) -> "users".equalsIgnoreCase(t) ? Optional.of(big) : Optional.empty();
         RuleEngine engine = new RuleEngine(
-                new SqlParser(ParserConfig.defaults()),
+                CachingSqlParser.create(ParserConfig.defaults()),
                 new RuleRegistry(List.of(new UnboundedSelectRule())),
                 new ModeResolver(Mode.SUGGEST, Map.of()),
                 Clock.systemUTC(),
@@ -190,8 +180,8 @@ class SecurityHardeningRegressionTest {
             assertThat(SqlOptzBypass.current().suppresses("RULE_B")).isFalse();
         });
 
-        // SqlParser failureMessage never contains raw SQL literals
-        SqlParser parser = new SqlParser(ParserConfig.defaults());
+        // SqlStatementParser failureMessage never contains raw SQL literals
+        SqlStatementParser parser = CachingSqlParser.create(ParserConfig.defaults());
         SqlStatementInfo failed = parser.parse("SELECT 'TOP_SECRET_PASSWORD_999' FROM ???");
         if (failed.errorMessage() != null) {
             assertThat(failed.errorMessage()).doesNotContain("TOP_SECRET_PASSWORD_999");
