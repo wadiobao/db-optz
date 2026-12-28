@@ -176,15 +176,10 @@ public final class SqlParser {
     }
 
     /**
-     * First line of the message, truncated. Parser messages may quote the SQL, so keep them short.
+     * Returns only the exception class name so parser exception messages (which may quote raw SQL
+     * tokens or literals) are never stored in {@link SqlStatementInfo#failureMessage()}.
      */
     private static String shortMessage(Throwable e) {
-        String message = e.getMessage();
-        if (message == null) {
-            return e.getClass().getSimpleName();
-        }
-        int newline = message.indexOf('\n');
-        String first = newline > 0 ? message.substring(0, newline) : message;
-        return first.length() > 200 ? first.substring(0, 200) : first;
+        return e == null ? "parse_error" : e.getClass().getSimpleName();
     }
 }

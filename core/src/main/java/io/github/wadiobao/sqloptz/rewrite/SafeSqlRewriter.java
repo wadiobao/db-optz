@@ -14,9 +14,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.DateValue;
 import net.sf.jsqlparser.expression.DoubleValue;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
 import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.JdbcParameter;
 import net.sf.jsqlparser.expression.LongValue;
@@ -39,6 +42,7 @@ import net.sf.jsqlparser.statement.select.AllColumns;
 import net.sf.jsqlparser.statement.select.AllTableColumns;
 import net.sf.jsqlparser.statement.select.FromItem;
 import net.sf.jsqlparser.statement.select.Join;
+import net.sf.jsqlparser.statement.select.OrderByElement;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.SelectItem;
@@ -76,8 +80,16 @@ public final class SafeSqlRewriter implements SqlRewriter {
     public static final String REWRITE_OR_CHAIN_TO_IN = "OR_CHAIN_TO_IN";
     public static final String REWRITE_REDUNDANT_SUBQUERY_ORDER_BY = "REDUNDANT_SUBQUERY_ORDER_BY";
 
+    private static final int MAX_SQL_LENGTH = 100_000;
+    private static final long PARSE_TIMEOUT_MS = 2_000L;
+
     private static final Set<String> ORDER_SENSITIVE_AGGREGATES = Set.of(
-            "array_agg", "string_agg", "json_agg", "jsonb_agg", "xmlagg");
+            "array_agg", "string_agg", "json_agg", "jsonb_agg",
+            "json_object_agg", "jsonb_object_agg", "xmlagg");
+
+    private static final Set<String> RESERVED_KEYWORDS = Set.of(
+            "select", "from", "where", "order", "group", "table", "user", "default",
+            "limit", "offset", "join", "on", "as", "and", "or", "not", "in", "is", "null");
 
     @Override
     public RewriteResult rewrite(String originalSql, SchemaMetadata schema, RewriteOptions options) {
@@ -85,6 +97,9 @@ public final class SafeSqlRewriter implements SqlRewriter {
         Objects.requireNonNull(options, "options");
         if (originalSql == null || originalSql.isBlank()) {
             return RewriteResult.unchanged(originalSql, "empty sql");
+        }
+        if (originalSql.length() > MAX_SQL_LENGTH) {
+            return RewriteResult.unchanged(originalSql, "sql exceeds max rewrite length");
         }
         if (!options.expandSelectStar()
                 && !options.rewriteNotInToNotExists()
@@ -97,7 +112,8 @@ public final class SafeSqlRewriter implements SqlRewriter {
         try {
             Statements parsed = CCJSqlParserUtil.parseStatements(originalSql, p -> p
                     .withDialect(AbstractJSqlParser.Dialect.POSTGRESQL)
-                    .withBlankLinesAsSeparator(false));
+                    .withBlankLinesAsSeparator(false)
+                    .withTimeOut(PARSE_TIMEOUT_MS));
             if (parsed == null || parsed.size() != 1 || parsed.get(0) == null) {
                 return RewriteResult.unchanged(originalSql, "only single parsed statements can be rewritten");
             }
@@ -120,7 +136,9 @@ public final class SafeSqlRewriter implements SqlRewriter {
         String lastSkipReason = null;
 
         boolean hasGroupByOrHaving = ps.getGroupBy() != null || ps.getHaving() != null;
-        Map<String, TableBinding> bindings = hasGroupByOrHaving ? null : resolveBaseTables(ps, schema);
+        boolean needBindings = options.expandSelectStar() || options.rewriteNotInToNotExists();
+        Map<String, TableBinding> bindings = (needBindings && !hasGroupByOrHaving)
+                ? resolveBaseTables(ps, schema) : null;
 
         if (options.expandSelectStar()) {
             if (hasGroupByOrHaving) {
@@ -140,6 +158,8 @@ public final class SafeSqlRewriter implements SqlRewriter {
         if (options.rewriteNotInToNotExists() && ps.getWhere() != null) {
             if (hasGroupByOrHaving) {
                 lastSkipReason = "GROUP BY / HAVING statements are skipped for safety";
+            } else if (hasOuterJoin(ps)) {
+                lastSkipReason = "OUTER JOIN can introduce NULLs on non-nullable columns; NOT IN rewrite skipped";
             } else if (bindings == null) {
                 lastSkipReason = "could not unambiguously resolve all FROM/JOIN tables";
             } else {
@@ -280,19 +300,40 @@ public final class SafeSqlRewriter implements SqlRewriter {
         if (col == null || col.getColumnName() == null || col.getColumnName().isBlank()) {
             return null;
         }
-        String colName = stripQuotes(col.getColumnName()).toLowerCase(Locale.ROOT);
+        // Preserve exact case for double-quoted PostgreSQL identifiers ("Status" != status).
+        String colPart = normalizePreservingQuotedCase(col.getColumnName());
         if (col.getTable() != null && col.getTable().getFullyQualifiedName() != null
                 && !col.getTable().getFullyQualifiedName().isBlank()) {
-            return stripQuotes(col.getTable().getFullyQualifiedName()).toLowerCase(Locale.ROOT) + "." + colName;
+            return normalizePreservingQuotedCase(col.getTable().getFullyQualifiedName()) + "." + colPart;
         }
-        return colName;
+        return colPart;
+    }
+
+    private static String normalizePreservingQuotedCase(String ident) {
+        String s = ident.trim();
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            return "Q:" + s.substring(1, s.length() - 1).replace("\"\"", "\"");
+        }
+        return "U:" + s.toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean hasOuterJoin(PlainSelect ps) {
+        if (ps.getJoins() == null) {
+            return false;
+        }
+        for (Join join : ps.getJoins()) {
+            if (join.isLeft() || join.isRight() || join.isFull() || join.isOuter()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean stripSubqueryOrderBy(PlainSelect outer) {
         boolean changed = false;
-        boolean outerUsesOrderSensitiveAgg = usesOrderSensitiveAggregate(outer);
+        boolean outerDependsOnFromOrder = outerDependsOnInputOrder(outer);
 
-        if (!outerUsesOrderSensitiveAgg) {
+        if (!outerDependsOnFromOrder) {
             if (outer.getFromItem() instanceof ParenthesedSelect ps
                     && ps.getSelect() instanceof PlainSelect sub) {
                 changed |= stripOrderByInSubselect(sub);
@@ -348,44 +389,80 @@ public final class SafeSqlRewriter implements SqlRewriter {
                 && sub.getLimit() == null
                 && sub.getOffset() == null
                 && sub.getFetch() == null
-                && sub.getDistinct() == null) {
+                && sub.getDistinct() == null
+                && sub.getForMode() == null
+                && !orderByContainsParameter(sub.getOrderByElements())) {
             sub.setOrderByElements(null);
             changed = true;
         }
-        // Recurse into nested subqueries inside this subquery
         changed |= stripSubqueryOrderBy(sub);
         return changed;
     }
 
-    private static boolean usesOrderSensitiveAggregate(PlainSelect ps) {
-        if (ps.getSelectItems() == null) {
-            return false;
-        }
-        for (SelectItem<?> item : ps.getSelectItems()) {
-            if (item != null && containsOrderSensitiveAggregate(item.getExpression())) {
-                return true;
+    private static boolean orderByContainsParameter(List<OrderByElement> elements) {
+        AtomicBoolean hasParam = new AtomicBoolean(false);
+        ExpressionVisitorAdapter<Void> finder = new ExpressionVisitorAdapter<>() {
+            @Override
+            public <S> Void visit(JdbcParameter parameter, S context) {
+                hasParam.set(true);
+                return null;
+            }
+        };
+        for (OrderByElement elem : elements) {
+            if (elem != null && elem.getExpression() != null) {
+                elem.getExpression().accept(finder, null);
+                if (hasParam.get()) {
+                    return true;
+                }
             }
         }
         return false;
     }
 
-    private static boolean containsOrderSensitiveAggregate(Expression expr) {
-        if (expr == null) {
-            return false;
+    private static boolean outerDependsOnInputOrder(PlainSelect ps) {
+        if (ps.getDistinct() != null) {
+            return true;
         }
-        if (expr instanceof Function fn && fn.getName() != null) {
-            if (ORDER_SENSITIVE_AGGREGATES.contains(fn.getName().toLowerCase(Locale.ROOT))) {
-                return true;
-            }
-            if (fn.getParameters() != null) {
-                for (Object arg : fn.getParameters()) {
-                    if (arg instanceof Expression child && containsOrderSensitiveAggregate(child)) {
-                        return true;
-                    }
+        boolean outerHasNoOrderBy = ps.getOrderByElements() == null || ps.getOrderByElements().isEmpty();
+        if (outerHasNoOrderBy && (ps.getLimit() != null || ps.getOffset() != null || ps.getFetch() != null)) {
+            return true;
+        }
+        if (ps.getHaving() != null && containsOrderSensitiveExpr(ps.getHaving())) {
+            return true;
+        }
+        if (ps.getSelectItems() != null) {
+            for (SelectItem<?> item : ps.getSelectItems()) {
+                if (item != null && containsOrderSensitiveExpr(item.getExpression())) {
+                    return true;
                 }
             }
         }
         return false;
+    }
+
+    private static boolean containsOrderSensitiveExpr(Expression expr) {
+        if (expr == null) {
+            return false;
+        }
+        AtomicBoolean found = new AtomicBoolean(false);
+        expr.accept(new ExpressionVisitorAdapter<Void>() {
+            @Override
+            public <S> Void visit(Function fn, S context) {
+                if (fn.getName() != null
+                        && ORDER_SENSITIVE_AGGREGATES.contains(fn.getName().toLowerCase(Locale.ROOT))) {
+                    found.set(true);
+                    return null;
+                }
+                return super.visit(fn, context);
+            }
+
+            @Override
+            public <S> Void visit(AnalyticExpression analytic, S context) {
+                found.set(true);
+                return null;
+            }
+        }, null);
+        return found.get();
     }
 
     private record TableBinding(String qualifier, Table tableNode, TableMetadata metadata) {
@@ -566,6 +643,12 @@ public final class SafeSqlRewriter implements SqlRewriter {
         if (lhs.binding.qualifier.equalsIgnoreCase(rhs.binding.qualifier)) {
             return new NotInOutcome(false, inExpr, "inner and outer table qualifiers collide");
         }
+        if (!isSimpleIdentifier(lhs.binding.qualifier.toLowerCase(Locale.ROOT))
+                || !isSimpleIdentifier(rhs.binding.qualifier.toLowerCase(Locale.ROOT))
+                || !isSimpleIdentifier(lhs.columnMetadata.name())
+                || !isSimpleIdentifier(rhs.columnMetadata.name())) {
+            return new NotInOutcome(false, inExpr, "identifier requires quoting and is skipped for safety");
+        }
 
         Column qualifiedRhs = new Column(new Table(rhs.binding.qualifier), rhs.columnMetadata.name());
         Column qualifiedLhs = new Column(new Table(lhs.binding.qualifier), lhs.columnMetadata.name());
@@ -615,7 +698,7 @@ public final class SafeSqlRewriter implements SqlRewriter {
     }
 
     private static boolean isSimpleIdentifier(String name) {
-        if (name == null || name.isEmpty()) {
+        if (name == null || name.isEmpty() || RESERVED_KEYWORDS.contains(name)) {
             return false;
         }
         char first = name.charAt(0);

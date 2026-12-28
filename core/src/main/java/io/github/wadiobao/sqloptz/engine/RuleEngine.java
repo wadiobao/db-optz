@@ -235,17 +235,27 @@ public final class RuleEngine {
                 ? "contains a statement that could not be interpreted"
                 : "could not be parsed (" + info.status() + ")";
 
-        SqlRule enforcingGuard = registry.rules().stream()
-                .filter(r -> r.category() == RuleCategory.GUARD
-                        && runtimeControl.effectiveMode(r, modes) == Mode.ENFORCE
-                        && (bypass == null || !bypass.suppresses(r.id())))
-                .findFirst()
-                .orElse(null);
+        SqlRule enforcingGuard = null;
+        boolean suppressedGuard = false;
+        for (SqlRule r : registry.rules()) {
+            if (r.category() == RuleCategory.GUARD && runtimeControl.effectiveMode(r, modes) == Mode.ENFORCE) {
+                if (bypass != null && bypass.suppresses(r.id())) {
+                    suppressedGuard = true;
+                } else {
+                    enforcingGuard = r;
+                    break;
+                }
+            }
+        }
 
         if (enforcingGuard != null) {
             findings.add(finding(enforcingGuard.id(), Severity.ERROR, Mode.ENFORCE, id, "statement " + why, null));
             return blocked(findings, enforcingGuard.id(), Reason.UNPARSEABLE, id,
                     "Statement blocked: it could not be analysed (" + info.status() + ")");
+        }
+        if (suppressedGuard && bypass != null) {
+            safeRecordBypass("rule");
+            findings.add(bypassNotice(id, "unanalysable", bypass.reason()));
         }
         findings.add(finding("ENGINE_UNANALYSABLE", Severity.WARN, Mode.OBSERVE, id,
                 "statement " + why + "; rules were skipped", null));
@@ -278,11 +288,21 @@ public final class RuleEngine {
     }
 
     private Finding bypassNotice(String id, String scope, String reason) {
-        String safeReason = reason.length() > MAX_REASON_LENGTH
-                ? reason.substring(0, MAX_REASON_LENGTH) + "..."
-                : reason;
+        String cleaned = sanitizeControlChars(reason);
+        String safeReason = cleaned.length() > MAX_REASON_LENGTH
+                ? cleaned.substring(0, MAX_REASON_LENGTH) + "..."
+                : cleaned;
         return finding("ENGINE_BYPASS", Severity.WARN, Mode.OBSERVE, id,
                 "bypassed (" + scope + "): " + safeReason, null);
+    }
+
+    private static String sanitizeControlChars(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            out.append(Character.isISOControl(c) ? ' ' : c);
+        }
+        return out.toString();
     }
 
     private Finding finding(String ruleId, Severity severity, Mode mode, String id, String message, String suggestion) {

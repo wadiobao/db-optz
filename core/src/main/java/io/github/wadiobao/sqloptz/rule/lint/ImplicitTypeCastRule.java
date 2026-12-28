@@ -56,6 +56,9 @@ public final class ImplicitTypeCastRule implements SqlRule {
                 continue;
             }
             String singleTable = stmt.tables().size() == 1 ? stmt.tables().iterator().next() : null;
+            Optional<TableMetadata> singleMeta = singleTable != null ? schema.findTable(singleTable) : Optional.empty();
+            java.util.Map<String, Optional<TableMetadata>> multiCache = null;
+
             for (ColumnComparisonRef cmp : stmt.columnComparisons()) {
                 ParamType supplied = cmp.paramIndex() != null
                         ? hints.paramType(cmp.paramIndex())
@@ -63,11 +66,20 @@ public final class ImplicitTypeCastRule implements SqlRule {
                 if (supplied == null || supplied == ParamType.OTHER) {
                     continue;
                 }
-                String targetTable = cmp.table() != null ? cmp.table() : singleTable;
-                if (targetTable == null) {
-                    continue;
+                Optional<TableMetadata> tableOpt;
+                if (cmp.table() == null) {
+                    if (singleTable == null) {
+                        continue;
+                    }
+                    tableOpt = singleMeta;
+                } else if (cmp.table().equals(singleTable)) {
+                    tableOpt = singleMeta;
+                } else {
+                    if (multiCache == null) {
+                        multiCache = new java.util.HashMap<>(4);
+                    }
+                    tableOpt = multiCache.computeIfAbsent(cmp.table(), schema::findTable);
                 }
-                Optional<TableMetadata> tableOpt = schema.findTable(targetTable);
                 if (tableOpt.isEmpty()) {
                     continue;
                 }
