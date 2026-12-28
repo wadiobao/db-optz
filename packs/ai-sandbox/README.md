@@ -10,10 +10,10 @@
 
 AI agents and Text-to-SQL pipelines routinely generate valid PostgreSQL queries that can bring down production databases even on a read-only connection:
 
-- Unbounded scans (`SELECT * FROM events` or `LIMIT 999999999`) exhausting JVM heap and DB I/O
-- Resource-exhaustion DoS (`CROSS JOIN`, comma joins `FROM a, b`, 10-way joins, `WITH RECURSIVE` infinite loops)
+- Unbounded scans (`SELECT * FROM events`, `LIMIT 999999999`, `LIMIT ALL`, `FETCH FIRST 10 ROWS WITH TIES`, or subquery-only `LIMIT 1` masking an unbounded outer query) exhausting JVM heap and DB I/O
+- Resource-exhaustion DoS (`CROSS JOIN`, comma joins `FROM a, b`, degenerate `JOIN ... ON 1 = 1`, 10-way joins, `WITH RECURSIVE` infinite loops, and memory/row-amplifying functions like `generate_series`, `repeat`, `lpad`, `rpad`, `unnest`)
 - Dangerous built-in functions (`pg_sleep(60)`, `pg_read_file('/etc/passwd')`, `dblink`, `lo_import`)
-- Schema/credential reconnaissance (`pg_catalog.pg_roles`, `pg_shadow`, `information_schema.tables`)
+- Schema/credential reconnaissance (`pg_catalog.pg_roles`, `pg_shadow`, `information_schema.tables`, 3-part `<db>.information_schema.*`, `pg_temp.*`, `pg_toast.*`)
 
 `sql-optz-pack-ai-sandbox` acts as a **fail-closed in-process firewall** blocking all of these before PostgreSQL ever sees the query.
 
@@ -81,8 +81,8 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 | Rule ID | Category | Order | What It Enforces |
 |---|---|---|---|
-| `GUARD_AI_SANDBOX` | `GUARD` | `25` | Single pure read-only `SELECT` only; blocks writes, DDL, row locks (`FOR UPDATE`/`FOR SHARE`), non-pure functions (`pg_sleep`, `pg_read_file`, etc.), system catalogs (`pg_catalog.*`, `information_schema.*`, `pg_*`), and missing/`LIMIT > max-rows` |
-| `GUARD_COMPLEXITY_BUDGET` | `GUARD` | `26` | Enforces hard caps on `JOIN` count, subquery nesting depth, and CTE count; blocks Cartesian joins (`CROSS JOIN`, comma joins, `JOIN` without `ON`/`USING`) and `WITH RECURSIVE` |
+| `GUARD_AI_SANDBOX` | `GUARD` | `25` | Single pure read-only `SELECT` only; blocks writes, DDL, row locks (`FOR UPDATE`/`FOR SHARE`), non-pure functions (`pg_sleep`, `pg_read_file`, etc.), DoS amplifying functions (`generate_series`, `unnest`, `repeat`, `lpad`, `rpad`), 1/2/3-part system catalogs (`pg_catalog.*`, `information_schema.*`, `pg_temp.*`, `pg_toast.*`, `pg_*`), and missing/unbounded/subquery-only outer `LIMIT` (`LIMIT ALL`, `LIMIT NULL`, `FETCH ... WITH TIES`, `FETCH ... PERCENT`, or `> max-rows`) |
+| `GUARD_COMPLEXITY_BUDGET` | `GUARD` | `26` | Enforces hard caps on `JOIN` count, subquery nesting depth, and CTE count; blocks Cartesian joins (`CROSS JOIN`, comma joins, `JOIN` without `ON`/`USING`, and degenerate `JOIN ON 1 = 1` / `ON true`) and `WITH RECURSIVE` |
 
 ---
 
@@ -90,15 +90,15 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `boolean` | `false` | Must be explicitly enabled (or any property under `ai-sandbox` set with `enabled` omitted) |
-| `max-rows` | `long` | `1000` | Maximum allowed literal `LIMIT` / `FETCH FIRST` row count |
-| `require-limit` | `boolean` | `true` | Require an explicit `LIMIT` / `FETCH FIRST` on every `SELECT` |
+| `enabled` | `boolean` | `false` *(auto `true` if any property under `ai-sandbox` is configured)* | Enables the AI Sandbox pack (boolean values are strictly validated — typos fail fast at startup) |
+| `max-rows` | `long` | `1000` | Maximum allowed **outer** static literal `LIMIT` / `FETCH FIRST` row count |
+| `require-limit` | `boolean` | `true` | Require an explicit **outer** `LIMIT` / `FETCH FIRST` on every `SELECT` (subquery limits do not satisfy outer cap; `LIMIT ALL`/`NULL`/`WITH TIES`/`PERCENT` rejected) |
 | `allow-parameterized-limit` | `boolean` | `false` | Permit `LIMIT ?` (disabled by default so an LLM/caller cannot pass an unchecked parameter value) |
-| `forbid-system-catalogs` | `boolean` | `true` | Block reads from `pg_catalog.*`, `information_schema.*`, and `pg_*` tables |
+| `forbid-system-catalogs` | `boolean` | `true` | Block 1/2/3-part reads from `pg_catalog.*`, `information_schema.*`, `pg_temp.*`, `pg_toast.*`, and `pg_*` tables |
 | `max-joins` | `int` | `4` | Maximum total `JOIN` clauses per statement |
 | `max-subquery-depth` | `int` | `2` | Maximum subquery nesting depth (`0` = flat query only) |
 | `max-ctes` | `int` | `3` | Maximum `WITH` CTE definitions per statement |
-| `forbid-cartesian-join` | `boolean` | `true` | Block `CROSS JOIN`, comma joins (`FROM a, b`), and non-natural joins without `ON`/`USING` |
+| `forbid-cartesian-join` | `boolean` | `true` | Block `CROSS JOIN`, comma joins (`FROM a, b`), non-natural joins without `ON`/`USING`, and degenerate `JOIN ON 1 = 1` / `ON true` |
 | `forbid-recursive-cte` | `boolean` | `true` | Block `WITH RECURSIVE` CTEs to prevent infinite-loop CPU exhaustion |
 
 ---
@@ -108,12 +108,15 @@ RuleRegistry registry = new RuleRegistry(List.of(
 | SQL Statement | Result | Rule |
 |---|---|---|
 | `SELECT status, COUNT(*) FROM orders GROUP BY status LIMIT 100` | **Allowed** | Pure read-only `SELECT` within `max-rows` and complexity budget |
-| `SELECT id FROM orders` | **Blocked** | `GUARD_AI_SANDBOX` (missing `LIMIT`) |
-| `SELECT id FROM orders LIMIT 999999` | **Blocked** | `GUARD_AI_SANDBOX` (`LIMIT` exceeds `max-rows`) |
+| `SELECT id FROM orders UNION ALL SELECT id FROM archived_orders LIMIT 100` | **Allowed** | Bounded outer set operation within `max-rows` |
+| `SELECT id FROM orders` | **Blocked** | `GUARD_AI_SANDBOX` (missing outer `LIMIT`) |
+| `SELECT id FROM orders WHERE id IN (SELECT id FROM t LIMIT 1)` | **Blocked** | `GUARD_AI_SANDBOX` (subquery `LIMIT 1` cannot satisfy missing outer `LIMIT`) |
+| `SELECT id FROM orders LIMIT 999999` *(or `LIMIT ALL` / `FETCH FIRST 10 ROWS WITH TIES`)* | **Blocked** | `GUARD_AI_SANDBOX` (exceeds `max-rows` or unbounded/tie-expanded cap) |
 | `SELECT pg_sleep(60) LIMIT 1` | **Blocked** | `GUARD_AI_SANDBOX` (non-pure function) |
-| `SELECT rolname FROM pg_catalog.pg_roles LIMIT 10` | **Blocked** | `GUARD_AI_SANDBOX` (system catalog blocked) |
+| `SELECT repeat('X', 50000000) LIMIT 1` *(or `generate_series(1, 10000000)`)* | **Blocked** | `GUARD_AI_SANDBOX` (DoS memory/row-amplifying function) |
+| `SELECT rolname FROM pg_catalog.pg_roles LIMIT 10` *(or `mydb.information_schema.tables`)* | **Blocked** | `GUARD_AI_SANDBOX` (system catalog blocked across 1/2/3-part names) |
 | `SELECT id FROM orders LIMIT 10 FOR UPDATE` | **Blocked** | `GUARD_AI_SANDBOX` (row locks forbidden) |
-| `SELECT a.id FROM orders a CROSS JOIN users b LIMIT 10` | **Blocked** | `GUARD_COMPLEXITY_BUDGET` (Cartesian join) |
+| `SELECT a.id FROM orders a CROSS JOIN users b LIMIT 10` *(or `JOIN users b ON 1 = 1`)* | **Blocked** | `GUARD_COMPLEXITY_BUDGET` (Cartesian / tautology join) |
 | `SELECT a.id FROM orders a, users b LIMIT 10` | **Blocked** | `GUARD_COMPLEXITY_BUDGET` (implicit comma-join Cartesian product) |
 | `WITH RECURSIVE r AS (SELECT 1 UNION ALL SELECT n+1 FROM r) SELECT * FROM r LIMIT 10` | **Blocked** | `GUARD_COMPLEXITY_BUDGET` (`WITH RECURSIVE` forbidden) |
 

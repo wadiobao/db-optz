@@ -25,7 +25,7 @@ Phần lớn sự cố SQL nghiêm trọng lọt qua code review vì truy vấn 
 
 - **Bảo vệ Fail-Closed trước khi chạm DB:** Chặn `DELETE`/`UPDATE` thiếu `WHERE` hoặc dùng hằng đúng (`1 = 1`, `NOT false`), multi-statement injection, hàm nguy hiểm (`pg_sleep`, `pg_read_file`) và SQL không phân tích được (`SO001`–`SO003`).
 - **Trí tuệ hiệu năng độc quyền tầng JDBC:** Phát hiện ép kiểu ngầm làm hỏng B-Tree index (đối chiếu `ParamType` của `PreparedStatement` với catalog PostgreSQL), vi phạm cột dẫn đầu composite index, khóa ngoại thiếu index, `SELECT` không giới hạn, vòng lặp N+1, transaction mở quá lâu / `idle in transaction`, và 5 tín hiệu từ `EXPLAIN (FORMAT JSON)` (tuyệt đối không chạy `ANALYZE`).
-- **Giám sát Zero-Literal & Kill-Switch tức thì:** Chỉ ghi mã băm SHA-256 (an toàn PCI-DSS/GDPR), xuất JSON audit cho SIEM, cho phép tắt khẩn cấp hoặc hạ bậc từng luật trong < 1 giây qua `/actuator/sqloptz` và `@SqlOptzBypass` có kiểm toán.
+- **Giám sát Zero-Literal & Kill-Switch tức thì:** Chỉ ghi mã băm SHA-256 (an toàn PCI-DSS/GDPR), xuất JSON audit cho SIEM (sự kiện thay đổi cấu hình và bypass không bao giờ bị tiết lưu log), cho phép tắt khẩn cấp hoặc hạ bậc từng luật trong < 1 giây qua `/actuator/sqloptz` và `@SqlOptzBypass` có kiểm toán.
 - **Microkernel + Domain Rule Packs cắm-là-chạy:** Dễ dàng gắn thêm gói cho [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md) và [Fintech](packs/fintech/README.md) — cấu hình qua YAML hoặc thẻ ngữ nghĩa PostgreSQL `COMMENT ON TABLE / COLUMN` (`@sqloptz:*`).
 - **Chặn lỗi ngay trên CI (Shift-Left):** Đánh đỏ Pull Request tự động khi test phát sinh N+1 hoặc ép kiểu ngầm với `@AssertSqlOptzClean` (`sql-optz-junit`).
 
@@ -97,7 +97,7 @@ sql-optz:
   metadata:
     enabled: true
     cache-ttl: 5m
-    warmup-tagged-tables: true   # Nạp sẵn bảng gắn thẻ @sqloptz:* từ pg_description lúc khởi động
+    warmup-tagged-tables: true   # Nạp gộp & ghim sẵn bảng @sqloptz:* sau khi Flyway/Liquibase chạy xong
   explain:
     enabled: true
     max-concurrency: 2
@@ -146,13 +146,13 @@ sql-optz:
 
 ## Các Gói luật Đa Domain (Rule Packs)
 
-Các luật nghiệp vụ chuyên ngành được tách thành từng module độc lập (chỉ phụ thuộc duy nhất `sql-optz-core`), tự đăng ký qua `java.util.ServiceLoader` và cấu hình đồng nhất dưới `sql-optz.packs.<id>.*`:
+Các luật nghiệp vụ chuyên ngành được tách thành từng module độc lập (chỉ phụ thuộc duy nhất `sql-optz-core`), tự đăng ký qua `java.util.ServiceLoader` và cấu hình đồng nhất dưới `sql-optz.packs.<id>.*` (kiểm tra fail-fast khi trùng mã gói hoặc sai cờ boolean, kèm log `WARN` lúc khởi động nếu luật `GUARD` chưa đặt chế độ `ENFORCE`):
 
 | Gói Domain | Artifact | Luật cốt lõi | Tài liệu chi tiết |
 |---|---|---|---|
-| **Multi-Tenant SaaS** | `sql-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (kiểm tra từng khối CTE/subquery/join), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
-| **AI / Text-to-SQL Sandbox** | `sql-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (chỉ đọc + ép `LIMIT <= maxRows` + chặn system catalog), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
-| **Fintech & Banking** | `sql-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` | [packs/fintech/README.md](packs/fintech/README.md) |
+| **Multi-Tenant SaaS** | `sql-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (kiểm tra từng thực thể bảng trong CTE/subquery/self-join/join), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
+| **AI / Text-to-SQL Sandbox** | `sql-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (chỉ đọc + ép `LIMIT <= maxRows` tầng ngoài + chặn hàm DoS & system catalog), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
+| **Fintech & Banking** | `sql-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (gồm `TABLE`, `RETURNING *`, chiếu nguyên dòng) | [packs/fintech/README.md](packs/fintech/README.md) |
 
 ### Gắn thẻ Ngữ nghĩa trực tiếp trên PostgreSQL (`COMMENT ON TABLE / COLUMN`)
 
@@ -165,7 +165,7 @@ COMMENT ON TABLE plans          IS 'Danh mục dùng chung @sqloptz:global';
 COMMENT ON COLUMN users.ssn     IS 'Mã định danh cá nhân @sqloptz:pii';
 ```
 
-Bật `sql-optz.metadata.warmup-tagged-tables: true` để nạp trước toàn bộ bảng có thẻ lúc khởi động, loại bỏ hoàn toàn cửa sổ cold-start fail-open.
+Bật `sql-optz.metadata.warmup-tagged-tables: true` để tự động nạp trước toàn bộ bảng gắn thẻ **sau khi Flyway/Liquibase hoàn tất** bằng **1 kết nối + 4 câu truy vấn gộp** (tôn trọng đúng `search_path` của PostgreSQL). Mọi bảng mang thẻ `@sqloptz:*` được **ghim vĩnh viễn trong RAM** để chính sách bảo mật không bao giờ hết hạn hay bị đẩy khỏi cache.
 
 ---
 

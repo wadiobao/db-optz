@@ -10,7 +10,7 @@
 
 In a shared-database multi-tenant SaaS application, a single forgotten `WHERE tenant_id = ?` in a repository query, report, CTE, or subquery exposes every customer's data.
 
-`sql-optz-pack-saas` inspects **every individual query block (`QueryScopeInfo`)** inside each SQL statement—outer queries, CTEs, subqueries, and multi-table joins—and blocks execution **before PostgreSQL** unless every tenant-scoped table has a top-level conjunctive (`AND`) equality predicate on its tenant column.
+`sql-optz-pack-saas` inspects **every individual query block (`QueryScopeInfo`) and every table instance** inside each SQL statement—outer queries, CTEs, subqueries, self-joins, and multi-table joins—and blocks execution **before PostgreSQL** unless every tenant-scoped table instance is bound via a top-level conjunctive (`AND`) equality predicate (or propagated from a bound literal/parameter across `INNER JOIN`s) on its tenant column.
 
 ---
 
@@ -65,6 +65,8 @@ COMMENT ON TABLE documents  IS 'Org workspace docs @sqloptz:tenant-scoped(org_id
 COMMENT ON TABLE currencies IS 'Global lookup @sqloptz:global';
 ```
 
+> **Precedence & Schema Matching:** If a table carries both `@sqloptz:tenant-scoped` and `@sqloptz:global`, **`@sqloptz:tenant-scoped` wins (fail-closed)**. Configuring `public.orders` also protects unqualified `orders`. With `sql-optz.metadata.warmup-tagged-tables: true`, tagged tables are bulk-loaded after Flyway/Liquibase migrations and pinned in memory so they never expire or get evicted.
+
 ### Option 3: Plain Java / JDBC
 
 ```java
@@ -87,8 +89,8 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 | Rule ID | Category | Order | What It Enforces |
 |---|---|---|---|
-| `GUARD_TENANT_ISOLATION` | `GUARD` | `35` | Requires a top-level conjunctive (`AND`) equality (`=` or non-negated `IN`) predicate on the tenant column in **every** `SELECT`, `UPDATE`, and `DELETE` scope (including CTEs, subqueries, and joins) |
-| `GUARD_TENANT_INSERT_REQUIRED` | `GUARD` | `36` | Requires every `INSERT` into a tenant-scoped table to declare an explicit column list containing the tenant column (blocks positional `INSERT INTO orders VALUES (...)`) |
+| `GUARD_TENANT_ISOLATION` | `GUARD` | `35` | Requires a bound top-level conjunctive (`AND`) equality (`=` or non-negated literal/param `IN`) on the tenant column for **every table instance** across `SELECT`, `TABLE <tbl>`, `UPDATE`, `DELETE`, CTEs, subqueries, self-joins, and joins; blocks `TRUNCATE`, `MERGE`, and `INSERT ... ON CONFLICT DO UPDATE` on tenant tables |
+| `GUARD_TENANT_INSERT_REQUIRED` | `GUARD` | `36` | Requires every `INSERT` into a tenant-scoped table to declare an explicit column list containing the tenant column, rejects literal `VALUES (NULL)` for the tenant column, and honors `fail-closed-on-unknown-table` |
 
 ---
 
@@ -96,7 +98,7 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `boolean` | auto (`true` if `tenant-tables` or `enforce-all-tables` set) | Enables the SaaS pack |
+| `enabled` | `boolean` | auto (`true` whenever any property under `sql-optz.packs.saas.*` is configured) | Enables the SaaS pack (boolean values are strictly validated — typos like `"yes"`/`"ture"` fail fast at startup) |
 | `tenant-column` | `String` | `tenant_id` | Default tenant discriminator column (overridable per table via `@sqloptz:tenant-scoped(<col>)`) |
 | `tenant-tables` | `List<String>` | `[]` | Explicit list of tenant-scoped tables (merged with `@sqloptz:tenant-scoped` DB tags) |
 | `exempt-tables` | `List<String>` | `[]` | Global/shared tables exempt from isolation (merged with `@sqloptz:global` DB tags) |
@@ -111,13 +113,20 @@ RuleRegistry registry = new RuleRegistry(List.of(
 | SQL Statement | Result | Reason |
 |---|---|---|
 | `SELECT id FROM orders WHERE tenant_id = ? AND status = 'PAID'` | **Allowed** | Top-level conjunctive equality on `orders.tenant_id` |
-| `SELECT o.id, i.id FROM orders o JOIN invoices i ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = ?` | **Allowed** | `INNER JOIN` equality propagates `tenant_id` constraint to both tables |
+| `SELECT o.id, i.id FROM orders o JOIN invoices i ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = ?` | **Allowed** | Bound `WHERE o.tenant_id = ?` propagates across `INNER JOIN` equality to both instances |
+| `SELECT o1.id, o2.id FROM orders o1 JOIN orders o2 ON o1.id = o2.parent_id WHERE o1.tenant_id = ?` | **Blocked** | Self-join instance `o2` is unbound (per-instance scoping prevents cross-tenant leak) |
+| `SELECT o.id, i.id FROM orders o JOIN invoices i ON o.tenant_id = i.tenant_id` | **Blocked** | Unbound column-to-column equality without a literal/parameter seed cannot isolate a tenant |
 | `SELECT id FROM orders WHERE tenant_id = ? OR status = 'PUBLIC'` | **Blocked** | `OR` branch bypasses tenant isolation |
-| `SELECT id FROM orders WHERE tenant_id = tenant_id` | **Blocked** | Self-comparison tautology rejected |
+| `SELECT id FROM orders WHERE tenant_id = tenant_id` *(or `(tenant_id)` / `tenant_id + 0` / `tenant_id = id`)* | **Blocked** | Tautologies, non-equality predicates, and non-bound expressions rejected |
+| `SELECT id FROM orders WHERE tenant_id IN (SELECT tenant_id FROM tenants)` | **Blocked** | Subquery `IN (SELECT ...)` is not a bound literal/parameter value |
+| `TABLE orders` | **Blocked** | PostgreSQL `TABLE` shorthand reads the full table without a tenant filter |
 | `WITH x AS (SELECT * FROM invoices) SELECT * FROM x WHERE tenant_id = ?` | **Blocked** | Inner CTE reads `invoices` without `tenant_id` filter |
+| `WITH orders AS (SELECT 1) DELETE FROM orders WHERE id = 1` | **Blocked** | DML target is always the real `orders` table (never shadowed by a CTE) |
 | `SELECT id FROM orders WHERE tenant_id = ? AND id IN (SELECT order_id FROM invoices)` | **Blocked** | Nested subquery reads `invoices` without `tenant_id` filter |
 | `SELECT o.id FROM orders o LEFT JOIN invoices i ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = ?` | **Blocked** | `LEFT JOIN` does not propagate isolation to nullable right table |
+| `TRUNCATE orders` / `MERGE INTO orders ...` / `INSERT INTO orders (tenant_id, id) VALUES (?, ?) ON CONFLICT (id) DO UPDATE ...` | **Blocked** | Unscoped bulk/upsert mutations can overwrite another tenant's rows |
 | `INSERT INTO orders (tenant_id, total) VALUES (?, ?)` | **Allowed** | Explicit column list includes `tenant_id` |
+| `INSERT INTO orders (tenant_id, total) VALUES (NULL, 100)` | **Blocked** | Literal `NULL` for tenant column rejected |
 | `INSERT INTO orders VALUES (?, ?)` | **Blocked** | Positional `INSERT` omits explicit column list |
 
 ---

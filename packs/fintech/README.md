@@ -11,7 +11,7 @@
 Financial systems rely on two non-negotiable invariants that ORM code and ad-hoc hotfixes routinely violate:
 
 1. **Append-only ledgers:** Double-entry ledger tables must only accept new rows (`INSERT`) and compensating reversals—never `UPDATE`, `DELETE`, `TRUNCATE`, `INSERT ... ON CONFLICT DO UPDATE`, or write CTEs.
-2. **PII / PCI-DSS column hygiene:** Sensitive columns (`ssn`, `pan`, `cvv`, `iban`, `password_hash`, `*_secret`) must never be silently leaked via `SELECT *`, aliased CTEs, or unapproved read paths.
+2. **PII / PCI-DSS column hygiene:** Sensitive columns (`ssn`, `pan`, `cvv`, `iban`, `password_hash`, `*_secret`) must never be silently leaked via `SELECT *`, `TABLE <tbl>`, `RETURNING *`, whole-row projections (`SELECT u FROM users u`, `row_to_json(u)`), aliased CTEs, or unapproved read paths.
 
 ---
 
@@ -81,9 +81,9 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 | Rule ID | Category | Order | What It Protects |
 |---|---|---|---|
-| `GUARD_LEDGER_APPEND_ONLY` | `GUARD` | `40` | Blocks `UPDATE`, `DELETE`, `INSERT ... ON CONFLICT DO UPDATE`, `TRUNCATE`, `MERGE`, `DROP`, `ALTER`, `SELECT ... INTO`, write CTEs, and opaque statements targeting configured or `@sqloptz:append-only` tables |
-| `LINT_PII_COLUMN_ACCESS` | `LINT` | `140` | Advisory (`WARN`) detection of direct PII column reads and `SELECT *` on tables containing PII columns (glob patterns + `@sqloptz:pii` column tags) |
-| `GUARD_PII_COLUMN_ACCESS` | `GUARD` | `45` | Blocking (`ERROR`) variant enabled when `pii-blocking: true` or `PiiColumnAccessRule.strict(...)` |
+| `GUARD_LEDGER_APPEND_ONLY` | `GUARD` | `40` | Blocks `UPDATE`, `DELETE`, `INSERT ... ON CONFLICT DO UPDATE`, `TRUNCATE`, `MERGE`, `DROP`, `ALTER`, `SELECT ... INTO`, write CTEs (even when a CTE shares the ledger's name), and opaque statements targeting configured (`public.ledger_entries` also matches unqualified `ledger_entries`) or `@sqloptz:append-only` tables |
+| `LINT_PII_COLUMN_ACCESS` | `LINT` | `140` | Advisory (`WARN`) detection of direct PII column reads, `SELECT *`, `TABLE <tbl>`, `RETURNING *`, and whole-row projections (`SELECT u`, `row_to_json(u)`) on tables containing PII columns (glob patterns + `@sqloptz:pii` column tags) |
+| `GUARD_PII_COLUMN_ACCESS` | `GUARD` | `45` | Blocking (`ERROR`) variant enabled when `pii-blocking: true` or `PiiColumnAccessRule.strict(...)`; **fails closed** on `SELECT *` / `TABLE` / `RETURNING *` / whole-row projections when schema metadata is unavailable |
 
 ---
 
@@ -108,8 +108,12 @@ RuleRegistry registry = new RuleRegistry(List.of(
 | `INSERT INTO ledger_entries (id, amount) VALUES (?, ?) ON CONFLICT (id) DO NOTHING` | **Allowed** | Does not mutate existing rows |
 | `INSERT INTO ledger_entries (id, amount) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount` | **Blocked** | Upsert mutates immutable ledger row |
 | `WITH x AS (DELETE FROM ledger_entries WHERE id = 1 RETURNING *) SELECT * FROM x` | **Blocked** | Write hidden inside CTE |
+| `WITH ledger_entries AS (SELECT 1) DELETE FROM ledger_entries WHERE id = 1` | **Blocked** | DML target is always the real table, never shadowed by a CTE |
+| `DELETE FROM ledger_entries WHERE id = 1` *(configured as `public.ledger_entries`)* | **Blocked** | `public.<table>` configuration matches unqualified references |
 | `WITH u AS (SELECT 1) SELECT u.ssn FROM users AS u` | **Blocked** | Real table alias shadowing CTE cannot hide PII column |
-| `SELECT * FROM users WHERE id = ?` *(when `users.ssn` exists in schema)* | **Flagged / Blocked** | `SELECT *` exposes PII column |
+| `SELECT * FROM users WHERE id = ?` *(when `users.ssn` exists in schema)* | **Flagged / Blocked** | `SELECT *` exposes PII column (fails closed in strict mode if metadata is missing) |
+| `TABLE users` / `SELECT u FROM users u` / `SELECT row_to_json(u) FROM users u` | **Flagged / Blocked** | PostgreSQL shorthand & whole-row projections expose all columns including PII |
+| `UPDATE users SET name = ? WHERE id = ? RETURNING *` | **Flagged / Blocked** | `RETURNING *` leaks PII columns in DML output |
 
 ---
 

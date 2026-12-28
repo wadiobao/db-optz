@@ -25,7 +25,7 @@ Most SQL mistakes slip through code review because ORM-generated queries, bound 
 
 - **Fail-Closed Security Guards:** Blocks dangerous writes (`DELETE`/`UPDATE` without `WHERE` or tautologies like `1 = 1`), multi-statement injection, non-pure functions (`pg_sleep`, `pg_read_file`), and unparseable SQL *before* reaching PostgreSQL (`SO001`–`SO003`).
 - **JDBC-Exclusive Performance Intelligence:** Catches index-breaking implicit type casts (via bound `PreparedStatement` `ParamType`), composite index leftmost-prefix misses, unindexed foreign keys, unbounded reads, N+1 loops, long/`idle in transaction` sessions, and 5 planner-only `EXPLAIN (FORMAT JSON)` signals (never `ANALYZE`).
-- **Zero-Literal Observability & Live Kill-Switch:** Logs only SHA-256 query fingerprints (PCI-DSS/GDPR safe), ships structured SIEM JSON audit logs, and supports instant runtime overrides via `/actuator/sqloptz` and audited `@SqlOptzBypass`.
+- **Zero-Literal Observability & Live Kill-Switch:** Logs only SHA-256 query fingerprints (PCI-DSS/GDPR safe), ships structured SIEM JSON audit logs (control-plane & bypass events are never throttled), and supports instant runtime overrides via `/actuator/sqloptz` and audited `@SqlOptzBypass`.
 - **Microkernel + Pluggable Domain Packs:** Add drop-in packs for [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), and [Fintech](packs/fintech/README.md) — configured via YAML or PostgreSQL `COMMENT ON TABLE / COLUMN` (`@sqloptz:*`).
 - **Shift-Left CI Gate:** Fail Pull Requests automatically on N+1 queries or lint regressions using `@AssertSqlOptzClean` (`sql-optz-junit`).
 
@@ -97,7 +97,7 @@ sql-optz:
   metadata:
     enabled: true
     cache-ttl: 5m
-    warmup-tagged-tables: true   # Pre-load @sqloptz:* tagged tables from pg_description on startup
+    warmup-tagged-tables: true   # Bulk pre-load & pin @sqloptz:* tables after Flyway/Liquibase migrations
   explain:
     enabled: true
     max-concurrency: 2
@@ -146,13 +146,13 @@ sql-optz:
 
 ## Pluggable Domain Packs
 
-Domain rules live in standalone zero-bloat modules (depending **only** on `sql-optz-core`) that self-register via `java.util.ServiceLoader` and bind automatically under `sql-optz.packs.<id>.*`:
+Domain rules live in standalone zero-bloat modules (depending **only** on `sql-optz-core`) that self-register via `java.util.ServiceLoader` and bind automatically under `sql-optz.packs.<id>.*` (with fail-fast validation on duplicate pack IDs, invalid boolean flags, and a startup `WARN` if any registered `GUARD` pack rule is not in `ENFORCE` mode):
 
 | Pack | Artifact | Key Rules | Guide |
 |---|---|---|---|
-| **Multi-Tenant SaaS** | `sql-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (per-scope CTE/subquery/join enforcement), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
-| **AI / Text-to-SQL Sandbox** | `sql-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (read-only + `LIMIT <= maxRows` + catalog block), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
-| **Fintech & Banking** | `sql-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` | [packs/fintech/README.md](packs/fintech/README.md) |
+| **Multi-Tenant SaaS** | `sql-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (per-instance CTE/subquery/self-join/join enforcement), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
+| **AI / Text-to-SQL Sandbox** | `sql-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (read-only + outer `LIMIT <= maxRows` + DoS function & catalog block), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
+| **Fintech & Banking** | `sql-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (incl. `TABLE`, `RETURNING *`, whole-row) | [packs/fintech/README.md](packs/fintech/README.md) |
 
 ### PostgreSQL Semantic Tagging (`COMMENT ON TABLE / COLUMN`)
 
@@ -165,7 +165,7 @@ COMMENT ON TABLE plans          IS 'Shared lookup @sqloptz:global';
 COMMENT ON COLUMN users.ssn     IS 'Tax ID @sqloptz:pii';
 ```
 
-Enable `sql-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables at startup before serving traffic.
+Enable `sql-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables automatically **after Flyway/Liquibase migrations** using **1 connection + 4 bulk catalog queries** (respecting PostgreSQL `search_path`). Tagged tables are **pinned in memory** so security policies never expire or get evicted under cache pressure.
 
 ---
 
