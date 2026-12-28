@@ -15,9 +15,13 @@ Thư viện bảo vệ SQL theo nguyên tắc **fail-closed**, kiểm tra anti-p
 
 | Module | Vai trò |
 |---|---|
-| `core` | Parser JSqlParser dialect PostgreSQL + Caffeine summary cache, `RuleEngine` fail-closed, `SchemaMetadata` API, `SafeSqlRewriter`, bộ rule Fintech, `AuditLogListener`, Micrometer metrics |
-| `jdbc-proxy` | `SmartDataSourceProxy` (`Connection` / `Statement` / `PreparedStatement` / `CallableStatement` / batch), `JdbcMetadataExtractor` (`pg_catalog`), và `AsyncExplainAnalyzer` |
-| `spring-boot-starter` | Tự động cấu hình Spring Boot 3 qua `SqlOptzDataSourceBeanPostProcessor` và thuộc tính `sql-optz.*` |
+| `core` | Microkernel: Public API & SPI 100% JDK thuần (`SqlStatementParser`, `SqlParserBackend`, `SqlOptzCache`, `RulePack`, `SchemaMetadata`, `SemanticTagParser`), `RuleEngine` fail-closed, bộ luật phổ quát, `SafeSqlRewriter`, `AuditLogListener` (chỉ còn 3 dependency runtime: `jsqlparser`, `caffeine`, `slf4j-api`) |
+| `micrometer` | Adapter Micrometer tách riêng (`MicrometerSqlOptzMetrics`) khỏi `core` để dễ mở rộng sang OpenTelemetry hoặc hệ thống giám sát khác |
+| `jdbc-proxy` | `SmartDataSourceProxy` (`Connection` / `Statement` / `PreparedStatement` / `CallableStatement` / batch), `JdbcMetadataExtractor` bất đồng bộ (đọc thẻ ngữ nghĩa `pg_description` + warm-up lúc khởi động), và `AsyncExplainAnalyzer` |
+| `packs/fintech` | Gói luật Fintech cắm-là-chạy (`sql-optz-pack-fintech`): `GUARD_LEDGER_APPEND_ONLY` (`@sqloptz:append-only`) và bảo vệ cột PII (`@sqloptz:pii`) |
+| `packs/saas` | Gói luật Multi-Tenant SaaS (`sql-optz-pack-saas`): `GUARD_TENANT_ISOLATION` theo từng scope CTE/subquery/join (`@sqloptz:tenant-scoped`) và `GUARD_TENANT_INSERT_REQUIRED` |
+| `packs/ai-sandbox` | Gói luật AI / Text-to-SQL Sandbox (`sql-optz-pack-ai-sandbox`): `GUARD_AI_SANDBOX` (chỉ đọc + ép `LIMIT <= maxRows` + chặn catalog/hàm nguy hiểm) và `GUARD_COMPLEXITY_BUDGET` |
+| `spring-boot-starter` | Tự động cấu hình Spring Boot 3 qua `SqlOptzDataSourceBeanPostProcessor`, tự phát hiện `RulePack` dưới `sql-optz.packs.*`, `/actuator/sqloptz`, AOP `@SqlOptzBypass`, và tự động unwrap Flyway/Liquibase |
 | `junit` | JUnit 5 Extension (`@AssertSqlOptzClean`) đánh đỏ CI khi test phát sinh `GUARD_*`, `LINT_*`, `LINT_N_PLUS_ONE` hoặc `EXPLAIN_*` |
 | `testkit` | `PostgresFixture` dùng chung với Testcontainers cho integration & differential tests *(không phát hành)* |
 | `benchmarks` | Module JMH microbenchmarks (`-Pbenchmark`) đo overhead từng câu lệnh *(không phát hành)* |
@@ -66,6 +70,7 @@ sql-optz:
   metadata:
     enabled: true
     cache-ttl: 5m
+    warmup-tagged-tables: true # Nạp sẵn bảng gắn thẻ @sqloptz:* từ pg_description lúc khởi động
   explain:
     enabled: true              # Chỉ chạy EXPLAIN (FORMAT JSON) — tuyệt đối không dùng ANALYZE
     max-concurrency: 2
@@ -74,11 +79,22 @@ sql-optz:
     dedupe-ttl: 10m
     min-rows-threshold: 1000
     statement-timeout: 500ms
-  fintech:
-    ledger-tables:
-      - ledger_entries
-    pii-enabled: true
-    pii-blocking: false
+  packs:                       # Tự động nạp các gói RulePack có trên classpath (sql-optz-pack-*)
+    fintech:
+      ledger-tables: [ledger_entries]
+      pii-enabled: true
+      pii-blocking: false
+    saas:
+      enabled: true
+      tenant-column: tenant_id
+      tenant-tables: [orders, invoices]
+      exempt-tables: [plans, currencies]
+    ai-sandbox:
+      enabled: false
+      max-rows: 500
+      max-joins: 4
+      forbid-cartesian-join: true
+      forbid-recursive-cte: true
   audit:
     enabled: true
     min-severity: ERROR
@@ -161,8 +177,9 @@ Bọc trực tiếp `DataSource` (HikariCP hoặc `PGSimpleDataSource`) bằng `
 ```java
 DataSource rawDs = createHikariDataSource();
 
-SqlParser parser = new SqlParser(ParserConfig.defaults());
-JdbcMetadataExtractor metadata = new JdbcMetadataExtractor(rawDs);
+SqlStatementParser parser = CachingSqlParser.create(ParserConfig.defaults());
+JdbcMetadataExtractor metadata = JdbcMetadataExtractor.nonBlocking(rawDs, Duration.ofMinutes(5), 1_000L);
+metadata.warmUpTaggedTables(); // nạp sẵn thẻ @sqloptz:* trước khi nhận traffic
 
 List<SqlRule> rules = new ArrayList<>(RulePresets.allRecommended());
 rules.add(LedgerAppendOnlyRule.of("ledger_entries"));
@@ -280,6 +297,52 @@ curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: applicatio
 
 Xem hướng dẫn triển khai chi tiết 3 tuần tại [docs/rollout-playbook.md](docs/rollout-playbook.md).
 
+### 7. Gói luật Đa Domain cắm-là-chạy, Gắn thẻ Ngữ nghĩa PostgreSQL & Mở rộng SPI *(0.4.0)*
+
+#### Cài đặt Gói luật theo Domain (`sql-optz-pack-*`)
+Chỉ cần thêm đúng gói domain mà service cần — mỗi pack chỉ phụ thuộc `sql-optz-core` và tự động đăng ký qua `ServiceLoader` dưới cấu hình `sql-optz.packs.<id>.*`:
+
+```xml
+<!-- Multi-Tenant SaaS (GUARD_TENANT_ISOLATION, GUARD_TENANT_INSERT_REQUIRED) -->
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>sql-optz-pack-saas</artifactId>
+  <version>${sql-optz.version}</version>
+</dependency>
+
+<!-- AI / Text-to-SQL Sandbox (GUARD_AI_SANDBOX, GUARD_COMPLEXITY_BUDGET) -->
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>sql-optz-pack-ai-sandbox</artifactId>
+  <version>${sql-optz.version}</version>
+</dependency>
+
+<!-- Fintech & Banking (GUARD_LEDGER_APPEND_ONLY, GUARD/LINT_PII_COLUMN_ACCESS) -->
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>sql-optz-pack-fintech</artifactId>
+  <version>${sql-optz.version}</version>
+</dependency>
+```
+
+#### Gắn thẻ Ngữ nghĩa trực tiếp trên PostgreSQL (`COMMENT ON TABLE / COLUMN`)
+Thay vì lặp lại danh sách tên bảng nhạy cảm ở YAML của từng microservice, DBA chỉ cần đánh dấu 1 lần trên PostgreSQL (được `JdbcMetadataExtractor` đọc từ `pg_description` với **0 round-trip bổ sung**):
+
+```sql
+COMMENT ON TABLE ledger_entries IS 'Sổ cái bất biến @sqloptz:append-only';
+COMMENT ON TABLE invoices       IS 'Hóa đơn khách hàng @sqloptz:tenant-scoped(tenant_id)';
+COMMENT ON TABLE plans          IS 'Danh mục dùng chung @sqloptz:global';
+COMMENT ON COLUMN users.ssn     IS 'Mã định danh cá nhân @sqloptz:pii';
+```
+
+Bật `sql-optz.metadata.warmup-tagged-tables: true` để nạp sẵn toàn bộ bảng có thẻ `@sqloptz:*` lúc khởi động, loại bỏ cửa sổ cold-start fail-open.
+
+#### Độc lập Kiến trúc qua SPI
+`sql-optz-core` khóa chặt ranh giới Public API (kiểm tra tự động trong CI qua `PublicApiBoundaryTest`), không để lộ JSqlParser, Caffeine hay Micrometer ra API công khai:
+- **Hoán đổi SQL Parser:** khai báo `@Bean SqlParserBackend` (hoặc `META-INF/services/...SqlParserBackend`) để cắm `libpg_query` (JNI/FFM) mà không sửa 1 dòng code nào ở `RuleEngine` hay bộ luật.
+- **Hoán đổi Cache:** khai báo `@Bean SqlOptzCacheFactory` để thay adapter Caffeine mặc định (`CaffeineSqlOptzCache`).
+- **Hoán đổi Telemetry:** `sql-optz-core` không phụ thuộc Micrometer; tự triển khai `EvaluationMetrics` / `ExplainMetrics` / `SqlGuardListener` cho OpenTelemetry hoặc dùng `sql-optz-micrometer`.
+
 ## Hiệu năng & Bộ nhớ (JMH Benchmarks)
 
 Đo thực tế với **JMH 1.37** trên **JDK 17.0.12 (HotSpot 64-Bit)** cho truy vấn PostgreSQL `JOIN` 2 bảng (`AverageTime` + `SampleTime`, 1 luồng, cache AST đã ấm):
@@ -326,7 +389,11 @@ Xem chi tiết mã lỗi SQLState (`SO001`–`SO003`), rule cảnh báo Promethe
 | `GUARD_READ_ONLY` | `GUARD` | `ERROR` | Chặn DML, DDL, đổi phiên/giao dịch, câu lệnh opaque và hàm ngoài allowlist |
 | `GUARD_TABLE_COLUMN_ALLOWLIST` | `GUARD` | `ERROR` | Chỉ cho phép truy cập bảng và cột được khai báo |
 | `GUARD_WRITE_WITHOUT_WHERE` | `GUARD` | `ERROR` | Chặn `UPDATE`/`DELETE` thiếu `WHERE` hoặc dùng tautology (`1 = 1`, `true`), kể cả trong CTE |
-| `GUARD_LEDGER_APPEND_ONLY` | `GUARD` | `ERROR` | Bảo vệ tính bất biến append-only cho bảng sổ cái tài chính (chỉ cho `SELECT`/`INSERT`) |
+| `GUARD_LEDGER_APPEND_ONLY` *(pack-fintech)* | `GUARD` | `ERROR` | Bảo vệ tính bất biến append-only cho bảng cấu hình hoặc gắn thẻ `@sqloptz:append-only` (chặn `UPDATE`/`DELETE`/`ON CONFLICT DO UPDATE`/CTE) |
+| `GUARD_TENANT_ISOLATION` *(pack-saas, 0.4.0)* | `GUARD` | `ERROR` | Ép điều kiện `AND tenant_id = ?` trên mọi khối `SELECT`/`UPDATE`/`DELETE` (kể cả CTE, subquery, join; chặn lách qua `OR` và `tenant_id = tenant_id`) |
+| `GUARD_TENANT_INSERT_REQUIRED` *(pack-saas, 0.4.0)* | `GUARD` | `ERROR` | Bắt buộc `INSERT` vào bảng tenant liệt kê rõ danh sách cột và có cột `tenant_id` |
+| `GUARD_AI_SANDBOX` *(pack-ai-sandbox, 0.4.0)* | `GUARD` | `ERROR` | Hộp cát chỉ đọc cho SQL do LLM/BI sinh: chặn ghi dữ liệu, hàm nguy hiểm (`pg_sleep`, `pg_read_file`), bảng hệ thống (`pg_catalog`), khóa hàng và thiếu/`LIMIT > maxRows` |
+| `GUARD_COMPLEXITY_BUDGET` *(pack-ai-sandbox, 0.4.0)* | `GUARD` | `ERROR` | Giới hạn số `JOIN`, độ sâu subquery, số CTE; chặn Cartesian join (`CROSS JOIN` / comma-join) và vòng lặp `WITH RECURSIVE` |
 | `LINT_SELECT_STAR` | `LINT` | `INFO` | Cảnh báo `SELECT *` / `SELECT t.*` (bỏ qua `COUNT(*)`) |
 | `LINT_LEADING_WILDCARD` | `LINT` | `WARN` | Cảnh báo `LIKE`/`ILIKE` bắt đầu bằng `%` (cả literal lẫn tham số `?`) |
 | `LINT_LARGE_OFFSET` | `LINT` | `WARN` | Cảnh báo `OFFSET` vượt ngưỡng (mặc định `1000`, cả literal lẫn `?`) |
