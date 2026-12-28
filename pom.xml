@@ -41,6 +41,7 @@
     <module>core</module>
     <module>jdbc-proxy</module>
     <module>spring-boot-starter</module>
+    <module>junit</module>
   </modules>
 
   <properties>
@@ -76,6 +77,11 @@
       <dependency>
         <groupId>${project.groupId}</groupId>
         <artifactId>sql-optz-testkit</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
+        <artifactId>sql-optz-junit</artifactId>
         <version>${project.version}</version>
       </dependency>
 
@@ -123,6 +129,11 @@
       <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-aop</artifactId>
+        <version>${spring-boot.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-test</artifactId>
         <version>${spring-boot.version}</version>
       </dependency>
       <dependency>

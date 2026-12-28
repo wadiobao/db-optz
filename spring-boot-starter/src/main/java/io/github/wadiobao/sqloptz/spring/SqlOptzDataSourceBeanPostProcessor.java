@@ -137,14 +137,20 @@ public final class SqlOptzDataSourceBeanPostProcessor
         ExplainConfig explainConfig = props.getExplain().toExplainConfig();
         if (explainConfig.enabled()) {
             ExplainMetrics explainMetrics = explainMetricsProvider.getIfAvailable(() -> ExplainMetrics.NOOP);
-            explainAnalyzer = new AsyncExplainAnalyzer(dataSource, parser, publisher, explainConfig, explainMetrics);
+            explainAnalyzer = new AsyncExplainAnalyzer(
+                    dataSource, parser, publisher, explainConfig, explainMetrics, metadata);
             AsyncExplainAnalyzer previous = explainAnalyzersByBean.put(beanName, explainAnalyzer);
             if (previous != null) {
                 previous.close();
             }
         }
 
-        return new SmartDataSourceProxy(dataSource, engine, publisher, explainAnalyzer);
+        return new SmartDataSourceProxy(
+                dataSource,
+                engine,
+                publisher,
+                explainAnalyzer,
+                props.getTransaction().toTransactionMonitorConfig());
     }
 
     private boolean isExcludedDataSource(String beanName, SqlOptzProperties props) {
