@@ -4,9 +4,11 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.wadiobao.sqloptz.api.metadata.ColumnMetadata;
+import io.github.wadiobao.sqloptz.api.metadata.ForeignKeyMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.IndexMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
 import io.github.wadiobao.sqloptz.api.metadata.TableMetadata;
+import io.github.wadiobao.sqloptz.api.metadata.TableStatsMetadata;
 import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -14,7 +16,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,8 +30,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Extracts PostgreSQL table, column, and index metadata (including expression/functional indexes)
- * via JDBC catalog queries and caches results with Caffeine.
+ * Extracts PostgreSQL table, column, index (including expression/functional indexes), foreign-key,
+ * and statistics ({@code reltuples}, {@code pg_stat_user_tables}) metadata via JDBC catalog queries
+ * and caches results with Caffeine.
  *
  * <p>When a table name is unqualified, lookup respects the connection's PostgreSQL
  * {@code search_path} via {@code current_schemas(false)} instead of hardcoding {@code public}.
@@ -54,9 +56,15 @@ public final class JdbcMetadataExtractor implements SchemaMetadata {
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
     private static final String SQL_FIND_TABLE_IN_SCHEMA = """
-            SELECT c.oid, n.nspname, c.relname
+            SELECT c.oid,
+                   n.nspname,
+                   c.relname,
+                   CASE WHEN c.reltuples < 0 THEN -1 ELSE c.reltuples::bigint END AS est_rows,
+                   COALESCE(s.n_live_tup, -1) AS live_tuples,
+                   COALESCE(s.n_mod_since_analyze, -1) AS mods_since_analyze
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid
             WHERE n.nspname = ? AND c.relname = ?
               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
             LIMIT 1
@@ -89,6 +97,56 @@ public final class JdbcMetadataExtractor implements SchemaMetadata {
               AND i.indisvalid
               AND k.pos <= i.indnkeyatts
             ORDER BY ic.relname, k.pos
+            """;
+
+    /**
+     * Fetches both outgoing ({@code conrelid = ?}) and incoming ({@code confrelid = ?}) foreign
+     * keys in one round-trip, checking child B-tree prefix coverage via {@code unnest} so
+     * PostgreSQL's 0-based {@code int2vector} lower bound cannot cause off-by-one mismatches.
+     */
+    private static final String SQL_FOREIGN_KEYS = """
+            SELECT con.conname,
+                   cn.nspname AS child_schema,
+                   cc.relname AS child_table,
+                   ARRAY(
+                       SELECT a.attname
+                       FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, pos)
+                       JOIN pg_catalog.pg_attribute a
+                         ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                       ORDER BY k.pos
+                   ) AS child_cols,
+                   pn.nspname AS parent_schema,
+                   pc.relname AS parent_table,
+                   ARRAY(
+                       SELECT a.attname
+                       FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, pos)
+                       JOIN pg_catalog.pg_attribute a
+                         ON a.attrelid = con.confrelid AND a.attnum = k.attnum
+                       ORDER BY k.pos
+                   ) AS parent_cols,
+                   EXISTS (
+                       SELECT 1
+                       FROM pg_catalog.pg_index idx
+                       JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+                       JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+                       WHERE idx.indrelid = con.conrelid
+                         AND idx.indisvalid
+                         AND am.amname = 'btree'
+                         AND (
+                             SELECT array_agg(ik.attnum ORDER BY ik.pos)
+                             FROM unnest(idx.indkey::smallint[]) WITH ORDINALITY AS ik(attnum, pos)
+                             WHERE ik.pos <= array_length(con.conkey, 1)
+                         ) = con.conkey
+                   ) AS indexed_on_child,
+                   (con.conrelid = ?) AS is_outgoing,
+                   (con.confrelid = ?) AS is_incoming
+            FROM pg_catalog.pg_constraint con
+            JOIN pg_catalog.pg_class cc ON cc.oid = con.conrelid
+            JOIN pg_catalog.pg_namespace cn ON cn.oid = cc.relnamespace
+            JOIN pg_catalog.pg_class pc ON pc.oid = con.confrelid
+            JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
+            WHERE con.contype = 'f'
+              AND (con.conrelid = ? OR con.confrelid = ?)
             """;
 
     private final DataSource dataSource;
@@ -153,14 +211,26 @@ public final class JdbcMetadataExtractor implements SchemaMetadata {
             Map<String, ColumnMetadata> columns = loadColumns(conn, target.oid);
             List<String> columnOrder = new ArrayList<>(columns.keySet());
             List<IndexMetadata> indexes = loadIndexes(conn, target.oid);
-            return Optional.of(new TableMetadata(target.schema, target.tableName, columns, columnOrder, indexes));
+            ForeignKeyPair fks = loadForeignKeys(conn, target.oid);
+            return Optional.of(new TableMetadata(
+                    target.schema,
+                    target.tableName,
+                    columns,
+                    columnOrder,
+                    indexes,
+                    target.stats,
+                    fks.outgoing,
+                    fks.incoming));
         } catch (SQLException | RuntimeException e) {
             LOG.warn("failed to extract metadata for table {}.{}: {}", schema, table, e.getMessage());
             return Optional.empty();
         }
     }
 
-    private record TableOid(long oid, String schema, String tableName) {
+    private record TableOid(long oid, String schema, String tableName, TableStatsMetadata stats) {
+    }
+
+    private record ForeignKeyPair(List<ForeignKeyMetadata> outgoing, List<ForeignKeyMetadata> incoming) {
     }
 
     private TableOid resolveTableOid(Connection conn, String explicitSchema, String table) throws SQLException {
@@ -181,20 +251,9 @@ public final class JdbcMetadataExtractor implements SchemaMetadata {
         try (PreparedStatement ps = conn.prepareStatement("SELECT pg_catalog.current_schemas(false)");
                 ResultSet rs = ps.executeQuery()) {
             if (rs.next()) {
-                Array arr = rs.getArray(1);
-                if (arr != null) {
-                    Object raw = arr.getArray();
-                    if (raw instanceof String[] names) {
-                        List<String> result = new ArrayList<>(names.length);
-                        for (String name : names) {
-                            if (name != null) {
-                                result.add(name);
-                            }
-                        }
-                        if (!result.isEmpty()) {
-                            return result;
-                        }
-                    }
+                List<String> names = readStringArray(rs.getArray(1));
+                if (!names.isEmpty()) {
+                    return names;
                 }
             }
         }
@@ -207,7 +266,11 @@ public final class JdbcMetadataExtractor implements SchemaMetadata {
             ps.setString(2, table);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    return new TableOid(rs.getLong(1), rs.getString(2), rs.getString(3));
+                    TableStatsMetadata stats = new TableStatsMetadata(
+                            rs.getLong(4),
+                            rs.getLong(5),
+                            rs.getLong(6));
+                    return new TableOid(rs.getLong(1), rs.getString(2), rs.getString(3), stats);
                 }
             }
         }
@@ -260,6 +323,73 @@ public final class JdbcMetadataExtractor implements SchemaMetadata {
         return result;
     }
 
+    private ForeignKeyPair loadForeignKeys(Connection conn, long tableOid) {
+        List<ForeignKeyMetadata> outgoing = new ArrayList<>();
+        List<ForeignKeyMetadata> incoming = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(SQL_FOREIGN_KEYS)) {
+            ps.setLong(1, tableOid);
+            ps.setLong(2, tableOid);
+            ps.setLong(3, tableOid);
+            ps.setLong(4, tableOid);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String conName = rs.getString(1);
+                    String childSchema = rs.getString(2).toLowerCase(Locale.ROOT);
+                    String childTable = rs.getString(3).toLowerCase(Locale.ROOT);
+                    List<String> childCols = readLowerStringArray(rs.getArray(4));
+                    String parentSchema = rs.getString(5).toLowerCase(Locale.ROOT);
+                    String parentTable = rs.getString(6).toLowerCase(Locale.ROOT);
+                    List<String> parentCols = readLowerStringArray(rs.getArray(7));
+                    boolean indexedOnChild = rs.getBoolean(8);
+                    boolean isOutgoing = rs.getBoolean(9);
+                    boolean isIncoming = rs.getBoolean(10);
+
+                    ForeignKeyMetadata fk = new ForeignKeyMetadata(
+                            conName, childSchema, childTable, childCols,
+                            parentSchema, parentTable, parentCols, indexedOnChild);
+                    if (isOutgoing) {
+                        outgoing.add(fk);
+                    }
+                    if (isIncoming) {
+                        incoming.add(fk);
+                    }
+                }
+            }
+        } catch (SQLException | RuntimeException e) {
+            LOG.debug("could not load foreign keys for oid={}: {}", tableOid, e.getMessage());
+        }
+        return new ForeignKeyPair(outgoing, incoming);
+    }
+
+    private static List<String> readStringArray(Array arr) throws SQLException {
+        if (arr == null) {
+            return List.of();
+        }
+        Object raw = arr.getArray();
+        if (raw instanceof String[] names) {
+            List<String> out = new ArrayList<>(names.length);
+            for (String n : names) {
+                if (n != null) {
+                    out.add(n);
+                }
+            }
+            return out;
+        }
+        return List.of();
+    }
+
+    private static List<String> readLowerStringArray(Array arr) throws SQLException {
+        List<String> raw = readStringArray(arr);
+        if (raw.isEmpty()) {
+            return raw;
+        }
+        List<String> lower = new ArrayList<>(raw.size());
+        for (String s : raw) {
+            lower.add(s.toLowerCase(Locale.ROOT));
+        }
+        return lower;
+    }
+
     /**
      * Normalises a PostgreSQL index expression definition (for example {@code lower((email)::text)})
      * into a canonical signature ({@code lower(email)}) matching {@code FunctionOnColumnRef}.
@@ -267,11 +397,9 @@ public final class JdbcMetadataExtractor implements SchemaMetadata {
     static String normalizeExpression(String raw) {
         String s = raw.trim().toLowerCase(Locale.ROOT);
         s = PG_TYPE_CAST.matcher(s).replaceAll("");
-        // Strip outer parentheses wrapping the whole expression
         while (s.startsWith("(") && s.endsWith(")") && isWrappedByOuterParens(s)) {
             s = s.substring(1, s.length() - 1).trim();
         }
-        // Collapse redundant single-identifier parens like lower((email)) -> lower(email)
         s = s.replaceAll("\\(\\(([a-z0-9_]+)\\)\\)", "($1)");
         s = WHITESPACE.matcher(s).replaceAll(" ");
         return s;

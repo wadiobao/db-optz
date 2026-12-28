@@ -12,6 +12,9 @@ import io.github.wadiobao.sqloptz.api.explain.ExplainConfig;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics.Result;
 import io.github.wadiobao.sqloptz.api.explain.PlanNode;
+import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
+import io.github.wadiobao.sqloptz.api.metadata.TableMetadata;
+import io.github.wadiobao.sqloptz.api.metadata.TableStatsMetadata;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.Fingerprints;
 import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
@@ -22,9 +25,12 @@ import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -59,6 +65,14 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
 
     /** Rule ID reported in findings when a large Sequential Scan is detected. */
     public static final String RULE_ID = "EXPLAIN_SEQ_SCAN";
+    /** Rule ID reported when an expensive Sort node is detected. */
+    public static final String RULE_HIGH_COST_SORT = "EXPLAIN_HIGH_COST_SORT";
+    /** Rule ID reported when a high-row Nested Loop join is detected. */
+    public static final String RULE_NESTED_LOOP_HIGH_ROWS = "EXPLAIN_NESTED_LOOP_HIGH_ROWS";
+    /** Rule ID reported when an index scan performs heavy post-index filtering. */
+    public static final String RULE_INEFFICIENT_INDEX_FILTER = "EXPLAIN_INEFFICIENT_INDEX_FILTER";
+    /** Rule ID reported when planner table statistics appear stale. */
+    public static final String RULE_STALE_STATS = "EXPLAIN_STALE_STATS";
 
     private static final Logger LOG = LoggerFactory.getLogger(AsyncExplainAnalyzer.class);
 
@@ -67,6 +81,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
     private final FindingPublisher publisher;
     private final ExplainConfig config;
     private final ExplainMetrics metrics;
+    private final SchemaMetadata schemaMetadata;
     private final Clock clock;
     private final Cache<String, Boolean> dedupeCache;
     private final Semaphore concurrencyGuard;
@@ -81,7 +96,22 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             FindingPublisher publisher,
             ExplainConfig config,
             ExplainMetrics metrics) {
-        this(dataSource, parser, publisher, config, metrics, Clock.systemUTC());
+        this(dataSource, parser, publisher, config, metrics, SchemaMetadata.EMPTY, Clock.systemUTC());
+    }
+
+    /**
+     * Creates an analyzer with optional {@link SchemaMetadata} for stale-statistics detection.
+     *
+     * @since 0.3.0
+     */
+    public AsyncExplainAnalyzer(
+            DataSource dataSource,
+            SqlParser parser,
+            FindingPublisher publisher,
+            ExplainConfig config,
+            ExplainMetrics metrics,
+            SchemaMetadata schemaMetadata) {
+        this(dataSource, parser, publisher, config, metrics, schemaMetadata, Clock.systemUTC());
     }
 
     AsyncExplainAnalyzer(
@@ -91,11 +121,23 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             ExplainConfig config,
             ExplainMetrics metrics,
             Clock clock) {
+        this(dataSource, parser, publisher, config, metrics, SchemaMetadata.EMPTY, clock);
+    }
+
+    AsyncExplainAnalyzer(
+            DataSource dataSource,
+            SqlParser parser,
+            FindingPublisher publisher,
+            ExplainConfig config,
+            ExplainMetrics metrics,
+            SchemaMetadata schemaMetadata,
+            Clock clock) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
         this.parser = Objects.requireNonNull(parser, "parser");
         this.publisher = publisher;
         this.config = Objects.requireNonNull(config, "config");
         this.metrics = metrics == null ? ExplainMetrics.NOOP : metrics;
+        this.schemaMetadata = schemaMetadata == null ? SchemaMetadata.EMPTY : schemaMetadata;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.dedupeCache = Caffeine.newBuilder()
                 .expireAfterWrite(config.dedupeTtl())
@@ -219,35 +261,153 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
                 return;
             }
 
-            List<PlanNode> seqScans = planOpt.get().findLargeSeqScans(config.minRowsThreshold());
-            if (seqScans.isEmpty()) {
+            List<Finding> findings = analyzePlan(planOpt.get(), fingerprint);
+            if (findings.isEmpty()) {
                 metrics.record(Result.OK);
                 return;
             }
-
-            metrics.record(Result.SEQ_SCAN);
             if (publisher != null) {
-                List<Finding> findings = new ArrayList<>(seqScans.size());
-                Instant now = Instant.now(clock);
-                for (PlanNode scan : seqScans) {
-                    String relation = scan.relationName() != null ? scan.relationName() : "unknown";
-                    findings.add(new Finding(
-                            RULE_ID,
-                            Severity.WARN,
-                            Mode.OBSERVE,
-                            fingerprint,
-                            "EXPLAIN detected Seq Scan on table '" + relation
-                                    + "' (estimated rows >= " + config.minRowsThreshold() + ")",
-                            "Add an index supporting the WHERE/JOIN predicate or narrow the query",
-                            null,
-                            now));
-                }
                 publisher.publish(findings);
             }
         } catch (SQLException | RuntimeException e) {
             metrics.record(Result.ERROR);
             LOG.debug("async EXPLAIN failed for stmt={}: {}", fingerprint, e.getMessage());
         }
+    }
+
+    /**
+     * Evaluates a parsed {@link PlanNode} tree for sequential scans, high-cost sorts, high-row
+     * nested loops, inefficient post-index filters, and stale table statistics.
+     */
+    List<Finding> analyzePlan(PlanNode root, String fingerprint) {
+        List<Finding> findings = new ArrayList<>();
+        Instant now = Instant.now(clock);
+
+        // 1. Large Sequential Scans
+        List<PlanNode> seqScans = root.findLargeSeqScans(config.minRowsThreshold());
+        if (!seqScans.isEmpty()) {
+            metrics.record(Result.SEQ_SCAN);
+            for (PlanNode scan : seqScans) {
+                String relation = scan.relationName() != null ? scan.relationName() : "unknown";
+                findings.add(new Finding(
+                        RULE_ID,
+                        Severity.WARN,
+                        Mode.OBSERVE,
+                        fingerprint,
+                        "EXPLAIN detected Seq Scan on table '" + relation
+                                + "' (estimated rows >= " + config.minRowsThreshold() + ")",
+                        "Add an index supporting the WHERE/JOIN predicate or narrow the query",
+                        null,
+                        now));
+            }
+        }
+
+        // 2. High-Cost Sort
+        List<PlanNode> highCostSorts = root.findHighCostSorts(
+                config.highCostSortThreshold(), config.minRowsThreshold());
+        if (!highCostSorts.isEmpty()) {
+            metrics.record(Result.HIGH_COST_SORT);
+            for (PlanNode sort : highCostSorts) {
+                String keys = sort.sortKey().isEmpty() ? "ORDER BY/GROUP BY" : String.join(", ", sort.sortKey());
+                findings.add(new Finding(
+                        RULE_HIGH_COST_SORT,
+                        Severity.WARN,
+                        Mode.OBSERVE,
+                        fingerprint,
+                        "EXPLAIN detected high-cost " + sort.nodeType() + " (cost="
+                                + Math.round(sort.totalCost()) + ", rows=" + Math.round(sort.planRows())
+                                + ", keys=" + keys + ")",
+                        "Add or align a B-tree index matching the Sort Key order (" + keys + ")",
+                        null,
+                        now));
+            }
+        }
+
+        // 3. Nested Loop on High Estimated Rows
+        List<PlanNode> nestedLoops = root.findLargeNestedLoops(
+                config.nestedLoopMinRows(), config.minRowsThreshold());
+        if (!nestedLoops.isEmpty()) {
+            metrics.record(Result.NESTED_LOOP_HIGH_ROWS);
+            for (PlanNode nl : nestedLoops) {
+                findings.add(new Finding(
+                        RULE_NESTED_LOOP_HIGH_ROWS,
+                        Severity.WARN,
+                        Mode.OBSERVE,
+                        fingerprint,
+                        "EXPLAIN detected Nested Loop join with high estimated rows (rows="
+                                + Math.round(nl.planRows()) + ", cost=" + Math.round(nl.totalCost()) + ")",
+                        "Ensure join columns are indexed on the inner relation and run ANALYZE if row estimates are stale",
+                        null,
+                        now));
+            }
+        }
+
+        // 4. Inefficient Index Scan with Heavy Post-Index Filter
+        List<PlanNode> inefficientIndexes = root.findInefficientIndexFilters(config.minRowsThreshold());
+        if (!inefficientIndexes.isEmpty()) {
+            metrics.record(Result.INEFFICIENT_INDEX_FILTER);
+            for (PlanNode idxScan : inefficientIndexes) {
+                String rel = idxScan.relationName() != null ? idxScan.relationName() : "unknown";
+                String idx = idxScan.indexName() != null ? idxScan.indexName() : idxScan.nodeType();
+                findings.add(new Finding(
+                        RULE_INEFFICIENT_INDEX_FILTER,
+                        Severity.WARN,
+                        Mode.OBSERVE,
+                        fingerprint,
+                        "EXPLAIN detected " + idxScan.nodeType() + " on '" + rel + "' using '" + idx
+                                + "' with heavy post-index Filter",
+                        "Include the filtered columns in a composite index or create a partial index on '" + rel + "'",
+                        null,
+                        now));
+            }
+        }
+
+        // 5. Stale Table Statistics (planner-only via pg_stat_user_tables + plan row drift)
+        if (schemaMetadata != SchemaMetadata.EMPTY) {
+            Set<String> checkedTables = new HashSet<>();
+            boolean staleRecorded = false;
+            for (PlanNode scan : root.findRelationScans()) {
+                String rel = scan.relationName().toLowerCase(Locale.ROOT);
+                if (!checkedTables.add(rel)) {
+                    continue;
+                }
+                Optional<TableMetadata> metaOpt = schemaMetadata.findTable(rel);
+                if (metaOpt.isEmpty()) {
+                    continue;
+                }
+                TableStatsMetadata stats = metaOpt.get().stats();
+                boolean highMods = stats.modsSinceAnalyze() >= 10_000L
+                        && stats.liveTuples() >= 0L
+                        && stats.modsSinceAnalyze() >= Math.max(10_000L, (long) (stats.liveTuples() * 0.20));
+                boolean zeroReltuplesWithLiveData = stats.estimatedRows() == 0L && stats.liveTuples() >= 1_000L;
+                boolean unfilteredSeqDrift = "Seq Scan".equals(scan.nodeType())
+                        && (scan.filter() == null || scan.filter().isBlank())
+                        && stats.liveTuples() >= 1_000L
+                        && scan.planRows() > 0.0
+                        && (stats.liveTuples() / scan.planRows() >= config.staleStatsDriftFactor()
+                                || scan.planRows() / stats.liveTuples() >= config.staleStatsDriftFactor());
+                if (highMods || zeroReltuplesWithLiveData || unfilteredSeqDrift) {
+                    if (!staleRecorded) {
+                        metrics.record(Result.STALE_STATS);
+                        staleRecorded = true;
+                    }
+                    findings.add(new Finding(
+                            RULE_STALE_STATS,
+                            Severity.WARN,
+                            Mode.OBSERVE,
+                            fingerprint,
+                            "Table '" + rel + "' appears to have stale planner statistics "
+                                    + "(reltuples=" + stats.estimatedRows()
+                                    + ", liveTuples=" + stats.liveTuples()
+                                    + ", modsSinceAnalyze=" + stats.modsSinceAnalyze() + ")",
+                            "Run ANALYZE " + rel + " or tune autovacuum_analyze_scale_factor",
+                            null,
+                            now));
+                }
+            }
+        }
+
+        return findings;
     }
 
     private String executeExplain(Connection conn, String explainSql) throws SQLException {
