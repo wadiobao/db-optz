@@ -109,6 +109,27 @@ public final class RuleEngine {
         return runtimeControl;
     }
 
+    /**
+     * Resolves the effective {@link Mode} for a lifecycle or proxy-level rule ID (such as
+     * {@code LINT_N_PLUS_ONE} or {@code GUARD_LONG_TRANSACTION}), respecting runtime overrides
+     * first, then static {@code sql-optz.rules.<id>} overrides, then {@code fallback}.
+     *
+     * @param ruleId   rule identifier; never {@code null}
+     * @param fallback default mode when no explicit override exists; never {@code null}
+     * @return effective mode
+     * @since 0.3.0
+     */
+    public Mode effectiveModeFor(String ruleId, Mode fallback) {
+        Objects.requireNonNull(ruleId, "ruleId");
+        Objects.requireNonNull(fallback, "fallback");
+        Mode runtimeOverride = runtimeControl.modeOverrides().get(ruleId.toUpperCase(java.util.Locale.ROOT));
+        if (runtimeOverride != null) {
+            return runtimeOverride;
+        }
+        Mode configured = modes.configuredOverrides().get(ruleId.toUpperCase(java.util.Locale.ROOT));
+        return configured != null ? configured : fallback;
+    }
+
     /** Analyses a SQL text without bound parameter hints. */
     public Outcome evaluate(String sql) {
         return evaluate(sql, ParamHints.EMPTY);

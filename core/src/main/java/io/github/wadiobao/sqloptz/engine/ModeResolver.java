@@ -48,4 +48,14 @@ public final class ModeResolver {
     public Mode modeOf(SqlRule rule) {
         return overrides.getOrDefault(rule.id(), defaultMode);
     }
+
+    /**
+     * Returns an immutable view of statically configured per-rule mode overrides.
+     *
+     * @return map of rule ID to mode; never {@code null}
+     * @since 0.3.0
+     */
+    public Map<String, Mode> configuredOverrides() {
+        return overrides;
+    }
 }

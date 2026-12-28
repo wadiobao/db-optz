@@ -1,5 +1,6 @@
 package io.github.wadiobao.sqloptz.api;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -27,6 +28,11 @@ import java.util.Set;
  * @param maxOffset              largest literal {@code OFFSET} found, or {@code null}
  * @param offsetParamIndexes     1-based JDBC parameter indexes used as {@code OFFSET} values
  * @param effects                what the statement may do, including inside nested parts; never {@code null}
+ * @param filterColumns          columns referenced inside {@code WHERE}/{@code JOIN ON} predicates
+ * @param columnComparisons      column comparisons against {@code ?} or typed literals
+ * @param hasAggregateOrGroupBy  {@code true} if a {@code SELECT} uses aggregate functions or {@code GROUP BY}
+ * @param maxInListSize          largest {@code IN (...)} expression list size found (0 if none)
+ * @param orderByColumns         outermost {@code ORDER BY} expressions (column + direction)
  * @since 0.1.0
  */
 public record StatementInfo(
@@ -43,7 +49,12 @@ public record StatementInfo(
         boolean hasUnsafeWrite,
         Long maxOffset,
         Set<Integer> offsetParamIndexes,
-        Effects effects) {
+        Effects effects,
+        Set<ColumnRef> filterColumns,
+        Set<ColumnComparisonRef> columnComparisons,
+        boolean hasAggregateOrGroupBy,
+        int maxInListSize,
+        List<String> orderByColumns) {
 
     public StatementInfo {
         Objects.requireNonNull(kind, "kind");
@@ -54,6 +65,31 @@ public record StatementInfo(
         functionsOnColumns = Set.copyOf(functionsOnColumns);
         likeParamIndexes = Set.copyOf(likeParamIndexes);
         offsetParamIndexes = Set.copyOf(offsetParamIndexes);
+        filterColumns = filterColumns == null ? Set.of() : Set.copyOf(filterColumns);
+        columnComparisons = columnComparisons == null ? Set.of() : Set.copyOf(columnComparisons);
+        orderByColumns = orderByColumns == null ? List.of() : List.copyOf(orderByColumns);
+    }
+
+    /** Backward-compatible 14-arg constructor (v0.1.0 / v0.2.0). */
+    public StatementInfo(
+            StatementKind kind,
+            Set<String> tables,
+            Set<String> modifiedTables,
+            Set<ColumnRef> columns,
+            Set<FunctionOnColumnRef> functionsOnColumns,
+            boolean hasWhere,
+            boolean hasLimit,
+            boolean selectsAllColumns,
+            boolean hasLeadingWildcardLike,
+            Set<Integer> likeParamIndexes,
+            boolean hasUnsafeWrite,
+            Long maxOffset,
+            Set<Integer> offsetParamIndexes,
+            Effects effects) {
+        this(kind, tables, modifiedTables, columns, functionsOnColumns, hasWhere, hasLimit,
+                selectsAllColumns, hasLeadingWildcardLike, likeParamIndexes, hasUnsafeWrite,
+                maxOffset, offsetParamIndexes, effects,
+                Set.of(), Set.of(), false, 0, List.of());
     }
 
     /**
@@ -67,6 +103,7 @@ public record StatementInfo(
             boolean selectsAllColumns,
             Effects effects) {
         this(kind, tables, Set.of(), Set.of(), Set.of(), hasWhere, hasLimit, selectsAllColumns,
-                false, Set.of(), false, null, Set.of(), effects);
+                false, Set.of(), false, null, Set.of(), effects,
+                Set.of(), Set.of(), false, 0, List.of());
     }
 }

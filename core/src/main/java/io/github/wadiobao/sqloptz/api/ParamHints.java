@@ -6,26 +6,41 @@ import java.util.Set;
 /**
  * Lightweight, literal-free hints about bound {@link java.sql.PreparedStatement} parameters.
  *
- * <p>This allows lint rules such as {@code LINT_LEADING_WILDCARD} and {@code LINT_LARGE_OFFSET}
- * to inspect parameterised queries ({@code WHERE email LIKE ?}, {@code LIMIT ? OFFSET ?}) without
- * ever retaining sensitive string literals in memory or logs.
+ * <p>Allows lint rules such as {@code LINT_LEADING_WILDCARD}, {@code LINT_LARGE_OFFSET}, and
+ * {@code LINT_IMPLICIT_TYPE_CAST} to inspect parameterised queries ({@code WHERE email LIKE ?},
+ * {@code LIMIT ? OFFSET ?}, {@code WHERE phone = ?}) without ever retaining sensitive string or
+ * business literals in memory or logs.
  *
  * @param leadingWildcardParamIndexes 1-based JDBC parameter indexes whose bound string value
  *                                    starts with {@code %}; never {@code null}, unmodifiable
  * @param numericParamValues          1-based JDBC parameter indexes bound to integer/long values
  *                                    (used for {@code OFFSET ?}); never {@code null}, unmodifiable
+ * @param paramTypes                  1-based JDBC parameter indexes mapped to their coarse
+ *                                    {@link ParamType}; never {@code null}, unmodifiable
  * @since 0.1.0
  */
 public record ParamHints(
         Set<Integer> leadingWildcardParamIndexes,
-        Map<Integer, Long> numericParamValues) {
+        Map<Integer, Long> numericParamValues,
+        Map<Integer, ParamType> paramTypes) {
 
     /** Shared empty instance for statements without bound parameter hints. */
-    public static final ParamHints EMPTY = new ParamHints(Set.of(), Map.of());
+    public static final ParamHints EMPTY = new ParamHints(Set.of(), Map.of(), Map.of());
 
     public ParamHints {
         leadingWildcardParamIndexes = Set.copyOf(leadingWildcardParamIndexes);
         numericParamValues = Map.copyOf(numericParamValues);
+        paramTypes = Map.copyOf(paramTypes);
+    }
+
+    /**
+     * Backward-compatible constructor without parameter type metadata.
+     *
+     * @param leadingWildcardParamIndexes 1-based leading-wildcard indexes
+     * @param numericParamValues          1-based numeric values
+     */
+    public ParamHints(Set<Integer> leadingWildcardParamIndexes, Map<Integer, Long> numericParamValues) {
+        this(leadingWildcardParamIndexes, numericParamValues, Map.of());
     }
 
     /**
@@ -46,5 +61,17 @@ public record ParamHints(
      */
     public Long numericValue(int paramIndex) {
         return numericParamValues.get(paramIndex);
+    }
+
+    /**
+     * Returns the coarse {@link ParamType} bound at 1-based {@code paramIndex}, or {@code null}
+     * if unknown.
+     *
+     * @param paramIndex 1-based JDBC parameter index
+     * @return bound parameter type category, or {@code null}
+     * @since 0.3.0
+     */
+    public ParamType paramType(int paramIndex) {
+        return paramTypes.get(paramIndex);
     }
 }

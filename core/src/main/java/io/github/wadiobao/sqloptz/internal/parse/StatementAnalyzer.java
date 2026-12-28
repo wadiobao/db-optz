@@ -1,8 +1,10 @@
 package io.github.wadiobao.sqloptz.internal.parse;
 
+import io.github.wadiobao.sqloptz.api.ColumnComparisonRef;
 import io.github.wadiobao.sqloptz.api.ColumnRef;
 import io.github.wadiobao.sqloptz.api.Effects;
 import io.github.wadiobao.sqloptz.api.FunctionOnColumnRef;
+import io.github.wadiobao.sqloptz.api.ParamType;
 import io.github.wadiobao.sqloptz.api.StatementInfo;
 import io.github.wadiobao.sqloptz.api.StatementKind;
 import java.util.ArrayDeque;
@@ -16,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
+import net.sf.jsqlparser.expression.DateValue;
 import net.sf.jsqlparser.expression.DoubleValue;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.ExtractExpression;
@@ -23,10 +26,17 @@ import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.JdbcParameter;
 import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.StringValue;
+import net.sf.jsqlparser.expression.TimeValue;
+import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.expression.operators.arithmetic.Concat;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
+import net.sf.jsqlparser.expression.operators.relational.Between;
+import net.sf.jsqlparser.expression.operators.relational.ComparisonOperator;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
+import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
+import net.sf.jsqlparser.expression.operators.relational.InExpression;
+import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
 import net.sf.jsqlparser.expression.operators.relational.LikeExpression;
 import net.sf.jsqlparser.expression.operators.relational.NotEqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
@@ -46,6 +56,8 @@ import net.sf.jsqlparser.statement.select.AllColumns;
 import net.sf.jsqlparser.statement.select.Join;
 import net.sf.jsqlparser.statement.select.Limit;
 import net.sf.jsqlparser.statement.select.Offset;
+import net.sf.jsqlparser.statement.select.OrderByElement;
+import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import net.sf.jsqlparser.statement.select.SelectItem;
@@ -102,7 +114,12 @@ final class StatementAnalyzer {
                 metrics.hasUnsafeWrite,
                 metrics.maxOffset,
                 metrics.offsetParamIndexes,
-                effectsOf(s));
+                effectsOf(s),
+                metrics.filterColumns,
+                metrics.columnComparisons,
+                metrics.hasAggregateOrGroupBy,
+                metrics.maxInListSize,
+                metrics.orderByColumns);
     }
 
     private static StatementInfo unknownStatement() {
@@ -180,27 +197,44 @@ final class StatementAnalyzer {
             Set<Integer> likeParamIndexes,
             boolean hasUnsafeWrite,
             Long maxOffset,
-            Set<Integer> offsetParamIndexes) {
+            Set<Integer> offsetParamIndexes,
+            Set<ColumnRef> filterColumns,
+            Set<ColumnComparisonRef> columnComparisons,
+            boolean hasAggregateOrGroupBy,
+            int maxInListSize,
+            List<String> orderByColumns) {
     }
 
     /**
      * Single-pass AST visitor extending {@link TablesNamesFinder} with lexical alias scoping to
-     * collect table names, non-append modified tables, column references, function-wrapped
-     * predicate columns, wildcard projections, leading-wildcard LIKE patterns (literal &amp;
-     * parameterised), unsafe writes, and OFFSET values (literal &amp; parameterised).
+     * collect table names, non-append modified tables, column references, filter columns,
+     * column comparisons, function-wrapped predicate columns, wildcard projections, leading-wildcard
+     * LIKE patterns, unsafe writes, OFFSET values, IN-list sizes, aggregates, and ORDER BY keys.
      */
     private static final class StatementMetricsVisitor extends TablesNamesFinder<Void> {
+
+        private static final Set<String> AGGREGATE_FUNCTIONS = Set.of(
+                "count", "sum", "avg", "min", "max",
+                "array_agg", "string_agg", "json_agg", "jsonb_agg",
+                "bool_and", "bool_or", "bit_and", "bit_or",
+                "every", "xmlagg", "percentile_cont", "percentile_disc");
 
         private final Set<String> cteNames = new HashSet<>();
         private final Set<String> modifiedTables = new HashSet<>();
         private final Deque<Scope> scopes = new ArrayDeque<>();
         private final Set<ColumnRef> resolvedColumns = new HashSet<>();
+        private final Set<ColumnRef> resolvedFilterColumns = new HashSet<>();
+        private final Set<ColumnComparisonRef> resolvedComparisons = new HashSet<>();
         private final Set<FunctionOnColumnRef> resolvedFunctions = new HashSet<>();
         private final Set<Integer> likeParamIndexes = new HashSet<>();
         private final Set<Integer> offsetParamIndexes = new HashSet<>();
+        private final List<String> orderByColumns = new ArrayList<>();
+        private int selectDepth;
         private boolean selectsAllColumns;
         private boolean hasLeadingWildcardLike;
         private boolean hasUnsafeWrite;
+        private boolean hasAggregateOrGroupBy;
+        private int maxInListSize;
         private Long maxOffset;
 
         private StatementMetricsVisitor() {
@@ -208,6 +242,14 @@ final class StatementAnalyzer {
         }
 
         private record RawColumn(String qualifier, String column) {
+        }
+
+        private record RawComparison(
+                String qualifier,
+                String column,
+                Integer paramIndex,
+                ParamType literalType,
+                boolean equality) {
         }
 
         private record RawFunctionOnColumn(
@@ -220,6 +262,8 @@ final class StatementAnalyzer {
         private static final class Scope {
             final Map<String, String> aliasToTable = new HashMap<>();
             final List<RawColumn> rawColumns = new ArrayList<>();
+            final List<RawColumn> rawFilterColumns = new ArrayList<>();
+            final List<RawComparison> rawComparisons = new ArrayList<>();
             final List<RawFunctionOnColumn> rawFunctions = new ArrayList<>();
         }
 
@@ -256,11 +300,29 @@ final class StatementAnalyzer {
                     if (item != null && item.getExpression() instanceof AllColumns) {
                         selectsAllColumns = true;
                     }
+                    if (selectDepth == 0 && item != null && containsAggregate(item.getExpression())) {
+                        hasAggregateOrGroupBy = true;
+                    }
+                }
+            }
+            if (selectDepth == 0) {
+                if (plainSelect.getGroupBy() != null) {
+                    hasAggregateOrGroupBy = true;
+                }
+                if (plainSelect.getOrderByElements() != null && orderByColumns.isEmpty()) {
+                    for (OrderByElement elem : plainSelect.getOrderByElements()) {
+                        if (elem != null && elem.getExpression() instanceof Column col
+                                && col.getColumnName() != null) {
+                            String dir = elem.isAscDescPresent() && !elem.isAsc() ? "DESC" : "ASC";
+                            orderByColumns.add(normalize(col.getColumnName()) + " " + dir);
+                        }
+                    }
                 }
             }
             recordOffset(plainSelect.getOffset());
             recordLimitOffset(plainSelect.getLimit());
 
+            selectDepth++;
             scopes.push(new Scope());
             try {
                 if (plainSelect.getWhere() != null) {
@@ -278,6 +340,7 @@ final class StatementAnalyzer {
                 return super.visit(plainSelect, context);
             } finally {
                 resolveAndPopScope();
+                selectDepth--;
             }
         }
 
@@ -428,10 +491,21 @@ final class StatementAnalyzer {
             return super.visit(likeExpression, context);
         }
 
+        @Override
+        public <S> Void visit(InExpression inExpression, S context) {
+            Expression right = inExpression.getRightExpression();
+            if (right instanceof ExpressionList<?> list && !(right instanceof ParenthesedSelect)) {
+                if (list.size() > maxInListSize) {
+                    maxInListSize = list.size();
+                }
+            }
+            return super.visit(inExpression, context);
+        }
+
         /**
          * Walks a {@code WHERE} or {@code JOIN ON} predicate expression (without descending into
-         * nested {@code Select} subqueries, which have their own scopes) to find functions
-         * wrapping columns such as {@code LOWER(email)} or {@code EXTRACT(YEAR FROM created_at)}.
+         * nested {@code Select} subqueries, which have their own scopes) to collect functions
+         * wrapping columns, filter columns, and column-vs-param/literal comparisons.
          */
         private void collectPredicateFunctions(Expression expr) {
             if (expr == null) {
@@ -455,15 +529,68 @@ final class StatementAnalyzer {
                 collectPredicateFunctions(or.getRightExpression());
                 return;
             }
+            if (expr instanceof InExpression inExpr) {
+                Expression lhs = inExpr.getLeftExpression();
+                if (lhs instanceof Column col && isRegularColumn(col)) {
+                    String qual = qualifierOf(col);
+                    String normCol = normalize(col.getColumnName());
+                    scopes.peek().rawFilterColumns.add(new RawColumn(qual, normCol));
+                    Expression rhs = inExpr.getRightExpression();
+                    if (rhs instanceof ExpressionList<?> list && !(rhs instanceof ParenthesedSelect)) {
+                        for (Object item : list) {
+                            if (item instanceof Expression itemExpr) {
+                                recordColumnComparison(col, itemExpr, false);
+                            }
+                        }
+                    }
+                } else {
+                    collectPredicateFunctions(lhs);
+                }
+                return;
+            }
+            if (expr instanceof Between between) {
+                if (between.getLeftExpression() instanceof Column col && isRegularColumn(col)) {
+                    scopes.peek().rawFilterColumns.add(new RawColumn(qualifierOf(col), normalize(col.getColumnName())));
+                    recordColumnComparison(col, between.getBetweenExpressionStart(), false);
+                    recordColumnComparison(col, between.getBetweenExpressionEnd(), false);
+                } else {
+                    collectPredicateFunctions(between.getLeftExpression());
+                }
+                return;
+            }
+            if (expr instanceof IsNullExpression isNull) {
+                if (isNull.getLeftExpression() instanceof Column col && isRegularColumn(col)) {
+                    scopes.peek().rawFilterColumns.add(new RawColumn(qualifierOf(col), normalize(col.getColumnName())));
+                } else {
+                    collectPredicateFunctions(isNull.getLeftExpression());
+                }
+                return;
+            }
             if (expr instanceof net.sf.jsqlparser.expression.BinaryExpression bin) {
-                collectPredicateFunctions(bin.getLeftExpression());
-                collectPredicateFunctions(bin.getRightExpression());
+                Expression left = bin.getLeftExpression();
+                Expression right = bin.getRightExpression();
+                if (left instanceof Column col && isRegularColumn(col)) {
+                    scopes.peek().rawFilterColumns.add(new RawColumn(qualifierOf(col), normalize(col.getColumnName())));
+                }
+                if (right instanceof Column col && isRegularColumn(col)) {
+                    scopes.peek().rawFilterColumns.add(new RawColumn(qualifierOf(col), normalize(col.getColumnName())));
+                }
+                if (bin instanceof ComparisonOperator) {
+                    boolean eq = bin instanceof EqualsTo;
+                    if (left instanceof Column col && isRegularColumn(col)) {
+                        recordColumnComparison(col, right, eq);
+                    } else if (right instanceof Column col && isRegularColumn(col)) {
+                        recordColumnComparison(col, left, eq);
+                    }
+                }
+                collectPredicateFunctions(left);
+                collectPredicateFunctions(right);
                 return;
             }
             if (expr instanceof Function fn && fn.getName() != null && fn.getParameters() != null) {
                 String fnName = fn.getName().toLowerCase(Locale.ROOT);
                 for (Object arg : fn.getParameters()) {
-                    if (arg instanceof Column col && col.getColumnName() != null) {
+                    if (arg instanceof Column col && isRegularColumn(col)) {
                         String qualifier = qualifierOf(col);
                         String normCol = normalize(col.getColumnName());
                         String normExpr = fnName + "(" + normCol + ")";
@@ -473,13 +600,98 @@ final class StatementAnalyzer {
                 return;
             }
             if (expr instanceof ExtractExpression extract && extract.getExpression() instanceof Column col
-                    && col.getColumnName() != null) {
+                    && isRegularColumn(col)) {
                 String qualifier = qualifierOf(col);
                 String normCol = normalize(col.getColumnName());
                 String field = extract.getName() != null ? extract.getName().toLowerCase(Locale.ROOT) : "";
                 String normExpr = "extract(" + field + " from " + normCol + ")";
                 scopes.peek().rawFunctions.add(new RawFunctionOnColumn(qualifier, normCol, "extract", normExpr));
             }
+        }
+
+        private void recordColumnComparison(Column col, Expression valueExpr, boolean equality) {
+            if (valueExpr == null) {
+                return;
+            }
+            while (valueExpr instanceof ParenthesedExpressionList<?> pel && pel.size() == 1) {
+                valueExpr = pel.get(0);
+            }
+            String qual = qualifierOf(col);
+            String normCol = normalize(col.getColumnName());
+            if (valueExpr instanceof JdbcParameter jp && jp.getIndex() != null) {
+                scopes.peek().rawComparisons.add(new RawComparison(qual, normCol, jp.getIndex(), null, equality));
+                return;
+            }
+            ParamType litType = classifyLiteral(valueExpr);
+            if (litType != null) {
+                scopes.peek().rawComparisons.add(new RawComparison(qual, normCol, null, litType, equality));
+            }
+        }
+
+        private static ParamType classifyLiteral(Expression expr) {
+            if (expr instanceof StringValue) {
+                return ParamType.STRING;
+            }
+            if (expr instanceof LongValue) {
+                return ParamType.INTEGER;
+            }
+            if (expr instanceof DoubleValue) {
+                return ParamType.DECIMAL;
+            }
+            if (expr instanceof DateValue) {
+                return ParamType.DATE;
+            }
+            if (expr instanceof TimeValue) {
+                return ParamType.TIME;
+            }
+            if (expr instanceof TimestampValue) {
+                return ParamType.TIMESTAMP;
+            }
+            if (expr instanceof Column c && c.getTable() == null && c.getColumnName() != null) {
+                String lower = c.getColumnName().toLowerCase(Locale.ROOT);
+                if ("true".equals(lower) || "false".equals(lower)) {
+                    return ParamType.BOOLEAN;
+                }
+            }
+            return null;
+        }
+
+        private static boolean isRegularColumn(Column col) {
+            if (col == null || col.getColumnName() == null || col.getColumnName().isBlank()) {
+                return false;
+            }
+            if (col.getTable() == null) {
+                String lower = col.getColumnName().toLowerCase(Locale.ROOT);
+                return !"true".equals(lower) && !"false".equals(lower) && !"null".equals(lower);
+            }
+            return true;
+        }
+
+        private static boolean containsAggregate(Expression expr) {
+            if (expr == null) {
+                return false;
+            }
+            if (expr instanceof Function fn && fn.getName() != null) {
+                if (AGGREGATE_FUNCTIONS.contains(fn.getName().toLowerCase(Locale.ROOT))) {
+                    return true;
+                }
+                if (fn.getParameters() != null) {
+                    for (Object arg : fn.getParameters()) {
+                        if (arg instanceof Expression child && containsAggregate(child)) {
+                            return true;
+                        }
+                    }
+                }
+            } else if (expr instanceof net.sf.jsqlparser.expression.BinaryExpression bin) {
+                return containsAggregate(bin.getLeftExpression()) || containsAggregate(bin.getRightExpression());
+            } else if (expr instanceof ParenthesedExpressionList<?> pel) {
+                for (Object item : pel) {
+                    if (item instanceof Expression child && containsAggregate(child)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private static String qualifierOf(Column col) {
@@ -509,6 +721,45 @@ final class StatementAnalyzer {
                     parent.rawColumns.add(raw);
                 } else {
                     resolvedColumns.add(new ColumnRef(raw.qualifier, raw.column));
+                }
+            }
+            for (RawColumn raw : closed.rawFilterColumns) {
+                if (raw.qualifier == null) {
+                    resolvedFilterColumns.add(new ColumnRef(null, raw.column));
+                    continue;
+                }
+                String normQualifier = normalize(raw.qualifier);
+                if (cteNames.contains(normQualifier)) {
+                    continue;
+                }
+                String mapped = lookupAlias(closed, normQualifier);
+                if (mapped != null) {
+                    resolvedFilterColumns.add(new ColumnRef(mapped, raw.column));
+                } else if (parent != null) {
+                    parent.rawFilterColumns.add(raw);
+                } else {
+                    resolvedFilterColumns.add(new ColumnRef(raw.qualifier, raw.column));
+                }
+            }
+            for (RawComparison raw : closed.rawComparisons) {
+                if (raw.qualifier == null) {
+                    resolvedComparisons.add(new ColumnComparisonRef(
+                            null, raw.column, raw.paramIndex, raw.literalType, raw.equality));
+                    continue;
+                }
+                String normQualifier = normalize(raw.qualifier);
+                if (cteNames.contains(normQualifier)) {
+                    continue;
+                }
+                String mapped = lookupAlias(closed, normQualifier);
+                if (mapped != null) {
+                    resolvedComparisons.add(new ColumnComparisonRef(
+                            mapped, raw.column, raw.paramIndex, raw.literalType, raw.equality));
+                } else if (parent != null) {
+                    parent.rawComparisons.add(raw);
+                } else {
+                    resolvedComparisons.add(new ColumnComparisonRef(
+                            raw.qualifier, raw.column, raw.paramIndex, raw.literalType, raw.equality));
                 }
             }
             for (RawFunctionOnColumn raw : closed.rawFunctions) {
@@ -678,7 +929,12 @@ final class StatementAnalyzer {
                     likeParamIndexes,
                     hasUnsafeWrite,
                     maxOffset,
-                    offsetParamIndexes);
+                    offsetParamIndexes,
+                    resolvedFilterColumns,
+                    resolvedComparisons,
+                    hasAggregateOrGroupBy,
+                    maxInListSize,
+                    orderByColumns);
         }
 
         private static String normalize(String identifier) {
