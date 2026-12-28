@@ -1,15 +1,15 @@
 package io.github.wadiobao.sqloptz.spring;
 
-import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.wadiobao.sqloptz.api.Finding;
 import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.SqlRule;
+import io.github.wadiobao.sqloptz.api.cache.CacheStatsSnapshot;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
 import io.github.wadiobao.sqloptz.engine.RuntimeControl;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -50,7 +50,7 @@ public final class SqlOptzActuatorEndpoint {
     private final RuntimeControl runtimeControl;
     private final RuleRegistry registry;
     private final ModeResolver baseModeResolver;
-    private final SqlParser parser;
+    private final SqlStatementParser parser;
     private final FindingPublisher publisher;
     private final Set<String> allowedRuleIds;
 
@@ -58,16 +58,26 @@ public final class SqlOptzActuatorEndpoint {
             RuntimeControl runtimeControl,
             RuleRegistry registry,
             ModeResolver baseModeResolver,
-            SqlParser parser) {
-        this(runtimeControl, registry, baseModeResolver, parser, null);
+            SqlStatementParser parser) {
+        this(runtimeControl, registry, baseModeResolver, parser, null, Set.of());
     }
 
     public SqlOptzActuatorEndpoint(
             RuntimeControl runtimeControl,
             RuleRegistry registry,
             ModeResolver baseModeResolver,
-            SqlParser parser,
+            SqlStatementParser parser,
             @Nullable FindingPublisher publisher) {
+        this(runtimeControl, registry, baseModeResolver, parser, publisher, Set.of());
+    }
+
+    public SqlOptzActuatorEndpoint(
+            RuntimeControl runtimeControl,
+            RuleRegistry registry,
+            ModeResolver baseModeResolver,
+            SqlStatementParser parser,
+            @Nullable FindingPublisher publisher,
+            Set<String> extraKnownRuleIds) {
         this.runtimeControl = Objects.requireNonNull(runtimeControl, "runtimeControl");
         this.registry = Objects.requireNonNull(registry, "registry");
         this.baseModeResolver = Objects.requireNonNull(baseModeResolver, "baseModeResolver");
@@ -78,6 +88,13 @@ public final class SqlOptzActuatorEndpoint {
             known.add(rule.id().toUpperCase(Locale.ROOT));
         }
         known.addAll(LIFECYCLE_RULE_IDS);
+        if (extraKnownRuleIds != null) {
+            for (String id : extraKnownRuleIds) {
+                if (id != null && !id.isBlank()) {
+                    known.add(id.trim().toUpperCase(Locale.ROOT));
+                }
+            }
+        }
         this.allowedRuleIds = Set.copyOf(known);
     }
 
@@ -94,7 +111,7 @@ public final class SqlOptzActuatorEndpoint {
             rules.add(entry);
         }
 
-        CacheStats stats = parser.cacheStats();
+        CacheStatsSnapshot stats = parser.cacheStats();
         Map<String, Object> cache = new LinkedHashMap<>();
         cache.put("hitCount", stats.hitCount());
         cache.put("missCount", stats.missCount());

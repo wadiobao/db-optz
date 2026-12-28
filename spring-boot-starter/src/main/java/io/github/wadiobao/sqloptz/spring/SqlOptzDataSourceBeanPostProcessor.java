@@ -1,15 +1,16 @@
 package io.github.wadiobao.sqloptz.spring;
 
 import io.github.wadiobao.sqloptz.api.EvaluationMetrics;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCacheFactory;
 import io.github.wadiobao.sqloptz.api.explain.ExplainConfig;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 import io.github.wadiobao.sqloptz.engine.FindingPublisher;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.RuleEngine;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
 import io.github.wadiobao.sqloptz.engine.RuntimeControl;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import io.github.wadiobao.sqloptz.jdbc.explain.AsyncExplainAnalyzer;
 import io.github.wadiobao.sqloptz.jdbc.metadata.JdbcMetadataExtractor;
 import io.github.wadiobao.sqloptz.jdbc.proxy.SmartDataSourceProxy;
@@ -25,19 +26,22 @@ import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.BeanFactoryAware;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 
 /**
  * Wraps Spring-managed {@link DataSource} beans with {@link SmartDataSourceProxy}, skipping
  * explicitly excluded or migration-dedicated DataSources ({@code @FlywayDataSource},
- * {@code @LiquibaseDataSource}), and automatically unwrapping {@link SmartDataSourceProxy} on
- * {@code SpringLiquibase} beans before migration execution.
+ * {@code @LiquibaseDataSource}), automatically unwrapping {@link SmartDataSourceProxy} on
+ * {@code SpringLiquibase} beans before migration execution, and running bulk
+ * {@code @sqloptz:*} schema tag warm-up via {@link SmartInitializingSingleton} after migrations
+ * have completed.
  *
  * @since 0.1.0
  */
 public final class SqlOptzDataSourceBeanPostProcessor
-        implements BeanPostProcessor, DisposableBean, BeanFactoryAware {
+        implements BeanPostProcessor, DisposableBean, BeanFactoryAware, SmartInitializingSingleton {
 
     private static final Logger LOG = LoggerFactory.getLogger(SqlOptzDataSourceBeanPostProcessor.class);
     private static final String FLYWAY_DS_ANNOTATION =
@@ -48,26 +52,42 @@ public final class SqlOptzDataSourceBeanPostProcessor
             "liquibase.integration.spring.SpringLiquibase";
 
     private final ObjectProvider<SqlOptzProperties> propertiesProvider;
-    private final ObjectProvider<SqlParser> parserProvider;
+    private final ObjectProvider<SqlStatementParser> parserProvider;
     private final ObjectProvider<RuleRegistry> registryProvider;
     private final ObjectProvider<ModeResolver> modeResolverProvider;
     private final ObjectProvider<RuntimeControl> runtimeControlProvider;
     private final ObjectProvider<FindingPublisher> publisherProvider;
     private final ObjectProvider<ExplainMetrics> explainMetricsProvider;
     private final ObjectProvider<EvaluationMetrics> evaluationMetricsProvider;
+    private final ObjectProvider<SqlOptzCacheFactory> cacheFactoryProvider;
     private final Map<String, AsyncExplainAnalyzer> explainAnalyzersByBean = new ConcurrentHashMap<>();
     private final Map<String, JdbcMetadataExtractor> metadataExtractorsByBean = new ConcurrentHashMap<>();
     private volatile ConfigurableListableBeanFactory beanFactory;
 
     public SqlOptzDataSourceBeanPostProcessor(
             ObjectProvider<SqlOptzProperties> propertiesProvider,
-            ObjectProvider<SqlParser> parserProvider,
+            ObjectProvider<SqlStatementParser> parserProvider,
             ObjectProvider<RuleRegistry> registryProvider,
             ObjectProvider<ModeResolver> modeResolverProvider,
             ObjectProvider<RuntimeControl> runtimeControlProvider,
             ObjectProvider<FindingPublisher> publisherProvider,
             ObjectProvider<ExplainMetrics> explainMetricsProvider,
             ObjectProvider<EvaluationMetrics> evaluationMetricsProvider) {
+        this(propertiesProvider, parserProvider, registryProvider, modeResolverProvider,
+                runtimeControlProvider, publisherProvider, explainMetricsProvider,
+                evaluationMetricsProvider, null);
+    }
+
+    public SqlOptzDataSourceBeanPostProcessor(
+            ObjectProvider<SqlOptzProperties> propertiesProvider,
+            ObjectProvider<SqlStatementParser> parserProvider,
+            ObjectProvider<RuleRegistry> registryProvider,
+            ObjectProvider<ModeResolver> modeResolverProvider,
+            ObjectProvider<RuntimeControl> runtimeControlProvider,
+            ObjectProvider<FindingPublisher> publisherProvider,
+            ObjectProvider<ExplainMetrics> explainMetricsProvider,
+            ObjectProvider<EvaluationMetrics> evaluationMetricsProvider,
+            ObjectProvider<SqlOptzCacheFactory> cacheFactoryProvider) {
         this.propertiesProvider = propertiesProvider;
         this.parserProvider = parserProvider;
         this.registryProvider = registryProvider;
@@ -76,6 +96,7 @@ public final class SqlOptzDataSourceBeanPostProcessor
         this.publisherProvider = publisherProvider;
         this.explainMetricsProvider = explainMetricsProvider;
         this.evaluationMetricsProvider = evaluationMetricsProvider;
+        this.cacheFactoryProvider = cacheFactoryProvider;
     }
 
     @Override
@@ -111,15 +132,19 @@ public final class SqlOptzDataSourceBeanPostProcessor
             return bean;
         }
 
-        SqlParser parser = parserProvider.getObject();
+        SqlStatementParser parser = parserProvider.getObject();
         FindingPublisher publisher = publisherProvider.getIfAvailable();
+        SqlOptzCacheFactory cacheFactory = cacheFactoryProvider != null
+                ? cacheFactoryProvider.getIfAvailable(SqlOptzCacheFactory::defaultFactory)
+                : SqlOptzCacheFactory.defaultFactory();
 
         SchemaMetadata metadata;
         if (props.getMetadata().isEnabled()) {
             JdbcMetadataExtractor extractor = JdbcMetadataExtractor.nonBlocking(
                     dataSource,
                     props.getMetadata().getCacheTtl(),
-                    props.getMetadata().getMaxCacheSize());
+                    props.getMetadata().getMaxCacheSize(),
+                    cacheFactory);
             JdbcMetadataExtractor previousExtractor = metadataExtractorsByBean.put(beanName, extractor);
             if (previousExtractor != null) {
                 previousExtractor.close();
@@ -147,7 +172,7 @@ public final class SqlOptzDataSourceBeanPostProcessor
         if (explainConfig.enabled()) {
             ExplainMetrics explainMetrics = explainMetricsProvider.getIfAvailable(() -> ExplainMetrics.NOOP);
             explainAnalyzer = new AsyncExplainAnalyzer(
-                    dataSource, parser, publisher, explainConfig, explainMetrics, metadata);
+                    dataSource, parser, publisher, explainConfig, explainMetrics, metadata, cacheFactory);
             AsyncExplainAnalyzer previous = explainAnalyzersByBean.put(beanName, explainAnalyzer);
             if (previous != null) {
                 previous.close();
@@ -201,6 +226,21 @@ public final class SqlOptzDataSourceBeanPostProcessor
             }
         } catch (Exception e) {
             LOG.warn("could not unwrap DataSource for Liquibase bean '{}': {}", beanName, e.getMessage());
+        }
+    }
+
+    /**
+     * Runs bulk {@code @sqloptz:*} tag warm-up AFTER all singleton beans (including Flyway and
+     * Liquibase migrations) have initialized so newly migrated tables and comments are included.
+     */
+    @Override
+    public void afterSingletonsInstantiated() {
+        SqlOptzProperties props = propertiesProvider.getIfAvailable();
+        if (props == null || !props.isEnabled() || !props.getMetadata().isWarmupTaggedTables()) {
+            return;
+        }
+        for (JdbcMetadataExtractor extractor : metadataExtractorsByBean.values()) {
+            extractor.warmUpTaggedTables();
         }
     }
 

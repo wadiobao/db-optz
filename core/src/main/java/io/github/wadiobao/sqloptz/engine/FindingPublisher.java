@@ -1,10 +1,10 @@
 package io.github.wadiobao.sqloptz.engine;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.wadiobao.sqloptz.api.Finding;
 import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.SqlGuardListener;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCache;
+import io.github.wadiobao.sqloptz.api.cache.SqlOptzCacheFactory;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -38,10 +38,10 @@ public final class FindingPublisher {
 
     private final Severity minSeverity;
     private final List<SqlGuardListener> listeners;
-    private final Cache<String, Boolean> recentlyLogged;
+    private final SqlOptzCache<String, Boolean> recentlyLogged;
 
     /**
-     * Creates a publisher.
+     * Creates a publisher using the default {@link SqlOptzCacheFactory}.
      *
      * @param minSeverity lowest severity that is delivered; never {@code null}
      * @param logThrottle minimum time between two identical log lines; zero
@@ -49,11 +49,29 @@ public final class FindingPublisher {
      * @param listeners   listeners to notify; never {@code null}
      */
     public FindingPublisher(Severity minSeverity, Duration logThrottle, List<SqlGuardListener> listeners) {
+        this(minSeverity, logThrottle, listeners, SqlOptzCacheFactory.defaultFactory());
+    }
+
+    /**
+     * Creates a publisher with a custom {@link SqlOptzCacheFactory} for log throttling.
+     *
+     * @param minSeverity  lowest severity that is delivered; never {@code null}
+     * @param logThrottle  minimum time between two identical log lines; zero disables throttling
+     * @param listeners    listeners to notify; never {@code null}
+     * @param cacheFactory cache factory used when throttling is enabled; never {@code null}
+     * @since 0.4.0
+     */
+    public FindingPublisher(
+            Severity minSeverity,
+            Duration logThrottle,
+            List<SqlGuardListener> listeners,
+            SqlOptzCacheFactory cacheFactory) {
         this.minSeverity = Objects.requireNonNull(minSeverity, "minSeverity");
         this.listeners = List.copyOf(listeners);
+        Objects.requireNonNull(cacheFactory, "cacheFactory");
         this.recentlyLogged = logThrottle.isZero() || logThrottle.isNegative()
                 ? null
-                : Caffeine.newBuilder().expireAfterWrite(logThrottle).maximumSize(10_000).build();
+                : cacheFactory.createSizeBounded(10_000, logThrottle, false);
     }
 
     /**
@@ -80,11 +98,13 @@ public final class FindingPublisher {
     }
 
     private boolean shouldLog(Finding finding) {
-        if (recentlyLogged == null) {
+        if (recentlyLogged == null
+                || "ENGINE_CONTROL_CHANGE".equals(finding.ruleId())
+                || "ENGINE_BYPASS".equals(finding.ruleId())) {
             return true;
         }
         String key = finding.ruleId() + ':' + finding.fingerprint() + ':' + finding.mode();
-        return recentlyLogged.asMap().putIfAbsent(key, Boolean.TRUE) == null;
+        return recentlyLogged.putIfAbsent(key, Boolean.TRUE);
     }
 
     private void log(Finding f) {
@@ -103,8 +123,21 @@ public final class FindingPublisher {
      * one log line.
      */
     static String sanitize(String text) {
-        StringBuilder out = new StringBuilder(text.length());
-        for (int i = 0; i < text.length(); i++) {
+        // Zero-allocation fast path when no control characters are present (99.9%+ of findings).
+        int len = text.length();
+        int firstControl = -1;
+        for (int i = 0; i < len; i++) {
+            if (Character.isISOControl(text.charAt(i))) {
+                firstControl = i;
+                break;
+            }
+        }
+        if (firstControl < 0) {
+            return text;
+        }
+        StringBuilder out = new StringBuilder(len);
+        out.append(text, 0, firstControl);
+        for (int i = firstControl; i < len; i++) {
             char c = text.charAt(i);
             out.append(Character.isISOControl(c) ? ' ' : c);
         }

@@ -3,15 +3,13 @@ package io.github.wadiobao.sqloptz.property;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.wadiobao.sqloptz.api.Mode;
+import io.github.wadiobao.sqloptz.api.parse.ParserConfig;
+import io.github.wadiobao.sqloptz.engine.CachingSqlParser;
 import io.github.wadiobao.sqloptz.engine.ModeResolver;
 import io.github.wadiobao.sqloptz.engine.Outcome;
 import io.github.wadiobao.sqloptz.engine.RuleEngine;
 import io.github.wadiobao.sqloptz.engine.RuleRegistry;
-import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
 import io.github.wadiobao.sqloptz.rule.RulePresets;
-import io.github.wadiobao.sqloptz.rule.fintech.LedgerAppendOnlyRule;
-import io.github.wadiobao.sqloptz.rule.fintech.PiiColumnAccessRule;
 import io.github.wadiobao.sqloptz.rule.guard.TableColumnAllowlistRule;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -34,18 +32,17 @@ class SecurityInvariantsPropertyTest {
     void blockedOrWarnedStatementsNeverLeakSecretLiteralsAcrossRandomInputs() {
         Random rnd = new Random(0x5AFE50L);
         List<io.github.wadiobao.sqloptz.api.SqlRule> rules = new ArrayList<>(RulePresets.allRecommended());
-        rules.add(LedgerAppendOnlyRule.of("ledger_entries"));
-        rules.add(PiiColumnAccessRule.advisory());
+        rules.add(TableColumnAllowlistRule.builder().allowTable("users", "id", "email", "note").build());
 
         RuleEngine engine = new RuleEngine(
-                new SqlParser(ParserConfig.defaults()),
+                CachingSqlParser.create(ParserConfig.defaults()),
                 new RuleRegistry(rules),
                 new ModeResolver(Mode.ENFORCE, Map.of()),
                 Clock.systemUTC(),
                 false);
 
         String[] templates = {
-                "DELETE FROM ledger_entries WHERE memo = '%s'",
+                "DELETE FROM users WHERE memo = '%s' OR 1 = 1",
                 "UPDATE users SET bio = '%s' WHERE 1 = 1",
                 "SELECT ssn FROM users WHERE email LIKE '%%%s'",
                 "SELECT * FROM users WHERE note = '%s' ORDER BY id LIMIT 10 OFFSET 5000",
@@ -73,7 +70,7 @@ class SecurityInvariantsPropertyTest {
     void malformedRandomInputsAlwaysFailClosedWhenGuardEnforces() {
         Random rnd = new Random(0xBAD50L);
         RuleEngine engine = new RuleEngine(
-                new SqlParser(ParserConfig.defaults()),
+                CachingSqlParser.create(ParserConfig.defaults()),
                 new RuleRegistry(RulePresets.readOnly(true)),
                 new ModeResolver(Mode.ENFORCE, Map.of()),
                 Clock.systemUTC(),

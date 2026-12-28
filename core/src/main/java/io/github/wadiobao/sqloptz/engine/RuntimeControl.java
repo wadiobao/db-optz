@@ -98,6 +98,11 @@ public final class RuntimeControl {
         modeOverrides.clear();
     }
 
+    /** Returns {@code true} if any per-rule runtime override is currently active. */
+    public boolean hasOverrides() {
+        return !modeOverrides.isEmpty();
+    }
+
     /**
      * Zero-allocation lookup of a runtime override by already-normalised uppercase rule ID.
      *
@@ -128,10 +133,21 @@ public final class RuntimeControl {
         if (modeOverrides.isEmpty()) {
             return baseResolver.modeOf(rule);
         }
-        Mode override = modeOverrides.get(rule.id());
-        if (override == null) {
-            override = modeOverrides.get(rule.id().toUpperCase(Locale.ROOT));
+        String id = rule.id();
+        Mode override = modeOverrides.get(id);
+        if (override == null && hasLowerAscii(id)) {
+            override = modeOverrides.get(id.toUpperCase(Locale.ROOT));
         }
         return override != null ? override : baseResolver.modeOf(rule);
+    }
+
+    private static boolean hasLowerAscii(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 'a' && c <= 'z') {
+                return true;
+            }
+        }
+        return false;
     }
 }

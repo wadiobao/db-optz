@@ -3,7 +3,7 @@ package io.github.wadiobao.sqloptz.engine;
 import io.github.wadiobao.sqloptz.api.*;
 import io.github.wadiobao.sqloptz.api.SqlGuardViolationException.Reason;
 import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -40,7 +40,7 @@ public final class RuleEngine {
     private static final String ENGINE = "engine";
     private static final int MAX_REASON_LENGTH = 120;
 
-    private final SqlParser parser;
+    private final SqlStatementParser parser;
     private final RuleRegistry registry;
     private final ModeResolver modes;
     private final Clock clock;
@@ -49,13 +49,13 @@ public final class RuleEngine {
     private final EvaluationMetrics evaluationMetrics;
 
     /** Creates an engine without database schema metadata. */
-    public RuleEngine(SqlParser parser, RuleRegistry registry, ModeResolver modes, Clock clock, boolean dryRun) {
+    public RuleEngine(SqlStatementParser parser, RuleRegistry registry, ModeResolver modes, Clock clock, boolean dryRun) {
         this(parser, registry, modes, clock, dryRun, SchemaMetadata.EMPTY, EvaluationMetrics.NOOP);
     }
 
     /** Creates an engine with optional database schema metadata for metadata-aware rules. */
     public RuleEngine(
-            SqlParser parser,
+            SqlStatementParser parser,
             RuleRegistry registry,
             ModeResolver modes,
             Clock clock,
@@ -66,7 +66,7 @@ public final class RuleEngine {
 
     /** Creates an engine with optional schema metadata and evaluation metrics callback. */
     public RuleEngine(
-            SqlParser parser,
+            SqlStatementParser parser,
             RuleRegistry registry,
             ModeResolver modes,
             Clock clock,
@@ -89,7 +89,7 @@ public final class RuleEngine {
      * @since 0.2.0
      */
     public RuleEngine(
-            SqlParser parser,
+            SqlStatementParser parser,
             RuleRegistry registry,
             ModeResolver modes,
             Clock clock,
@@ -145,23 +145,34 @@ public final class RuleEngine {
             if (staticOverride != null) {
                 return staticOverride;
             }
-            String upper = ruleId.toUpperCase(java.util.Locale.ROOT);
-            Mode runtimeUpper = runtimeControl.overrideFor(upper);
-            if (runtimeUpper != null) {
-                return runtimeUpper;
+            if (!isAsciiUpper(ruleId)) {
+                String upper = ruleId.toUpperCase(java.util.Locale.ROOT);
+                Mode runtimeUpper = runtimeControl.overrideFor(upper);
+                if (runtimeUpper != null) {
+                    return runtimeUpper;
+                }
+                Mode staticUpper = configured.get(upper);
+                if (staticUpper != null) {
+                    return staticUpper;
+                }
             }
-            Mode staticUpper = configured.get(upper);
-            if (staticUpper != null) {
-                return staticUpper;
-            }
-        } else {
-            String upper = ruleId.toUpperCase(java.util.Locale.ROOT);
-            Mode runtimeUpper = runtimeControl.overrideFor(upper);
+        } else if (runtimeControl.hasOverrides() && !isAsciiUpper(ruleId)) {
+            Mode runtimeUpper = runtimeControl.overrideFor(ruleId.toUpperCase(java.util.Locale.ROOT));
             if (runtimeUpper != null) {
                 return runtimeUpper;
             }
         }
         return fallback;
+    }
+
+    private static boolean isAsciiUpper(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 'a' && c <= 'z') {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Analyses a SQL text without bound parameter hints. */
@@ -189,17 +200,16 @@ public final class RuleEngine {
         }
 
         ParamHints hints = paramHints == null ? ParamHints.EMPTY : paramHints;
-        List<Finding> findings = new ArrayList<>();
         Outcome outcome;
         try {
             SqlStatementInfo info = parser.parse(sql);
             String id = info.fingerprint() != null
                     ? info.fingerprint()
                     : Fingerprints.hash(sql == null ? "" : sql);
-            outcome = doEvaluate(info, id, hints, bypass, findings);
+            outcome = doEvaluate(info, id, hints, bypass);
         } catch (RuntimeException e) {
             String id = Fingerprints.hash(sql == null ? "" : sql);
-            outcome = failure(findings, id, "internal error while analysing the statement");
+            outcome = failure(new ArrayList<>(2), id, "internal error while analysing the statement");
         }
         safeRecordEvaluation(outcome.allowed());
         return outcome;
@@ -209,18 +219,22 @@ public final class RuleEngine {
             SqlStatementInfo info,
             String id,
             ParamHints paramHints,
-            SqlOptzBypass.Scope bypass,
-            List<Finding> findings) {
+            SqlOptzBypass.Scope bypass) {
 
         if (!analysable(info)) {
             safeRecordParseFailure(info.parsed() ? ParseStatus.FAILED : info.status());
-            return unanalysable(info, id, bypass, findings);
+            return unanalysable(info, id, bypass, new ArrayList<>(2));
         }
 
+        // Lazily allocated so clean queries (99%+ of traffic) allocate zero ArrayList instances.
+        List<Finding> findings = null;
         RuleContext context = new RuleContext(info, id, schemaMetadata, paramHints);
         for (SqlRule rule : registry.rules()) {
             if (bypass != null && bypass.suppresses(rule.id())) {
                 safeRecordBypass("rule");
+                if (findings == null) {
+                    findings = new ArrayList<>(4);
+                }
                 findings.add(bypassNotice(id, rule.id(), bypass.reason()));
                 continue;
             }
@@ -233,6 +247,9 @@ public final class RuleEngine {
             try {
                 result = Objects.requireNonNull(rule.detect(context), "rule returned null");
             } catch (RuntimeException e) {
+                if (findings == null) {
+                    findings = new ArrayList<>(4);
+                }
                 if (mode == Mode.ENFORCE && rule.category() == RuleCategory.GUARD) {
                     findings.add(finding(rule.id(), Severity.ERROR, mode, id, "rule failed while analysing", null));
                     return blocked(findings, rule.id(), Reason.ANALYSIS_ERROR, id,
@@ -243,6 +260,9 @@ public final class RuleEngine {
             }
 
             if (result instanceof RuleResult.Detected detected) {
+                if (findings == null) {
+                    findings = new ArrayList<>(4);
+                }
                 String suggestion = mode == Mode.OBSERVE ? null : detected.suggestion();
                 findings.add(finding(rule.id(), detected.severity(), mode, id, detected.message(), suggestion));
 
@@ -256,7 +276,7 @@ public final class RuleEngine {
                 }
             }
         }
-        return new Outcome(findings, null);
+        return new Outcome(findings == null ? List.of() : findings, null);
     }
 
     private static boolean analysable(SqlStatementInfo info) {

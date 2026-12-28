@@ -76,16 +76,67 @@ predicate (`WHERE 1 = 1`, `WHERE true`, `WHERE id = 1 OR 1 = 1`), including writ
 | `OBSERVE` / `SUGGEST` | Emits `ERROR` finding; statement runs |
 | `ENFORCE` | Throws `SqlGuardViolationException` (`SO001`) |
 
-### `GUARD_LEDGER_APPEND_ONLY` (`order = 40`)
+### `GUARD_LEDGER_APPEND_ONLY` (`order = 40`, module `sql-optz-pack-fintech`)
 
-Enforces append-only immutability on configured financial ledger tables (e.g. `ledger_entries`).
-Allows `SELECT` and `INSERT`, while blocking `UPDATE`, `DELETE`, `TRUNCATE`, `MERGE`, `DROP`, and
-`ALTER` targeting ledger tables—including writes nested inside `WITH` CTEs.
+Enforces append-only immutability on configured financial ledger tables (e.g. `ledger_entries`)
+**or** any table carrying the PostgreSQL semantic tag `@sqloptz:append-only` in `COMMENT ON TABLE`.
+Allows `SELECT` and plain `INSERT` / `ON CONFLICT DO NOTHING`, while blocking `UPDATE`, `DELETE`,
+`INSERT ... ON CONFLICT DO UPDATE`, `TRUNCATE`, `MERGE`, `DROP`, and `ALTER` targeting ledger
+tables—including writes nested inside `WITH` CTEs.
 
 | Mode | Behaviour |
 |---|---|
 | `OBSERVE` / `SUGGEST` | Emits `ERROR` finding; statement runs |
 | `ENFORCE` | Throws `SqlGuardViolationException` (`SO001`) |
+
+---
+
+## Domain Rule Packs (`sql-optz-pack-*`, *since 0.4.0*)
+
+Domain packs live in standalone modules depending solely on `sql-optz-core`, self-register via
+`java.util.ServiceLoader`, and configure uniformly under `sql-optz.packs.<id>.*`.
+
+### Multi-Tenant SaaS Pack (`sql-optz-pack-saas`, `sql-optz.packs.saas.*`)
+
+#### `GUARD_TENANT_ISOLATION` (`order = 35`, `RuleCategory.GUARD`)
+Enforces a top-level conjunctive (`AND`) equality predicate (`=` or non-negated `IN`) on
+`tenant_id` (or a per-table column overridden via `@sqloptz:tenant-scoped(org_id)`) in **every**
+`SELECT`, `UPDATE`, and `DELETE` scope—including individual CTEs, subqueries, and multi-table joins.
+- Rejects `OR` bypasses (`WHERE tenant_id = ? OR status = 'PUBLIC'`), self-comparison tautologies
+  (`WHERE tenant_id = tenant_id`), unconstrained inner CTEs/subqueries, and `LEFT JOIN` right-side
+  tables lacking isolation.
+- Propagates `INNER JOIN` equivalences (`o.tenant_id = i.tenant_id AND o.tenant_id = ?`).
+- Exempts tables listed in `exempt-tables` or tagged `@sqloptz:global`.
+- Supports `fail-closed-on-unknown-table: true` (pair with `sql-optz.metadata.warmup-tagged-tables: true`).
+
+#### `GUARD_TENANT_INSERT_REQUIRED` (`order = 36`, `RuleCategory.GUARD`)
+Blocks `INSERT` statements targeting a tenant-scoped table unless they explicitly list target
+columns (`INSERT INTO orders (tenant_id, ...) VALUES (?, ...)`) including the required tenant column.
+
+### AI / Text-to-SQL Sandbox Pack (`sql-optz-pack-ai-sandbox`, `sql-optz.packs.ai-sandbox.*`)
+
+#### `GUARD_AI_SANDBOX` (`order = 25`, `RuleCategory.GUARD`)
+Fail-closed execution sandbox for LLM-generated or untrusted BI queries:
+- Requires a single pure read-only `SELECT` (blocks writes, DDL, session/tx commands, row locks
+  `FOR UPDATE`/`FOR SHARE`, and non-pure functions like `pg_sleep`, `pg_read_file`, `dblink`).
+- Blocks queries against system catalogs (`pg_catalog.*`, `information_schema.*`, `pg_*`) when
+  `forbid-system-catalogs: true`.
+- Enforces an explicit literal `LIMIT <= max-rows` (default `1000`, configurable via `max-rows`).
+
+#### `GUARD_COMPLEXITY_BUDGET` (`order = 26`, `RuleCategory.GUARD`)
+Protects PostgreSQL from resource-exhausting queries by enforcing:
+- `max-joins` (default `4`), `max-subquery-depth` (default `2`), `max-ctes` (default `3`)
+- `forbid-cartesian-join` (default `true` — blocks `CROSS JOIN`, comma-joins `FROM a, b`, and joins without `ON`/`USING`)
+- `forbid-recursive-cte` (default `true` — blocks `WITH RECURSIVE` infinite-loop DoS)
+
+### PostgreSQL Semantic Tags (`COMMENT ON TABLE / COLUMN`)
+
+| Tag | Target | Used By |
+|---|---|---|
+| `@sqloptz:append-only` | Table | `GUARD_LEDGER_APPEND_ONLY` (`sql-optz-pack-fintech`) |
+| `@sqloptz:pii` | Column | `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (`sql-optz-pack-fintech`) |
+| `@sqloptz:tenant-scoped` / `@sqloptz:tenant-scoped(<col>)` | Table | `GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED` (`sql-optz-pack-saas`) |
+| `@sqloptz:global` | Table | Exempts shared lookup tables from `GUARD_TENANT_ISOLATION` |
 
 ---
 
@@ -146,13 +197,14 @@ Flags `IN (?, ?, ...)` lists exceeding `100` items (configurable via `sql-optz.l
 recommending PostgreSQL array binding (`= ANY(?)`) to improve planning and avoid statement cache
 fragmentation.
 
-### `LINT_PII_COLUMN_ACCESS` / `GUARD_PII_COLUMN_ACCESS` (`order = 140` / `45`)
+### `LINT_PII_COLUMN_ACCESS` / `GUARD_PII_COLUMN_ACCESS` (`order = 140` / `45`, module `sql-optz-pack-fintech`)
 
 Detects access to sensitive PII / financial columns (`ssn`, `national_id`, `cccd`, `tax_id`,
-`card_number`, `pan`, `cvv`, `bank_account`, `iban`, `password_hash`, `*_secret`, `*_token`, or
-custom wildcard patterns). When `SchemaMetadata` is present, also flags `SELECT *` on any table
-containing a PII column. Defaults to advisory `LINT` (`WARN`); can be configured in strict
-blocking `GUARD` mode via `PiiColumnAccessRule.strict(...)` or `sql-optz.fintech.pii-blocking=true`.
+`card_number`, `pan`, `cvv`, `bank_account`, `iban`, `password_hash`, `*_secret`, `*_token`,
+custom wildcard patterns, or columns annotated with `@sqloptz:pii` in `COMMENT ON COLUMN`). When
+`SchemaMetadata` is present, also flags `SELECT *` on any table containing a matching or
+`@sqloptz:pii`-tagged column. Defaults to advisory `LINT` (`WARN`); can be configured in strict
+blocking `GUARD` mode via `PiiColumnAccessRule.strict(...)` or `sql-optz.packs.fintech.pii-blocking=true`.
 
 ---
 

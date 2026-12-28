@@ -39,7 +39,11 @@
   <modules>
     <module>testkit</module>
     <module>core</module>
+    <module>micrometer</module>
     <module>jdbc-proxy</module>
+    <module>packs/fintech</module>
+    <module>packs/saas</module>
+    <module>packs/ai-sandbox</module>
     <module>spring-boot-starter</module>
     <module>junit</module>
   </modules>
@@ -71,7 +75,27 @@
       </dependency>
       <dependency>
         <groupId>${project.groupId}</groupId>
+        <artifactId>sql-optz-micrometer</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
         <artifactId>sql-optz-jdbc-proxy</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
+        <artifactId>sql-optz-pack-fintech</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
+        <artifactId>sql-optz-pack-saas</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
+        <artifactId>sql-optz-pack-ai-sandbox</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

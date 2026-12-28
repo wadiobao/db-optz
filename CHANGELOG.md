@@ -5,7 +5,31 @@ All notable changes to `sql-optz` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] / [0.3.0]
+## [Unreleased] / [0.4.0]
+
+### Added
+- **Architectural Independence & Pure-JDK SPIs (`core`, `jdbc-proxy`, `spring-boot-starter`)**:
+  - Sealed Public API boundaries so no third-party types (`JSqlParser`, `Caffeine`, `Micrometer`, `Spring`, `PostgreSQL`) or `internal.*` packages leak across public signatures — enforced automatically in CI by `PublicApiBoundaryTest` and `JdbcProxyBoundaryTest`.
+  - Added Cache SPI (`SqlOptzCache`, `SqlOptzCacheFactory`, `CacheStatsSnapshot`) with `CaffeineSqlOptzCache` as the single internal Caffeine adapter.
+  - Added Parser Port & Backend SPI (`api.parse.ParserConfig`, `SqlStatementParser`, `SqlParserBackend`, `CachingSqlParser` with `ServiceLoader` discovery + `JSqlParserBackend`), enabling future `libpg_query` (JNI/FFM) backends without modifying `RuleEngine` or rules.
+  - Extracted `MicrometerSqlOptzMetrics` out of `sql-optz-core` into standalone module `sql-optz-micrometer` (`core` now has only 3 runtime dependencies: `jsqlparser`, `caffeine`, `slf4j-api`).
+- **AST Scope/Complexity Enrichment & PostgreSQL Semantic Tagging (`core`, `jdbc-proxy`)**:
+  - Added single-pass `QueryScopeInfo` (per-query-block tables, conjunctive `AND` equality/filter predicates, `INNER JOIN` propagation, self-comparison tautology rejection, explicit `INSERT` target columns) and `QueryComplexity` (`maxLimit`, `hasParameterizedLimit`, `joinCount`, `hasCartesianJoin`, `maxSubqueryDepth`, `cteCount`, `hasRecursiveCte`, `hasRowLock`, `hasNowaitOrSkipLocked`) to `StatementInfo`.
+  - Added linear ReDoS-free `SemanticTagParser` (`@sqloptz:<tag>` / `@sqloptz:<tag>(<arg>)`) and semantic tag maps on `TableMetadata` and `ColumnMetadata`.
+  - Extended `JdbcMetadataExtractor` to read `pg_catalog.obj_description` and `pg_catalog.col_description` with zero extra catalog round-trips, plus `warmUpTaggedTables()` (`sql-optz.metadata.warmup-tagged-tables=true`) to eliminate cold-start fail-open races for tag-driven security guards.
+- **Pluggable Domain Rule Pack SPI & Wave 1 Packs (`packs/*`, `spring-boot-starter`)**:
+  - Added `RulePack`, `RulePackConfig`, and `RulePackLoader` (`ServiceLoader`) plus unified `sql-optz.packs.<id>.*` auto-discovery in `SqlOptzAutoConfiguration` (with automatic backward-compatible bridge for legacy `sql-optz.fintech.*` properties) and unconditional SIEM forwarding for `AUDIT_*` rules in `AuditLogListener`.
+  - **`sql-optz-pack-fintech`**: extracted `LedgerAppendOnlyRule` (now supporting `@sqloptz:append-only`) and `PiiColumnAccessRule` (now supporting `@sqloptz:pii`) into a dedicated pack module.
+  - **`sql-optz-pack-saas`**: new Multi-Tenant SaaS isolation pack (`GUARD_TENANT_ISOLATION` across every CTE/subquery/join scope with `@sqloptz:tenant-scoped` / `@sqloptz:global`, and `GUARD_TENANT_INSERT_REQUIRED`).
+  - **`sql-optz-pack-ai-sandbox`**: new AI / Text-to-SQL Sandbox pack (`GUARD_AI_SANDBOX` strict read-only + mandatory bounded `LIMIT` + system-catalog blocking, and `GUARD_COMPLEXITY_BUDGET` capping JOINs, subquery depth, CTEs, Cartesian joins, and `WITH RECURSIVE`).
+
+### Changed / Migration Notes
+- `LedgerAppendOnlyRule` and `PiiColumnAccessRule` moved from `sql-optz-core` to `io.github.wadiobao:sql-optz-pack-fintech` (package names preserved; add `sql-optz-pack-fintech` if using Fintech rules).
+- `MicrometerSqlOptzMetrics` moved from `sql-optz-core` to `io.github.wadiobao:sql-optz-micrometer` (automatically pulled by `sql-optz-spring-boot-starter`; plain Java users add `sql-optz-micrometer` directly).
+- `SqlParser.cacheStats()` and `JdbcMetadataExtractor.cacheStats()` now return `CacheStatsSnapshot` instead of Caffeine's `CacheStats` (same method names: `hitCount()`, `missCount()`, `loadCount()`, `evictionCount()`, `hitRate()`).
+- Prefer `io.github.wadiobao.sqloptz.api.parse.ParserConfig`, `SqlStatementParser`, and `CachingSqlParser` over `internal.parse.ParserConfig` (deprecated) and `internal.parse.SqlParser`.
+
+## [0.3.0]
 
 ### Added
 - **JDBC-Exclusive Runtime Intelligence (`core` & `jdbc-proxy`)**:

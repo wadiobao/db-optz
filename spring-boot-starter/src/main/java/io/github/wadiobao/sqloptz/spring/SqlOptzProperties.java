@@ -4,7 +4,7 @@ import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.TransactionMonitorConfig;
 import io.github.wadiobao.sqloptz.api.explain.ExplainConfig;
-import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
+import io.github.wadiobao.sqloptz.api.parse.ParserConfig;
 import io.github.wadiobao.sqloptz.jdbc.metadata.JdbcMetadataExtractor;
 import io.github.wadiobao.sqloptz.rule.lint.LargeInListRule;
 import io.github.wadiobao.sqloptz.rule.lint.LargeOffsetRule;
@@ -12,6 +12,7 @@ import io.github.wadiobao.sqloptz.rule.lint.UnboundedSelectRule;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -57,8 +58,15 @@ public class SqlOptzProperties {
     /** Asynchronous EXPLAIN (FORMAT JSON) settings. */
     private Explain explain = new Explain();
 
-    /** Fintech / banking rule pack settings. */
+    /** Fintech / banking rule pack settings (legacy namespace; prefer {@code sql-optz.packs.fintech.*}). */
     private Fintech fintech = new Fintech();
+
+    /**
+     * Unified configuration map for pluggable {@link io.github.wadiobao.sqloptz.api.pack.RulePack}
+     * modules keyed by pack ID (for example {@code sql-optz.packs.saas.*},
+     * {@code sql-optz.packs.ai-sandbox.*}, {@code sql-optz.packs.fintech.*}).
+     */
+    private Map<String, Map<String, Object>> packs = new LinkedHashMap<>();
 
     /** Structured JSON audit log settings. */
     private Audit audit = new Audit();
@@ -171,6 +179,14 @@ public class SqlOptzProperties {
         this.fintech = fintech;
     }
 
+    public Map<String, Map<String, Object>> getPacks() {
+        return packs;
+    }
+
+    public void setPacks(Map<String, Map<String, Object>> packs) {
+        this.packs = packs;
+    }
+
     public Audit getAudit() {
         return audit;
     }
@@ -258,6 +274,13 @@ public class SqlOptzProperties {
         /** Maximum number of tables cached in memory. */
         private long maxCacheSize = JdbcMetadataExtractor.DEFAULT_MAX_CACHE_SIZE;
 
+        /**
+         * When {@code true}, runs a single startup query against {@code pg_catalog.pg_description}
+         * to pre-load all {@code @sqloptz:*}-tagged tables into the metadata cache before serving
+         * traffic, preventing cold-start fail-open gaps for tag-driven security guards.
+         */
+        private boolean warmupTaggedTables = false;
+
         public boolean isEnabled() {
             return enabled;
         }
@@ -280,6 +303,14 @@ public class SqlOptzProperties {
 
         public void setMaxCacheSize(long maxCacheSize) {
             this.maxCacheSize = maxCacheSize;
+        }
+
+        public boolean isWarmupTaggedTables() {
+            return warmupTaggedTables;
+        }
+
+        public void setWarmupTaggedTables(boolean warmupTaggedTables) {
+            this.warmupTaggedTables = warmupTaggedTables;
         }
     }
 

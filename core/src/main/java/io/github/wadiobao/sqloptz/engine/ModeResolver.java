@@ -58,11 +58,18 @@ public final class ModeResolver {
         if (overrides.isEmpty()) {
             return defaultMode;
         }
-        Mode m = overrides.get(rule.id());
+        String id = rule.id();
+        Mode m = overrides.get(id);
         if (m != null) {
             return m;
         }
-        return overrides.getOrDefault(rule.id().toUpperCase(Locale.ROOT), defaultMode);
+        for (int i = 0; i < id.length(); i++) {
+            char c = id.charAt(i);
+            if (c >= 'a' && c <= 'z') {
+                return overrides.getOrDefault(id.toUpperCase(Locale.ROOT), defaultMode);
+            }
+        }
+        return defaultMode;
     }
 
     /**

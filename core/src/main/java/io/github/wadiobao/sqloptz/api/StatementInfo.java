@@ -33,6 +33,8 @@ import java.util.Set;
  * @param hasAggregateOrGroupBy  {@code true} if a {@code SELECT} uses aggregate functions or {@code GROUP BY}
  * @param maxInListSize          largest {@code IN (...)} expression list size found (0 if none)
  * @param orderByColumns         outermost {@code ORDER BY} expressions (column + direction)
+ * @param scopes                 per-query-block structural scopes (CTE, subquery, outer block)
+ * @param complexity             compact complexity and row-locking metrics
  * @since 0.1.0
  */
 public record StatementInfo(
@@ -54,7 +56,9 @@ public record StatementInfo(
         Set<ColumnComparisonRef> columnComparisons,
         boolean hasAggregateOrGroupBy,
         int maxInListSize,
-        List<String> orderByColumns) {
+        List<String> orderByColumns,
+        List<QueryScopeInfo> scopes,
+        QueryComplexity complexity) {
 
     public StatementInfo {
         Objects.requireNonNull(kind, "kind");
@@ -68,6 +72,35 @@ public record StatementInfo(
         filterColumns = filterColumns == null ? Set.of() : Set.copyOf(filterColumns);
         columnComparisons = columnComparisons == null ? Set.of() : Set.copyOf(columnComparisons);
         orderByColumns = orderByColumns == null ? List.of() : List.copyOf(orderByColumns);
+        scopes = scopes == null ? List.of() : List.copyOf(scopes);
+        complexity = complexity == null ? QueryComplexity.EMPTY : complexity;
+    }
+
+    /** Backward-compatible 19-arg constructor (v0.3.0). */
+    public StatementInfo(
+            StatementKind kind,
+            Set<String> tables,
+            Set<String> modifiedTables,
+            Set<ColumnRef> columns,
+            Set<FunctionOnColumnRef> functionsOnColumns,
+            boolean hasWhere,
+            boolean hasLimit,
+            boolean selectsAllColumns,
+            boolean hasLeadingWildcardLike,
+            Set<Integer> likeParamIndexes,
+            boolean hasUnsafeWrite,
+            Long maxOffset,
+            Set<Integer> offsetParamIndexes,
+            Effects effects,
+            Set<ColumnRef> filterColumns,
+            Set<ColumnComparisonRef> columnComparisons,
+            boolean hasAggregateOrGroupBy,
+            int maxInListSize,
+            List<String> orderByColumns) {
+        this(kind, tables, modifiedTables, columns, functionsOnColumns, hasWhere, hasLimit,
+                selectsAllColumns, hasLeadingWildcardLike, likeParamIndexes, hasUnsafeWrite,
+                maxOffset, offsetParamIndexes, effects, filterColumns, columnComparisons,
+                hasAggregateOrGroupBy, maxInListSize, orderByColumns, List.of(), QueryComplexity.EMPTY);
     }
 
     /** Backward-compatible 14-arg constructor (v0.1.0 / v0.2.0). */

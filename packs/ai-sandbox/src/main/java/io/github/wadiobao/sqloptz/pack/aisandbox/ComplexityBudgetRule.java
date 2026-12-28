@@ -1,0 +1,98 @@
+package io.github.wadiobao.sqloptz.pack.aisandbox;
+
+import io.github.wadiobao.sqloptz.api.QueryComplexity;
+import io.github.wadiobao.sqloptz.api.RuleCategory;
+import io.github.wadiobao.sqloptz.api.RuleContext;
+import io.github.wadiobao.sqloptz.api.RuleResult;
+import io.github.wadiobao.sqloptz.api.SqlRule;
+import io.github.wadiobao.sqloptz.api.StatementInfo;
+
+/**
+ * Enforces structural query complexity budgets to protect PostgreSQL from resource-exhausting
+ * LLM-generated or ad-hoc BI SQL (excessive JOINs, Cartesian products, deep subquery nesting,
+ * unbounded CTE proliferation, and infinite {@code WITH RECURSIVE} loops).
+ *
+ * @since 0.4.0
+ */
+public final class ComplexityBudgetRule implements SqlRule {
+
+    public static final int DEFAULT_MAX_JOINS = 4;
+    public static final int DEFAULT_MAX_SUBQUERY_DEPTH = 2;
+    public static final int DEFAULT_MAX_CTES = 3;
+
+    private final int maxJoins;
+    private final int maxSubqueryDepth;
+    private final int maxCtes;
+    private final boolean forbidCartesianJoin;
+    private final boolean forbidRecursiveCte;
+
+    public ComplexityBudgetRule(
+            int maxJoins,
+            int maxSubqueryDepth,
+            int maxCtes,
+            boolean forbidCartesianJoin,
+            boolean forbidRecursiveCte) {
+        if (maxJoins < 0 || maxSubqueryDepth < 0 || maxCtes < 0) {
+            throw new IllegalArgumentException("complexity limits must be non-negative");
+        }
+        this.maxJoins = maxJoins;
+        this.maxSubqueryDepth = maxSubqueryDepth;
+        this.maxCtes = maxCtes;
+        this.forbidCartesianJoin = forbidCartesianJoin;
+        this.forbidRecursiveCte = forbidRecursiveCte;
+    }
+
+    public static ComplexityBudgetRule defaults() {
+        return new ComplexityBudgetRule(
+                DEFAULT_MAX_JOINS, DEFAULT_MAX_SUBQUERY_DEPTH, DEFAULT_MAX_CTES, true, true);
+    }
+
+    @Override
+    public String id() {
+        return "GUARD_COMPLEXITY_BUDGET";
+    }
+
+    @Override
+    public RuleCategory category() {
+        return RuleCategory.GUARD;
+    }
+
+    @Override
+    public int order() {
+        return 26;
+    }
+
+    @Override
+    public RuleResult detect(RuleContext context) {
+        for (StatementInfo stmt : context.info().statements()) {
+            QueryComplexity c = stmt.complexity();
+            if (forbidRecursiveCte && c.hasRecursiveCte()) {
+                return RuleResult.block(
+                        "WITH RECURSIVE CTE is forbidden by query complexity budget",
+                        "Rewrite without recursion or query a pre-computed materialised view");
+            }
+            if (forbidCartesianJoin && c.hasCartesianJoin()) {
+                return RuleResult.block(
+                        "Cartesian join (CROSS JOIN, comma join, or JOIN without ON/USING) is forbidden",
+                        "Specify explicit JOIN ... ON join keys between tables");
+            }
+            if (c.joinCount() > maxJoins) {
+                return RuleResult.block(
+                        "query uses " + c.joinCount() + " JOIN(s), exceeding complexity budget of " + maxJoins,
+                        "Simplify the query or query a denormalised reporting view");
+            }
+            if (c.maxSubqueryDepth() > maxSubqueryDepth) {
+                return RuleResult.block(
+                        "subquery nesting depth " + c.maxSubqueryDepth()
+                                + " exceeds complexity budget of " + maxSubqueryDepth,
+                        "Flatten nested subqueries into direct joins or shallow CTEs");
+            }
+            if (c.cteCount() > maxCtes) {
+                return RuleResult.block(
+                        "query defines " + c.cteCount() + " CTE(s), exceeding complexity budget of " + maxCtes,
+                        "Reduce the number of WITH CTEs to at most " + maxCtes);
+            }
+        }
+        return RuleResult.pass();
+    }
+}

@@ -10,13 +10,9 @@ import java.util.stream.Collectors;
 /**
  * Limits and settings for {@link SqlParser}.
  *
- * @param maxSqlLength          longest text that is parsed; longer texts are rejected
- * @param parseTimeout          total time allowed to parse one text
- * @param cacheMaxWeight        cache size, measured in characters of cached SQL text
- * @param cacheExpireAfterAccess how long an unused cache entry is kept
- * @param pureFunctions         names of functions known not to modify data (case-insensitive);
- *                              any other function makes a statement "possibly modifying"
+ * @deprecated Use {@link io.github.wadiobao.sqloptz.api.parse.ParserConfig} instead.
  */
+@Deprecated(since = "0.4.0", forRemoval = true)
 public record ParserConfig(
         int maxSqlLength,
         Duration parseTimeout,
@@ -69,5 +65,11 @@ public record ParserConfig(
         Set<String> merged = new HashSet<>(pureFunctions);
         merged.addAll(extra);
         return new ParserConfig(maxSqlLength, parseTimeout, cacheMaxWeight, cacheExpireAfterAccess, merged);
+    }
+
+    /** Converts this legacy record into the public {@link io.github.wadiobao.sqloptz.api.parse.ParserConfig}. */
+    public io.github.wadiobao.sqloptz.api.parse.ParserConfig toApiConfig() {
+        return new io.github.wadiobao.sqloptz.api.parse.ParserConfig(
+                maxSqlLength, parseTimeout, cacheMaxWeight, cacheExpireAfterAccess, pureFunctions);
     }
 }

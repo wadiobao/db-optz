@@ -6,8 +6,9 @@ import io.github.wadiobao.sqloptz.api.Finding;
 import io.github.wadiobao.sqloptz.api.Mode;
 import io.github.wadiobao.sqloptz.api.Severity;
 import io.github.wadiobao.sqloptz.api.explain.ExplainMetrics.Result;
-import io.github.wadiobao.sqloptz.internal.parse.ParserConfig;
-import io.github.wadiobao.sqloptz.internal.parse.SqlParser;
+import io.github.wadiobao.sqloptz.api.parse.ParserConfig;
+import io.github.wadiobao.sqloptz.api.parse.SqlStatementParser;
+import io.github.wadiobao.sqloptz.engine.CachingSqlParser;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
@@ -31,7 +32,7 @@ class MicrometerSqlOptzMetricsTest {
         metrics.record(Result.SEQ_SCAN);
         metrics.record(Result.DROPPED_DEDUPE);
 
-        SqlParser parser = new SqlParser(ParserConfig.defaults());
+        SqlStatementParser parser = CachingSqlParser.create(ParserConfig.defaults());
         metrics.bindParserCache(parser);
         parser.parse("SELECT 1");
         parser.parse("SELECT 1"); // cache hit

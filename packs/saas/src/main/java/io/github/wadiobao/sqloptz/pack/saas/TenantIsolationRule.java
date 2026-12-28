@@ -1,0 +1,341 @@
+package io.github.wadiobao.sqloptz.pack.saas;
+
+import io.github.wadiobao.sqloptz.api.ColumnRef;
+import io.github.wadiobao.sqloptz.api.QueryScopeInfo;
+import io.github.wadiobao.sqloptz.api.RuleCategory;
+import io.github.wadiobao.sqloptz.api.RuleContext;
+import io.github.wadiobao.sqloptz.api.RuleResult;
+import io.github.wadiobao.sqloptz.api.SqlRule;
+import io.github.wadiobao.sqloptz.api.StatementInfo;
+import io.github.wadiobao.sqloptz.api.StatementKind;
+import io.github.wadiobao.sqloptz.api.metadata.SchemaMetadata;
+import io.github.wadiobao.sqloptz.api.metadata.TableMetadata;
+import io.github.wadiobao.sqloptz.rule.guard.TableColumnAllowlistRule;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * Enforces fail-closed multi-tenant data isolation by requiring a top-level conjunctive
+ * ({@code AND}) equality predicate against a bound literal or parameter on {@code tenant_id}
+ * (or a table-specific column annotated via {@code @sqloptz:tenant-scoped(col)}) for **every
+ * individual lexical table occurrence** across every {@code SELECT}, {@code UPDATE}, {@code DELETE},
+ * and {@code TABLE} scope—including CTEs, subqueries, self-joins, and cross-schema joins.
+ *
+ * <p>Also blocks destructive non-scoped statements targeting tenant tables ({@code TRUNCATE},
+ * {@code MERGE}, {@code DROP}, {@code ALTER}, {@code INSERT ... ON CONFLICT DO UPDATE}).
+ *
+ * @since 0.4.0
+ */
+public final class TenantIsolationRule implements SqlRule {
+
+    /** Semantic table tag marking a table as tenant-scoped (optionally overriding the column name). */
+    public static final String TAG_TENANT_SCOPED = "tenant-scoped";
+
+    /** Semantic table tag exempting a global/shared lookup table when enforceAllTables is enabled. */
+    public static final String TAG_GLOBAL = "global";
+
+    /** Default tenant discriminator column name. */
+    public static final String DEFAULT_TENANT_COLUMN = "tenant_id";
+
+    private static final int MAX_NAME_LENGTH = 40;
+
+    enum PolicyKind {
+        TENANT_SCOPED,
+        EXEMPT,
+        UNKNOWN_FAIL_CLOSED,
+        UNSCOPED
+    }
+
+    record TablePolicy(PolicyKind kind, String tenantColumn) {
+        static final TablePolicy EXEMPT = new TablePolicy(PolicyKind.EXEMPT, null);
+        static final TablePolicy UNKNOWN_FAIL_CLOSED = new TablePolicy(PolicyKind.UNKNOWN_FAIL_CLOSED, null);
+        static final TablePolicy UNSCOPED = new TablePolicy(PolicyKind.UNSCOPED, null);
+
+        static TablePolicy scoped(String column) {
+            return new TablePolicy(PolicyKind.TENANT_SCOPED, column);
+        }
+    }
+
+    private final String defaultTenantColumn;
+    private final Set<String> tenantTables;
+    private final Set<String> tenantBareTables;
+    private final Set<String> exemptTables;
+    private final Set<String> exemptBareTables;
+    private final boolean enforceAllTablesExceptExempt;
+    private final boolean failClosedOnUnknownTable;
+
+    public TenantIsolationRule(
+            String defaultTenantColumn,
+            Collection<String> tenantTables,
+            Collection<String> exemptTables,
+            boolean enforceAllTablesExceptExempt,
+            boolean failClosedOnUnknownTable) {
+        String col = defaultTenantColumn == null || defaultTenantColumn.isBlank()
+                ? DEFAULT_TENANT_COLUMN
+                : defaultTenantColumn.trim().toLowerCase(Locale.ROOT);
+        this.defaultTenantColumn = col;
+        this.tenantTables = normalizeSet(tenantTables);
+        this.tenantBareTables = bareNamesOf(this.tenantTables);
+        this.exemptTables = normalizeSet(exemptTables);
+        this.exemptBareTables = bareNamesOf(this.exemptTables);
+        this.enforceAllTablesExceptExempt = enforceAllTablesExceptExempt;
+        this.failClosedOnUnknownTable = failClosedOnUnknownTable;
+    }
+
+    @Override
+    public String id() {
+        return "GUARD_TENANT_ISOLATION";
+    }
+
+    @Override
+    public RuleCategory category() {
+        return RuleCategory.GUARD;
+    }
+
+    @Override
+    public int order() {
+        return 35;
+    }
+
+    @Override
+    public RuleResult detect(RuleContext context) {
+        SchemaMetadata schema = context.schemaMetadata();
+        for (StatementInfo statement : context.info().statements()) {
+            if (statement.effects().opaque()) {
+                for (String table : statement.tables()) {
+                    TablePolicy policy = resolvePolicy(table, schema);
+                    if (policy.kind == PolicyKind.TENANT_SCOPED || policy.kind == PolicyKind.UNKNOWN_FAIL_CLOSED) {
+                        return RuleResult.block(
+                                "opaque statement targets tenant-scoped table: " + truncate(table),
+                                "Use an explicit parameterised query with a conjunctive tenant predicate");
+                    }
+                }
+            }
+
+            Set<String> verifiedMutatedTables = null;
+            for (QueryScopeInfo scope : statement.scopes()) {
+                if (scope.kind() != StatementKind.SELECT
+                        && scope.kind() != StatementKind.UPDATE
+                        && scope.kind() != StatementKind.DELETE) {
+                    continue;
+                }
+                Map<String, String> instances = scope.tableInstances();
+                if (!instances.isEmpty()) {
+                    for (Map.Entry<String, String> entry : instances.entrySet()) {
+                        RuleResult violation = checkTableInstance(
+                                scope, entry.getKey(), entry.getValue(), schema);
+                        if (violation != null) {
+                            return violation;
+                        }
+                        if (scope.kind() == StatementKind.UPDATE || scope.kind() == StatementKind.DELETE) {
+                            if (verifiedMutatedTables == null) {
+                                verifiedMutatedTables = new HashSet<>();
+                            }
+                            verifiedMutatedTables.add(TableColumnAllowlistRule.normalizeIdentifier(entry.getValue()));
+                        }
+                    }
+                } else {
+                    for (String table : scope.tables()) {
+                        String key = TableColumnAllowlistRule.normalizeIdentifier(table);
+                        RuleResult violation = checkTableInstance(scope, key, table, schema);
+                        if (violation != null) {
+                            return violation;
+                        }
+                    }
+                }
+            }
+
+            // Block TRUNCATE, MERGE, DDL, and INSERT ... ON CONFLICT DO UPDATE on tenant-scoped tables
+            // because those mutations bypass UPDATE/DELETE WHERE scopes.
+            for (String modified : statement.modifiedTables()) {
+                String normMod = TableColumnAllowlistRule.normalizeIdentifier(modified);
+                if (verifiedMutatedTables != null && verifiedMutatedTables.contains(normMod)) {
+                    continue;
+                }
+                TablePolicy policy = resolvePolicy(modified, schema);
+                if (policy.kind == PolicyKind.TENANT_SCOPED) {
+                    return RuleResult.block(
+                            "non-scoped mutation (" + statement.kind()
+                                    + ") on tenant-scoped table '" + truncate(modified) + "' is forbidden",
+                            "Use a tenant-scoped UPDATE/DELETE with AND " + policy.tenantColumn + " = ?");
+                }
+                if (policy.kind == PolicyKind.UNKNOWN_FAIL_CLOSED) {
+                    return RuleResult.block(
+                            "table '" + truncate(modified) + "' metadata is unavailable under fail-closed tenant policy",
+                            "Pre-warm schema metadata or declare the table explicitly under sql-optz.packs.saas");
+                }
+            }
+        }
+        return RuleResult.pass();
+    }
+
+    private RuleResult checkTableInstance(
+            QueryScopeInfo scope,
+            String instanceKey,
+            String rawTable,
+            SchemaMetadata schema) {
+        TablePolicy policy = resolvePolicy(rawTable, schema);
+        if (policy.kind == PolicyKind.UNKNOWN_FAIL_CLOSED) {
+            return RuleResult.block(
+                    "table '" + truncate(rawTable) + "' metadata is unavailable under fail-closed tenant policy",
+                    "Pre-warm schema metadata or declare the table explicitly under sql-optz.packs.saas");
+        }
+        if (policy.kind != PolicyKind.TENANT_SCOPED) {
+            return null;
+        }
+        if (!hasConjunctiveTenantEquality(scope, instanceKey, policy.tenantColumn)) {
+            return RuleResult.block(
+                    "tenant-scoped table '" + truncate(rawTable)
+                            + "' queried without conjunctive " + policy.tenantColumn + " equality predicate",
+                    "Add AND " + policy.tenantColumn
+                            + " = ? inside every SELECT/UPDATE/DELETE scope (including CTEs/subqueries/self-joins)");
+        }
+        return null;
+    }
+
+    /**
+     * Resolves the tenant policy for {@code rawTable} with at most one identifier normalisation and
+     * at most one {@link SchemaMetadata#findTable} lookup. Shared with {@link TenantInsertRequiredRule}.
+     *
+     * <p>Fail-closed precedence: if a table carries BOTH {@code @sqloptz:tenant-scoped} and
+     * {@code @sqloptz:global}, {@code @sqloptz:tenant-scoped} wins.
+     */
+    TablePolicy resolvePolicy(String rawTable, SchemaMetadata schema) {
+        String norm = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
+        String bare = stripSchema(norm);
+
+        // Explicit YAML tenant-tables always take precedence over unknown metadata.
+        boolean inConfiguredTenant = tenantTables.contains(norm)
+                || tenantTables.contains(bare)
+                || (!norm.contains(".") && tenantBareTables.contains(bare));
+        boolean inConfiguredExempt = exemptTables.contains(norm)
+                || exemptTables.contains(bare)
+                || (!norm.contains(".") && exemptBareTables.contains(bare));
+
+        Optional<TableMetadata> meta = (schema != null && schema != SchemaMetadata.EMPTY)
+                ? schema.findTable(rawTable)
+                : Optional.empty();
+        if (meta.isPresent()) {
+            TableMetadata tm = meta.get();
+            // Fail-closed: @sqloptz:tenant-scoped beats @sqloptz:global if both appear in a comment.
+            if (tm.hasSemanticTag(TAG_TENANT_SCOPED)) {
+                String override = tm.semanticTagArgument(TAG_TENANT_SCOPED);
+                String col = isValidColumnIdentifier(override) ? override : defaultTenantColumn;
+                return TablePolicy.scoped(col);
+            }
+            if (tm.hasSemanticTag(TAG_GLOBAL)) {
+                return TablePolicy.EXEMPT;
+            }
+            // Check canonical schema.table against configured lists when query used unqualified name.
+            String canonical = tm.schema() + "." + tm.tableName();
+            if (tenantTables.contains(canonical)) {
+                return TablePolicy.scoped(defaultTenantColumn);
+            }
+            if (exemptTables.contains(canonical)) {
+                return TablePolicy.EXEMPT;
+            }
+        }
+
+        if (inConfiguredTenant) {
+            return TablePolicy.scoped(defaultTenantColumn);
+        }
+        if (inConfiguredExempt) {
+            return TablePolicy.EXEMPT;
+        }
+        if (enforceAllTablesExceptExempt) {
+            return TablePolicy.scoped(defaultTenantColumn);
+        }
+        if (failClosedOnUnknownTable && meta.isEmpty()) {
+            return TablePolicy.UNKNOWN_FAIL_CLOSED;
+        }
+        return TablePolicy.UNSCOPED;
+    }
+
+    private static boolean hasConjunctiveTenantEquality(
+            QueryScopeInfo scope,
+            String instanceKey,
+            String requiredCol) {
+        for (ColumnRef ref : scope.conjunctiveEqualityColumns()) {
+            if (!ref.column().equalsIgnoreCase(requiredCol)) {
+                continue;
+            }
+            String refTable = ref.table();
+            if (refTable == null) {
+                if (scope.tableInstances().size() <= 1 && scope.tables().size() == 1) {
+                    return true;
+                }
+                continue;
+            }
+            if (refTable.equals(instanceKey)) {
+                return true;
+            }
+            // Backward compatibility for synthetic QueryScopeInfo built without tableInstances
+            if (scope.tableInstances().isEmpty()) {
+                String normRef = TableColumnAllowlistRule.normalizeIdentifier(refTable);
+                if (normRef.equals(instanceKey)
+                        || (!hasExplicitSchema(normRef) && !hasExplicitSchema(instanceKey)
+                                && stripSchema(normRef).equals(stripSchema(instanceKey)))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasExplicitSchema(String normalized) {
+        return normalized.indexOf('.') >= 0;
+    }
+
+    private static boolean isValidColumnIdentifier(String arg) {
+        if (arg == null || arg.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < arg.length(); i++) {
+            char c = arg.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static Set<String> normalizeSet(Collection<String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> out = new HashSet<>();
+        for (String item : raw) {
+            if (item != null && !item.isBlank()) {
+                out.add(TableColumnAllowlistRule.normalizeIdentifier(item));
+            }
+        }
+        return Set.copyOf(out);
+    }
+
+    private static Set<String> bareNamesOf(Set<String> normalized) {
+        if (normalized.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> bare = new HashSet<>();
+        for (String name : normalized) {
+            bare.add(stripSchema(name));
+        }
+        return Set.copyOf(bare);
+    }
+
+    static String stripSchema(String normalized) {
+        int dot = normalized.lastIndexOf('.');
+        return dot >= 0 && dot < normalized.length() - 1 ? normalized.substring(dot + 1) : normalized;
+    }
+
+    static String truncate(String raw) {
+        String normalized = TableColumnAllowlistRule.normalizeIdentifier(raw);
+        return normalized.length() > MAX_NAME_LENGTH
+                ? normalized.substring(0, MAX_NAME_LENGTH) + "..."
+                : normalized;
+    }
+}

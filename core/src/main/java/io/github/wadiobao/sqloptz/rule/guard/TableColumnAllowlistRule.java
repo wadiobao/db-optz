@@ -168,6 +168,21 @@ public final class TableColumnAllowlistRule implements SqlRule {
      * SQL doubled quotes ({@code "" -> "}), and lowercases each segment.
      */
     public static String normalizeIdentifier(String identifier) {
+        // Zero-allocation fast path for already-normalised plain lowercase ASCII identifiers (99% of calls).
+        int len = identifier.length();
+        if (len > 0) {
+            boolean alreadyNormalized = true;
+            for (int i = 0; i < len; i++) {
+                char c = identifier.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.')) {
+                    alreadyNormalized = false;
+                    break;
+                }
+            }
+            if (alreadyNormalized) {
+                return identifier;
+            }
+        }
         String s = identifier.trim();
         StringBuilder out = new StringBuilder(s.length());
         StringBuilder segment = new StringBuilder();
