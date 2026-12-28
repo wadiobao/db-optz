@@ -13,9 +13,18 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import net.sf.jsqlparser.expression.DateValue;
+import net.sf.jsqlparser.expression.DoubleValue;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.JdbcParameter;
 import net.sf.jsqlparser.expression.LongValue;
+import net.sf.jsqlparser.expression.StringValue;
+import net.sf.jsqlparser.expression.TimeValue;
+import net.sf.jsqlparser.expression.TimestampValue;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
+import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ExistsExpression;
 import net.sf.jsqlparser.expression.operators.relational.InExpression;
@@ -45,6 +54,14 @@ import net.sf.jsqlparser.statement.select.SelectItem;
  *       sub ...)} into {@code NOT EXISTS (SELECT 1 FROM sub WHERE ... AND sub.rhs = outer.lhs)}
  *       <em>only</em> when both {@code lhs} and {@code rhs} are proven {@code NOT NULL} in
  *       {@link SchemaMetadata}, preserving SQL three-valued {@code NULL} semantics.</li>
+ *   <li><b>{@value #REWRITE_OR_CHAIN_TO_IN}:</b> Collapses {@code col = v1 OR col = v2 ...}
+ *       chains on the exact same column against non-null constants or {@code ?} placeholders into
+ *       {@code col IN (v1, v2, ...)} (100% three-valued {@code NULL} equivalent).</li>
+ *   <li><b>{@value #REWRITE_REDUNDANT_SUBQUERY_ORDER_BY}:</b> Removes redundant {@code ORDER BY}
+ *       clauses inside subqueries lacking {@code LIMIT}/{@code OFFSET}/{@code FETCH} and
+ *       {@code DISTINCT}/{@code DISTINCT ON}, skipping {@code FROM}/{@code JOIN} subqueries when
+ *       the outer query uses PostgreSQL order-sensitive aggregates ({@code string_agg},
+ *       {@code array_agg}, {@code json_agg}, {@code jsonb_agg}, {@code xmlagg}).</li>
  * </ul>
  *
  * <p>Always parses a fresh AST copy and returns the original SQL verbatim whenever safety cannot
@@ -56,6 +73,11 @@ public final class SafeSqlRewriter implements SqlRewriter {
 
     public static final String REWRITE_SELECT_STAR = "SELECT_STAR_EXPANSION";
     public static final String REWRITE_NOT_IN_TO_NOT_EXISTS = "NOT_IN_TO_NOT_EXISTS";
+    public static final String REWRITE_OR_CHAIN_TO_IN = "OR_CHAIN_TO_IN";
+    public static final String REWRITE_REDUNDANT_SUBQUERY_ORDER_BY = "REDUNDANT_SUBQUERY_ORDER_BY";
+
+    private static final Set<String> ORDER_SENSITIVE_AGGREGATES = Set.of(
+            "array_agg", "string_agg", "json_agg", "jsonb_agg", "xmlagg");
 
     @Override
     public RewriteResult rewrite(String originalSql, SchemaMetadata schema, RewriteOptions options) {
@@ -64,7 +86,10 @@ public final class SafeSqlRewriter implements SqlRewriter {
         if (originalSql == null || originalSql.isBlank()) {
             return RewriteResult.unchanged(originalSql, "empty sql");
         }
-        if (!options.expandSelectStar() && !options.rewriteNotInToNotExists()) {
+        if (!options.expandSelectStar()
+                && !options.rewriteNotInToNotExists()
+                && !options.collapseOrToIn()
+                && !options.stripRedundantSubqueryOrderBy()) {
             return RewriteResult.unchanged(originalSql, "no rewrites enabled");
         }
 
@@ -90,34 +115,55 @@ public final class SafeSqlRewriter implements SqlRewriter {
         if (ps.getIntoTables() != null && !ps.getIntoTables().isEmpty()) {
             return RewriteResult.unchanged(originalSql, "SELECT INTO statements are not rewritten");
         }
-        if (ps.getGroupBy() != null || ps.getHaving() != null) {
-            return RewriteResult.unchanged(originalSql, "GROUP BY / HAVING statements are skipped for safety");
-        }
-
-        Map<String, TableBinding> bindings = resolveBaseTables(ps, schema);
-        if (bindings == null) {
-            return RewriteResult.unchanged(originalSql, "could not unambiguously resolve all FROM/JOIN tables");
-        }
 
         List<String> applied = new ArrayList<>();
         String lastSkipReason = null;
 
+        boolean hasGroupByOrHaving = ps.getGroupBy() != null || ps.getHaving() != null;
+        Map<String, TableBinding> bindings = hasGroupByOrHaving ? null : resolveBaseTables(ps, schema);
+
         if (options.expandSelectStar()) {
-            String starOutcome = tryExpandSelectStar(ps, bindings);
-            if ("APPLIED".equals(starOutcome)) {
-                applied.add(REWRITE_SELECT_STAR);
-            } else if (starOutcome != null) {
-                lastSkipReason = starOutcome;
+            if (hasGroupByOrHaving) {
+                lastSkipReason = "GROUP BY / HAVING statements are skipped for safety";
+            } else if (bindings == null) {
+                lastSkipReason = "could not unambiguously resolve all FROM/JOIN tables";
+            } else {
+                String starOutcome = tryExpandSelectStar(ps, bindings);
+                if ("APPLIED".equals(starOutcome)) {
+                    applied.add(REWRITE_SELECT_STAR);
+                } else if (starOutcome != null) {
+                    lastSkipReason = starOutcome;
+                }
             }
         }
 
         if (options.rewriteNotInToNotExists() && ps.getWhere() != null) {
-            NotInOutcome notInOutcome = rewriteNotInExpression(ps.getWhere(), bindings, schema);
-            if (notInOutcome.rewritten) {
-                ps.setWhere(notInOutcome.expression);
-                applied.add(REWRITE_NOT_IN_TO_NOT_EXISTS);
-            } else if (notInOutcome.skipReason != null) {
-                lastSkipReason = notInOutcome.skipReason;
+            if (hasGroupByOrHaving) {
+                lastSkipReason = "GROUP BY / HAVING statements are skipped for safety";
+            } else if (bindings == null) {
+                lastSkipReason = "could not unambiguously resolve all FROM/JOIN tables";
+            } else {
+                NotInOutcome notInOutcome = rewriteNotInExpression(ps.getWhere(), bindings, schema);
+                if (notInOutcome.rewritten) {
+                    ps.setWhere(notInOutcome.expression);
+                    applied.add(REWRITE_NOT_IN_TO_NOT_EXISTS);
+                } else if (notInOutcome.skipReason != null) {
+                    lastSkipReason = notInOutcome.skipReason;
+                }
+            }
+        }
+
+        if (options.collapseOrToIn() && ps.getWhere() != null) {
+            OrCollapseOutcome orOutcome = collapseOrChains(ps.getWhere());
+            if (orOutcome.rewritten) {
+                ps.setWhere(orOutcome.expression);
+                applied.add(REWRITE_OR_CHAIN_TO_IN);
+            }
+        }
+
+        if (options.stripRedundantSubqueryOrderBy()) {
+            if (stripSubqueryOrderBy(ps)) {
+                applied.add(REWRITE_REDUNDANT_SUBQUERY_ORDER_BY);
             }
         }
 
@@ -125,6 +171,221 @@ public final class SafeSqlRewriter implements SqlRewriter {
             return RewriteResult.unchanged(originalSql, lastSkipReason != null ? lastSkipReason : "no applicable pattern");
         }
         return RewriteResult.applied(ps.toString(), applied);
+    }
+
+    private record OrCollapseOutcome(boolean rewritten, Expression expression) {
+    }
+
+    private static OrCollapseOutcome collapseOrChains(Expression expr) {
+        if (expr instanceof AndExpression and) {
+            OrCollapseOutcome left = collapseOrChains(and.getLeftExpression());
+            OrCollapseOutcome right = collapseOrChains(and.getRightExpression());
+            if (left.rewritten || right.rewritten) {
+                and.setLeftExpression(left.expression);
+                and.setRightExpression(right.expression);
+                return new OrCollapseOutcome(true, and);
+            }
+            return new OrCollapseOutcome(false, expr);
+        }
+        if (expr instanceof ParenthesedExpressionList<?> pel && pel.size() == 1) {
+            Expression inner = pel.get(0);
+            OrCollapseOutcome sub = collapseOrChains(inner);
+            if (sub.rewritten) {
+                return new OrCollapseOutcome(true, new ParenthesedExpressionList<>(sub.expression));
+            }
+            return new OrCollapseOutcome(false, expr);
+        }
+        if (expr instanceof OrExpression) {
+            List<Expression> branches = new ArrayList<>();
+            flattenOr(expr, branches);
+            if (branches.size() >= 2) {
+                InExpression collapsed = tryCollapseBranches(branches);
+                if (collapsed != null) {
+                    return new OrCollapseOutcome(true, collapsed);
+                }
+            }
+        }
+        return new OrCollapseOutcome(false, expr);
+    }
+
+    private static void flattenOr(Expression expr, List<Expression> out) {
+        if (expr instanceof ParenthesedExpressionList<?> pel && pel.size() == 1) {
+            flattenOr(pel.get(0), out);
+            return;
+        }
+        if (expr instanceof OrExpression or) {
+            flattenOr(or.getLeftExpression(), out);
+            flattenOr(or.getRightExpression(), out);
+            return;
+        }
+        out.add(expr);
+    }
+
+    private static InExpression tryCollapseBranches(List<Expression> branches) {
+        Column targetCol = null;
+        String targetKey = null;
+        List<Expression> rhsValues = new ArrayList<>(branches.size());
+
+        for (Expression branch : branches) {
+            if (!(branch instanceof EqualsTo eq)) {
+                return null;
+            }
+            Column col;
+            Expression val;
+            if (eq.getLeftExpression() instanceof Column c && isSafeConstantOrParam(eq.getRightExpression())) {
+                col = c;
+                val = eq.getRightExpression();
+            } else if (eq.getRightExpression() instanceof Column c && isSafeConstantOrParam(eq.getLeftExpression())) {
+                col = c;
+                val = eq.getLeftExpression();
+            } else {
+                return null;
+            }
+            String key = canonicalColumnKey(col);
+            if (key == null) {
+                return null;
+            }
+            if (targetKey == null) {
+                targetKey = key;
+                targetCol = col;
+            } else if (!targetKey.equals(key)) {
+                return null;
+            }
+            rhsValues.add(val);
+        }
+
+        if (targetCol == null || rhsValues.size() < 2) {
+            return null;
+        }
+        InExpression in = new InExpression();
+        in.setLeftExpression(targetCol);
+        in.setRightExpression(new ParenthesedExpressionList<>(rhsValues));
+        return in;
+    }
+
+    private static boolean isSafeConstantOrParam(Expression expr) {
+        if (expr == null) {
+            return false;
+        }
+        return expr instanceof LongValue
+                || expr instanceof DoubleValue
+                || expr instanceof StringValue
+                || expr instanceof DateValue
+                || expr instanceof TimeValue
+                || expr instanceof TimestampValue
+                || expr instanceof JdbcParameter;
+    }
+
+    private static String canonicalColumnKey(Column col) {
+        if (col == null || col.getColumnName() == null || col.getColumnName().isBlank()) {
+            return null;
+        }
+        String colName = stripQuotes(col.getColumnName()).toLowerCase(Locale.ROOT);
+        if (col.getTable() != null && col.getTable().getFullyQualifiedName() != null
+                && !col.getTable().getFullyQualifiedName().isBlank()) {
+            return stripQuotes(col.getTable().getFullyQualifiedName()).toLowerCase(Locale.ROOT) + "." + colName;
+        }
+        return colName;
+    }
+
+    private static boolean stripSubqueryOrderBy(PlainSelect outer) {
+        boolean changed = false;
+        boolean outerUsesOrderSensitiveAgg = usesOrderSensitiveAggregate(outer);
+
+        if (!outerUsesOrderSensitiveAgg) {
+            if (outer.getFromItem() instanceof ParenthesedSelect ps
+                    && ps.getSelect() instanceof PlainSelect sub) {
+                changed |= stripOrderByInSubselect(sub);
+            }
+            if (outer.getJoins() != null) {
+                for (Join join : outer.getJoins()) {
+                    if (join.getFromItem() instanceof ParenthesedSelect ps
+                            && ps.getSelect() instanceof PlainSelect sub) {
+                        changed |= stripOrderByInSubselect(sub);
+                    }
+                }
+            }
+        }
+        if (outer.getWhere() != null) {
+            changed |= stripOrderByInPredicateSubqueries(outer.getWhere());
+        }
+        return changed;
+    }
+
+    private static boolean stripOrderByInPredicateSubqueries(Expression expr) {
+        if (expr == null) {
+            return false;
+        }
+        boolean changed = false;
+        if (expr instanceof AndExpression and) {
+            changed |= stripOrderByInPredicateSubqueries(and.getLeftExpression());
+            changed |= stripOrderByInPredicateSubqueries(and.getRightExpression());
+        } else if (expr instanceof OrExpression or) {
+            changed |= stripOrderByInPredicateSubqueries(or.getLeftExpression());
+            changed |= stripOrderByInPredicateSubqueries(or.getRightExpression());
+        } else if (expr instanceof ParenthesedExpressionList<?> pel) {
+            for (Object item : pel) {
+                if (item instanceof Expression child) {
+                    changed |= stripOrderByInPredicateSubqueries(child);
+                }
+            }
+        } else if (expr instanceof InExpression inExpr
+                && inExpr.getRightExpression() instanceof ParenthesedSelect ps
+                && ps.getSelect() instanceof PlainSelect sub) {
+            changed |= stripOrderByInSubselect(sub);
+        } else if (expr instanceof ExistsExpression exists
+                && exists.getRightExpression() instanceof ParenthesedSelect ps
+                && ps.getSelect() instanceof PlainSelect sub) {
+            changed |= stripOrderByInSubselect(sub);
+        }
+        return changed;
+    }
+
+    private static boolean stripOrderByInSubselect(PlainSelect sub) {
+        boolean changed = false;
+        if (sub.getOrderByElements() != null
+                && !sub.getOrderByElements().isEmpty()
+                && sub.getLimit() == null
+                && sub.getOffset() == null
+                && sub.getFetch() == null
+                && sub.getDistinct() == null) {
+            sub.setOrderByElements(null);
+            changed = true;
+        }
+        // Recurse into nested subqueries inside this subquery
+        changed |= stripSubqueryOrderBy(sub);
+        return changed;
+    }
+
+    private static boolean usesOrderSensitiveAggregate(PlainSelect ps) {
+        if (ps.getSelectItems() == null) {
+            return false;
+        }
+        for (SelectItem<?> item : ps.getSelectItems()) {
+            if (item != null && containsOrderSensitiveAggregate(item.getExpression())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsOrderSensitiveAggregate(Expression expr) {
+        if (expr == null) {
+            return false;
+        }
+        if (expr instanceof Function fn && fn.getName() != null) {
+            if (ORDER_SENSITIVE_AGGREGATES.contains(fn.getName().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+            if (fn.getParameters() != null) {
+                for (Object arg : fn.getParameters()) {
+                    if (arg instanceof Expression child && containsOrderSensitiveAggregate(child)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private record TableBinding(String qualifier, Table tableNode, TableMetadata metadata) {
@@ -270,7 +531,6 @@ public final class SafeSqlRewriter implements SqlRewriter {
                 || !(parenthesed.getSelect() instanceof PlainSelect subSelect)) {
             return new NotInOutcome(false, inExpr, "NOT IN right-hand side is not a plain SELECT subquery");
         }
-        // Refuse if subquery has modifiers that change semantics or cannot be trivially correlated.
         if (subSelect.getGroupBy() != null
                 || subSelect.getHaving() != null
                 || subSelect.getLimit() != null
@@ -286,12 +546,10 @@ public final class SafeSqlRewriter implements SqlRewriter {
             return new NotInOutcome(false, inExpr, "NOT IN subquery FROM is not a base table");
         }
 
-        // Resolve outer LHS column metadata
         ColumnResolution lhs = resolveColumn(lhsCol, outerBindings);
         if (lhs == null) {
             return new NotInOutcome(false, inExpr, "NOT IN outer column metadata could not be resolved");
         }
-        // Resolve inner RHS column metadata
         Map<String, TableBinding> subBindings = new LinkedHashMap<>();
         if (!registerTable(subTable, schema, subBindings)) {
             return new NotInOutcome(false, inExpr, "NOT IN subquery table metadata missing");
@@ -301,18 +559,14 @@ public final class SafeSqlRewriter implements SqlRewriter {
             return new NotInOutcome(false, inExpr, "NOT IN subquery column metadata could not be resolved");
         }
 
-        // CRITICAL: SQL three-valued logic proof. NOT IN and NOT EXISTS are equivalent ONLY when
-        // neither the outer column nor the subquery column can be NULL.
         if (lhs.columnMetadata.nullable() || rhs.columnMetadata.nullable()) {
             return new NotInOutcome(false, inExpr, "NOT IN columns are nullable; rewrite would change NULL semantics");
         }
 
-        // Avoid correlation ambiguity if inner and outer share the same qualifier.
         if (lhs.binding.qualifier.equalsIgnoreCase(rhs.binding.qualifier)) {
             return new NotInOutcome(false, inExpr, "inner and outer table qualifiers collide");
         }
 
-        // Build: NOT EXISTS (SELECT 1 FROM sub WHERE [existing_where AND] sub.rhs = outer.lhs)
         Column qualifiedRhs = new Column(new Table(rhs.binding.qualifier), rhs.columnMetadata.name());
         Column qualifiedLhs = new Column(new Table(lhs.binding.qualifier), lhs.columnMetadata.name());
         EqualsTo correlation = new EqualsTo(qualifiedRhs, qualifiedLhs);

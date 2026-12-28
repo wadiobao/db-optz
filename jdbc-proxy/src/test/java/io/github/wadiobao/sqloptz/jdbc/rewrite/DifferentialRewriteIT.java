@@ -41,7 +41,10 @@ class DifferentialRewriteIT {
         List<String> queries = List.of(
                 "SELECT * FROM users ORDER BY id",
                 "SELECT u.*, o.order_id FROM users u LEFT JOIN orders o ON o.user_id = u.id ORDER BY u.id, o.order_id",
-                "SELECT id, email FROM users WHERE id NOT IN (SELECT user_id FROM orders) ORDER BY id");
+                "SELECT id, email FROM users WHERE id NOT IN (SELECT user_id FROM orders) ORDER BY id",
+                "SELECT id, nickname FROM users WHERE nickname = 'alice' OR nickname = 'charlie' ORDER BY id",
+                "SELECT id FROM users WHERE id IN (SELECT user_id FROM orders ORDER BY order_id DESC) ORDER BY id",
+                "SELECT s.id FROM (SELECT id FROM users ORDER BY email DESC) s ORDER BY s.id");
 
         for (String originalSql : queries) {
             RewriteResult result = rewriter.rewrite(originalSql, schema, RewriteOptions.allSafe());
