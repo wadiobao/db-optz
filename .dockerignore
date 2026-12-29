@@ -1,0 +1,13 @@
+.git
+.github
+.idea
+.vscode
+.agent
+study
+**/target
+**/node_modules
+**/.next
+**/out
+*.md
+*.html
+!demo/src/**

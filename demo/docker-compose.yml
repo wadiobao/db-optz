@@ -21,8 +21,8 @@ services:
 
   backend:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: demo/Dockerfile
     image: sql-optz-demo-backend:latest
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/fintech_demo
@@ -33,7 +33,7 @@ services:
     networks:
       - backend-net
       - frontend-net
-    mem_limit: 384m
+    mem_limit: 512m
     restart: unless-stopped
     depends_on:
       postgres:
