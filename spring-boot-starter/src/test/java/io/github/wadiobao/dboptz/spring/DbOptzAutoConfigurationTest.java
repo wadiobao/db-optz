@@ -166,6 +166,32 @@ class DbOptzAutoConfigurationTest {
                 .hasStackTraceContaining("GUARD_TYPO_NON_EXISTENT");
     }
 
+    @Test
+    void threadsConfiguredSqlDialectIntoParserConfigForDialectAwareParsing() {
+        try (AnnotationConfigApplicationContext ctx = createContext(
+                Map.of(
+                        "db-optz.metadata.enabled", "false",
+                        "db-optz.dialect", "generic"),
+                SampleDataSourceConfig.class)) {
+            io.github.wadiobao.dboptz.sql.api.parse.ParserConfig cfg =
+                    ctx.getBean(io.github.wadiobao.dboptz.sql.api.parse.ParserConfig.class);
+            io.github.wadiobao.dboptz.sql.api.parse.SqlStatementParser parser =
+                    ctx.getBean(io.github.wadiobao.dboptz.sql.api.parse.SqlStatementParser.class);
+            assertThat(cfg.dialectKey()).isEqualTo("generic");
+            // Security P0 #10: MySQL executable comment fails closed on generic dialect
+            assertThat(parser.parse("SELECT 1 /*!50000 ; DELETE FROM users */").parsed()).isFalse();
+        }
+        try (AnnotationConfigApplicationContext ctx = createContext(
+                Map.of(
+                        "db-optz.metadata.enabled", "false",
+                        "db-optz.dialect", "postgresql"),
+                SampleDataSourceConfig.class)) {
+            io.github.wadiobao.dboptz.sql.api.parse.ParserConfig cfg =
+                    ctx.getBean(io.github.wadiobao.dboptz.sql.api.parse.ParserConfig.class);
+            assertThat(cfg.dialectKey()).isEqualTo("postgresql");
+        }
+    }
+
     private static AnnotationConfigApplicationContext createContext(Map<String, Object> props, Class<?>... configs) {
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
         ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test", props));

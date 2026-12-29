@@ -92,15 +92,15 @@ RuleRegistry registry = new RuleRegistry(List.of(
 |---|---|---|---|
 | `enabled` | `boolean` | `false` *(auto `true` if any property under `ai-sandbox` is configured)* | Enables the AI Sandbox pack (boolean values are strictly validated — typos fail fast at startup) |
 | `max-rows` | `long` | `1000` | Maximum allowed **outer** static literal `LIMIT` / `FETCH FIRST` row count |
-| `max-offset` | `long` | `10000` | Maximum allowed `OFFSET` (literal or bound parameter) to block deep-scan DoS |
+| `max-offset` | `long` | `10000` | Maximum allowed `OFFSET` (literal or bound parameter); blocks dynamic, cast, named-parameter, and subquery `OFFSET` expressions |
 | `require-limit` | `boolean` | `true` | Require an explicit **outer** `LIMIT` / `FETCH FIRST` on every `SELECT` (subquery limits do not satisfy outer cap; `LIMIT ALL`/`NULL`/`WITH TIES`/`PERCENT` rejected) |
 | `allow-parameterized-limit` | `boolean` | `false` | Permit `LIMIT ?` / unchecked `OFFSET ?` (disabled by default so an LLM/caller cannot pass an unchecked parameter value) |
 | `forbid-system-catalogs` | `boolean` | `true` | Block 1/2/3-part reads from `pg_catalog.*`, `information_schema.*`, `pg_temp.*`, `pg_toast.*`, and `pg_*` tables |
 | `forbid-amplifying-functions` | `boolean` | `true` | Block set-returning, ReDoS, and memory-amplifying functions (`generate_series`, `unnest`, `repeat`, `lpad`, `rpad`, `regexp_matches`, `jsonb_array_elements`, + `SqlDialect.amplifyingFunctions()`) |
-| `forbid-pii-columns` | `boolean` | `true` | Block explicit reads and `SELECT *` on tables carrying `@dboptz:pii` columns even without `db-optz-pack-fintech` |
-| `allowed-tables` | `List<String>` | `[]` | Optional table/view allowlist (when non-empty, only listed tables may be queried) |
-| `denied-tables` | `List<String>` | `[]` | Tables always forbidden (takes precedence over `allowed-tables` — fail-closed) |
-| `denied-columns` | `List<String>` | `[password_hash, *_secret, *_token]` | Column names or `*` wildcard globs forbidden in projections and `SELECT *` |
+| `forbid-pii-columns` | `boolean` | `true` | Block explicit reads and `SELECT *` / `TABLE` (failing closed when schema metadata is unavailable) on tables carrying `@dboptz:pii` columns even without `db-optz-pack-fintech` |
+| `allowed-tables` | `List<String>` | `[]` | Optional strict schema-aware table/view allowlist (exact match required; when non-empty, only listed tables may be queried) |
+| `denied-tables` | `List<String>` | `[]` | Tables always forbidden (takes precedence over `allowed-tables` — fail-closed, including 3-part `catalog.schema.table` names) |
+| `denied-columns` | `List<String>` | `[password_hash, *_secret, *_token]` | Column names or `*` wildcard globs forbidden in projections and `SELECT *` / `TABLE` (failing closed when schema metadata is unavailable) |
 | `max-joins` | `int` | `4` | Maximum total `JOIN` clauses per statement |
 | `max-subquery-depth` | `int` | `2` | Maximum subquery nesting depth (`0` = flat query only) |
 | `max-ctes` | `int` | `3` | Maximum `WITH` CTE definitions per statement |

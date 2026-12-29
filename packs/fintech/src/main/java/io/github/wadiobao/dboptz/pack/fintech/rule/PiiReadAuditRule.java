@@ -7,11 +7,13 @@ import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.StatementInfo;
 import io.github.wadiobao.dboptz.sql.api.StatementKind;
+import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
 import java.util.Collection;
 
 /**
  * Mandatory compliance audit rule emitting an {@code AUDIT_PII_READ} event whenever an allowed
- * {@code SELECT} returns sensitive PII columns.
+ * {@code SELECT}, DML {@code RETURNING}, or {@code COPY ... TO} statement returns sensitive PII
+ * columns.
  *
  * <p>Because {@link io.github.wadiobao.dboptz.kernel.audit.AuditLogListener} forwards all
  * {@code AUDIT_*} findings unconditionally to SIEM JSON logs (bypassing log throttling and
@@ -22,9 +24,11 @@ import java.util.Collection;
 public final class PiiReadAuditRule implements SqlRule {
 
     private final PiiColumnAccessRule piiDetector;
+    private final PiiColumnAccessRule copyDetector;
 
     public PiiReadAuditRule(Collection<String> piiPatterns) {
         this.piiDetector = PiiColumnAccessRule.advisory(piiPatterns, true);
+        this.copyDetector = PiiColumnAccessRule.failClosedWildcardDetector(piiPatterns);
     }
 
     @Override
@@ -44,11 +48,17 @@ public final class PiiReadAuditRule implements SqlRule {
 
     @Override
     public RuleResult detect(RuleContext context) {
+        SchemaMetadata schema = context.schemaMetadata();
         for (StatementInfo stmt : context.info().statements()) {
-            if (stmt.kind() != StatementKind.SELECT) {
+            boolean isSelect = stmt.kind() == StatementKind.SELECT;
+            if (!isSelect && !stmt.hasReturning()) {
                 continue;
             }
-            RuleResult result = piiDetector.detect(context);
+            // Fail closed on COPY ... TO bulk exports even when schema metadata is absent.
+            PiiColumnAccessRule detector = (!isSelect && stmt.kind() == StatementKind.OTHER)
+                    ? copyDetector
+                    : piiDetector;
+            RuleResult result = detector.detectStatement(stmt, schema);
             if (result instanceof RuleResult.Detected detected) {
                 return RuleResult.report(
                         Severity.INFO,

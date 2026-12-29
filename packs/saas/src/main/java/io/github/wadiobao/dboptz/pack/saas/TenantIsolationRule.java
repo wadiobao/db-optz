@@ -171,8 +171,24 @@ public final class TenantIsolationRule implements SqlRule {
                 }
             }
 
-            // Block TRUNCATE, MERGE, DDL, and INSERT ... ON CONFLICT DO UPDATE on tenant-scoped tables
-            // because those mutations bypass UPDATE/DELETE WHERE scopes.
+            // Always block unscoped mutations (ON CONFLICT DO UPDATE, MERGE, TRUNCATE, DROP, ALTER,
+            // SELECT INTO, COPY FROM) regardless of sibling UPDATE/DELETE CTEs on the same table.
+            for (String modified : statement.unscopedModifiedTables()) {
+                TablePolicy policy = resolvePolicy(modified, schema);
+                if (policy.kind == PolicyKind.TENANT_SCOPED) {
+                    return RuleResult.block(
+                            "non-scoped mutation (" + statement.kind()
+                                    + ") on tenant-scoped table '" + truncate(modified) + "' is forbidden",
+                            "Use a tenant-scoped UPDATE/DELETE with AND " + policy.tenantColumn + " = ?");
+                }
+                if (policy.kind == PolicyKind.UNKNOWN_FAIL_CLOSED) {
+                    return RuleResult.block(
+                            "table '" + truncate(modified) + "' metadata is unavailable under fail-closed tenant policy",
+                            "Pre-warm schema metadata or declare the table explicitly under sql-optz.packs.saas");
+                }
+            }
+
+            // Backward-compatible fallback for synthetic StatementInfo built without unscopedModifiedTables.
             for (String modified : statement.modifiedTables()) {
                 String normMod = TableColumnAllowlistRule.normalizeIdentifier(modified);
                 if (verifiedMutatedTables != null && verifiedMutatedTables.contains(normMod)) {
@@ -266,15 +282,19 @@ public final class TenantIsolationRule implements SqlRule {
      */
     TablePolicy resolvePolicy(String rawTable, SchemaMetadata schema) {
         String norm = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
+        String schemaTable = stripCatalog(norm);
         String bare = stripSchema(norm);
 
         // Explicit YAML tenant-tables always take precedence over unknown metadata.
+        // Check trailing schema.table so 3-part catalog.schema.table matches 2-part schema.table config.
         boolean inConfiguredTenant = tenantTables.contains(norm)
+                || tenantTables.contains(schemaTable)
                 || tenantTables.contains(bare)
-                || (!norm.contains(".") && tenantBareTables.contains(bare));
+                || (norm.indexOf('.') < 0 && tenantBareTables.contains(bare));
         boolean inConfiguredExempt = exemptTables.contains(norm)
+                || exemptTables.contains(schemaTable)
                 || exemptTables.contains(bare)
-                || (!norm.contains(".") && exemptBareTables.contains(bare));
+                || (norm.indexOf('.') < 0 && exemptBareTables.contains(bare));
 
         Optional<TableMetadata> meta = (schema != null && schema != SchemaMetadata.EMPTY)
                 ? schema.findTable(rawTable)
@@ -385,6 +405,15 @@ public final class TenantIsolationRule implements SqlRule {
             bare.add(stripSchema(name));
         }
         return Set.copyOf(bare);
+    }
+
+    static String stripCatalog(String normalized) {
+        int lastDot = normalized.lastIndexOf('.');
+        if (lastDot <= 0) {
+            return normalized;
+        }
+        int prevDot = normalized.lastIndexOf('.', lastDot - 1);
+        return prevDot >= 0 && prevDot < lastDot - 1 ? normalized.substring(prevDot + 1) : normalized;
     }
 
     static String stripSchema(String normalized) {

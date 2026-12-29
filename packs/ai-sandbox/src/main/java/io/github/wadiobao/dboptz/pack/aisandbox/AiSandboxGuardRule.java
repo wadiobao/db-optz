@@ -10,7 +10,6 @@ import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.StatementInfo;
 import io.github.wadiobao.dboptz.sql.api.StatementKind;
 import io.github.wadiobao.dboptz.sql.api.dialect.SqlDialect;
-import io.github.wadiobao.dboptz.sql.api.metadata.ColumnMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata;
 import io.github.wadiobao.dboptz.sql.rule.guard.TableColumnAllowlistRule;
@@ -67,7 +66,6 @@ public final class AiSandboxGuardRule implements SqlRule {
     private final boolean forbidAmplifyingFunctions;
     private final boolean forbidPiiColumns;
     private final Set<String> allowedTables;
-    private final Set<String> allowedBareTables;
     private final Set<String> deniedTables;
     private final Set<String> deniedBareTables;
     private final Set<String> deniedExactColumns;
@@ -124,7 +122,6 @@ public final class AiSandboxGuardRule implements SqlRule {
         this.forbidPiiColumns = forbidPiiColumns;
 
         this.allowedTables = normalizeTables(allowedTables);
-        this.allowedBareTables = bareNamesOf(this.allowedTables);
         this.deniedTables = normalizeTables(deniedTables);
         this.deniedBareTables = bareNamesOf(this.deniedTables);
 
@@ -259,6 +256,11 @@ public final class AiSandboxGuardRule implements SqlRule {
     }
 
     private RuleResult checkOffset(StatementInfo stmt, ParamHints hints) {
+        if (stmt.complexity().hasDynamicOrUnboundedOffset()) {
+            return RuleResult.block(
+                    "AI sandbox forbids dynamic, cast, named-parameter, or subquery OFFSET expressions",
+                    "Use a static literal OFFSET <= " + maxOffset + " or keyset pagination (WHERE id > ?)");
+        }
         if (stmt.maxOffset() != null && stmt.maxOffset() > maxOffset) {
             return RuleResult.block(
                     "OFFSET " + stmt.maxOffset() + " exceeds AI sandbox cap of " + maxOffset,
@@ -314,22 +316,31 @@ public final class AiSandboxGuardRule implements SqlRule {
             }
         }
 
-        if (stmt.selectsAllColumns() && resolvedTables != null) {
+        if (stmt.selectsAllColumns() && !stmt.tables().isEmpty()) {
+            if (resolvedTables == null) {
+                return RuleResult.block(
+                        "AI sandbox blocks SELECT * / TABLE wildcard projection because schema metadata is unavailable",
+                        "Replace SELECT * with an explicit list of safe columns");
+            }
             for (String tableName : stmt.tables()) {
                 TableMetadata tm = resolvedTables.get(tableName);
                 if (tm == null) {
-                    continue;
+                    return RuleResult.block(
+                            "AI sandbox blocks SELECT * / TABLE wildcard projection because table metadata is unavailable",
+                            "Replace SELECT * with an explicit list of safe columns");
                 }
-                for (ColumnMetadata colMeta : tm.columns().values()) {
-                    if (hasDeniedPatterns && matchesDeniedColumn(colMeta.name())) {
-                        return RuleResult.block(
-                                "AI sandbox blocks SELECT * because table contains a denied column",
-                                "Replace SELECT * with an explicit list of safe columns");
-                    }
-                    if (forbidPiiColumns && colMeta.hasSemanticTag(PII_SEMANTIC_TAG)) {
-                        return RuleResult.block(
-                                "AI sandbox blocks SELECT * because table contains a @dboptz:pii column",
-                                "Replace SELECT * with an explicit list of non-PII columns");
+                if (forbidPiiColumns && tm.hasColumnWithSemanticTag(PII_SEMANTIC_TAG)) {
+                    return RuleResult.block(
+                            "AI sandbox blocks SELECT * because table contains a @dboptz:pii column",
+                            "Replace SELECT * with an explicit list of non-PII columns");
+                }
+                if (hasDeniedPatterns) {
+                    for (String colName : tm.columns().keySet()) {
+                        if (matchesDeniedColumn(colName)) {
+                            return RuleResult.block(
+                                    "AI sandbox blocks SELECT * because table contains a denied column",
+                                    "Replace SELECT * with an explicit list of safe columns");
+                        }
                     }
                 }
             }
@@ -355,18 +366,19 @@ public final class AiSandboxGuardRule implements SqlRule {
             return false;
         }
         String norm = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
+        String schemaTable = stripCatalog(norm);
         String bare = stripSchema(norm);
         return deniedTables.contains(norm)
+                || deniedTables.contains(schemaTable)
                 || deniedTables.contains(bare)
                 || (norm.indexOf('.') < 0 && deniedBareTables.contains(bare));
     }
 
     private boolean isAllowedTable(String rawTable) {
+        // Strict schema-aware allowlist match (matches TableColumnAllowlistRule): prevents cross-schema
+        // escapes like admin.customers matching ["customers"] or unqualified sales matching ["reporting.sales"].
         String norm = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
-        String bare = stripSchema(norm);
-        return allowedTables.contains(norm)
-                || allowedTables.contains(bare)
-                || (norm.indexOf('.') < 0 && allowedBareTables.contains(bare));
+        return allowedTables.contains(norm);
     }
 
     private boolean matchesDeniedColumn(String column) {
@@ -395,14 +407,12 @@ public final class AiSandboxGuardRule implements SqlRule {
                 tm = schema.findTable(ref.table()).orElse(null);
             }
             if (tm != null) {
-                ColumnMetadata cm = tm.columns().get(colName);
-                return cm != null && cm.hasSemanticTag(PII_SEMANTIC_TAG);
+                return tm.columnsWithSemanticTag(PII_SEMANTIC_TAG).contains(colName);
             }
             return false;
         }
         for (TableMetadata tm : resolvedTables.values()) {
-            ColumnMetadata cm = tm.columns().get(colName);
-            if (cm != null && cm.hasSemanticTag(PII_SEMANTIC_TAG)) {
+            if (tm.columnsWithSemanticTag(PII_SEMANTIC_TAG).contains(colName)) {
                 return true;
             }
         }
@@ -454,6 +464,15 @@ public final class AiSandboxGuardRule implements SqlRule {
             bare.add(stripSchema(name));
         }
         return Set.copyOf(bare);
+    }
+
+    private static String stripCatalog(String normalized) {
+        int lastDot = normalized.lastIndexOf('.');
+        if (lastDot <= 0) {
+            return normalized;
+        }
+        int prevDot = normalized.lastIndexOf('.', lastDot - 1);
+        return prevDot >= 0 && prevDot < lastDot - 1 ? normalized.substring(prevDot + 1) : normalized;
     }
 
     private static String stripSchema(String normalized) {

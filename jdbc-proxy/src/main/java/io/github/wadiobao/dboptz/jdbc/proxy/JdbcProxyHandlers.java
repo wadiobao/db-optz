@@ -226,9 +226,9 @@ final class JdbcProxyHandlers {
             return;
         }
 
-        // Reuse the cached SqlStatementInfo & pre-computed SHA-256 fingerprint from SqlParser
-        // so neither tracker nor explainAnalyzer repeats parsing or cryptographic hashing.
-        SqlStatementInfo cachedInfo = engine.parse(sql);
+        // Reuse the parsed SqlStatementInfo & pre-computed SHA-256 fingerprint directly from
+        // Outcome so neither tracker nor explainAnalyzer repeats engine.parse(sql) or hashing.
+        SqlStatementInfo cachedInfo = outcome.statementInfo();
         String cachedFingerprint = cachedInfo != null ? cachedInfo.fingerprint() : null;
 
         if (tracker != null) {
@@ -237,6 +237,10 @@ final class JdbcProxyHandlers {
         if (explainAnalyzer != null) {
             OptzBypass.Scope bypass = OptzBypass.current();
             if (bypass == null || !bypass.suppressAll()) {
+                if (cachedInfo == null) {
+                    cachedInfo = engine.parse(sql);
+                    cachedFingerprint = cachedInfo != null ? cachedInfo.fingerprint() : null;
+                }
                 explainAnalyzer.submitIfEligible(sql, cachedInfo, cachedFingerprint);
             }
         }

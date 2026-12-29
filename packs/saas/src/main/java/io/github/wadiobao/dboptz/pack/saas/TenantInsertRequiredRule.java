@@ -63,6 +63,14 @@ public final class TenantInsertRequiredRule implements SqlRule {
                     if (policy.kind() != PolicyKind.TENANT_SCOPED) {
                         continue;
                     }
+                    // Bulk COPY ... FROM STDIN streams raw rows whose tenant column values cannot be verified.
+                    if (statement.kind() == StatementKind.OTHER) {
+                        return RuleResult.block(
+                                "bulk load into tenant-scoped table '" + TenantIsolationRule.truncate(table)
+                                        + "' is forbidden because tenant column values cannot be verified",
+                                "Use parameterised INSERT statements with an explicit " + policy.tenantColumn()
+                                        + " column and bound non-null tenant value");
+                    }
                     String requiredCol = policy.tenantColumn();
                     if (!scope.hasExplicitInsertColumns()) {
                         return RuleResult.block(

@@ -114,8 +114,10 @@ public final class LedgerAppendOnlyRule implements SqlRule {
     private boolean matchesLedger(String rawTable, SchemaMetadata schema) {
         if (!ledgerTables.isEmpty()) {
             String normalized = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
+            String schemaTable = stripCatalog(normalized);
             String bare = stripSchema(normalized);
             if (ledgerTables.contains(normalized)
+                    || ledgerTables.contains(schemaTable)
                     || ledgerTables.contains(bare)
                     || (normalized.indexOf('.') < 0 && ledgerBareTables.contains(bare))) {
                 return true;
@@ -144,6 +146,15 @@ public final class LedgerAppendOnlyRule implements SqlRule {
         return RuleResult.block(
                 "append-only ledger table cannot be modified or deleted: " + safeName,
                 "Post a compensating reversal entry via INSERT instead of mutating ledger history");
+    }
+
+    private static String stripCatalog(String normalized) {
+        int lastDot = normalized.lastIndexOf('.');
+        if (lastDot <= 0) {
+            return normalized;
+        }
+        int prevDot = normalized.lastIndexOf('.', lastDot - 1);
+        return prevDot >= 0 && prevDot < lastDot - 1 ? normalized.substring(prevDot + 1) : normalized;
     }
 
     private static String stripSchema(String normalized) {

@@ -232,4 +232,69 @@ class AiSandboxPackSecurityTest {
         RuleEngine relaxedEng = engine(relaxedRules.toArray(SqlRule[]::new));
         assertThat(relaxedEng.evaluate("SELECT repeat('a', 3) LIMIT 1").allowed()).isTrue();
     }
+
+    @Test
+    void waveBRedTeamBlocksCrossSchemaAllowlistThreePartDenylistMissingSchemaWildcardAndDynamicOffset() {
+        // Security P1 #15: Strict schema-aware allowlist (no cross-schema bare-name escape)
+        AiSandboxGuardRule allowCustomersOnly = new AiSandboxGuardRule(
+                200, 500, true, false, true, true, true,
+                List.of("customers"), List.of(), AiSandboxGuardRule.DEFAULT_DENIED_COLUMNS);
+        RuleEngine customersOnlyEng = engine(allowCustomersOnly);
+        assertThat(customersOnlyEng.evaluate("SELECT id FROM customers LIMIT 10").allowed()).isTrue();
+        assertThat(customersOnlyEng.evaluate("SELECT id FROM admin.customers LIMIT 10").allowed()).isFalse();
+        assertThat(customersOnlyEng.evaluate("SELECT id FROM mydb.admin.customers LIMIT 10").allowed()).isFalse();
+
+        AiSandboxGuardRule allowReportingSalesOnly = new AiSandboxGuardRule(
+                200, 500, true, false, true, true, true,
+                List.of("reporting.sales"), List.of(), AiSandboxGuardRule.DEFAULT_DENIED_COLUMNS);
+        RuleEngine reportingSalesEng = engine(allowReportingSalesOnly);
+        assertThat(reportingSalesEng.evaluate("SELECT id FROM reporting.sales LIMIT 10").allowed()).isTrue();
+        assertThat(reportingSalesEng.evaluate("SELECT id FROM sales LIMIT 10").allowed()).isFalse();
+        assertThat(reportingSalesEng.evaluate("SELECT id FROM public.sales LIMIT 10").allowed()).isFalse();
+
+        // Security P1 #16: 3-part catalog.schema.table matches 2-part denied-tables
+        AiSandboxGuardRule denyPublicSecrets = new AiSandboxGuardRule(
+                200, 500, true, false, true, true, true,
+                List.of(), List.of("public.secrets"), AiSandboxGuardRule.DEFAULT_DENIED_COLUMNS);
+        RuleEngine denySecretsEng = engine(denyPublicSecrets);
+        assertThat(denySecretsEng.evaluate("SELECT id FROM mydb.public.secrets LIMIT 10").allowed()).isFalse();
+        assertThat(denySecretsEng.evaluate("SELECT id FROM public.secrets LIMIT 10").allowed()).isFalse();
+        assertThat(denySecretsEng.evaluate("SELECT id FROM secrets LIMIT 10").allowed()).isFalse();
+
+        // Security P1 #17: SELECT * / TABLE fails closed when SchemaMetadata is missing/partial
+        assertThat(customersOnlyEng.evaluate("SELECT * FROM customers LIMIT 10").allowed()).isFalse();
+        assertThat(customersOnlyEng.evaluate("TABLE customers LIMIT 10").allowed()).isFalse();
+
+        TableMetadata safeMetrics = new TableMetadata(
+                "public", "safe_metrics",
+                Map.of("id", new ColumnMetadata("id", "bigint", false),
+                        "total", new ColumnMetadata("total", "numeric", false)),
+                List.of("id", "total"), List.of(), TableStatsMetadata.UNKNOWN, List.of(), List.of());
+        SchemaMetadata partialSchema = (s, t) ->
+                "safe_metrics".equalsIgnoreCase(t) ? Optional.of(safeMetrics) : Optional.empty();
+        RuleEngine partialSchemaEng = new RuleEngine(
+                CachingSqlParser.create(ParserConfig.defaults()),
+                new RuleRegistry(List.of(new AiSandboxGuardRule(
+                        200, 500, true, false, true, true, true,
+                        List.of(), List.of(), AiSandboxGuardRule.DEFAULT_DENIED_COLUMNS))),
+                new ModeResolver(Mode.ENFORCE, Map.of()),
+                Clock.systemUTC(),
+                false,
+                partialSchema);
+        assertThat(partialSchemaEng.evaluate("SELECT * FROM safe_metrics LIMIT 10").allowed()).isTrue();
+        assertThat(partialSchemaEng.evaluate("SELECT * FROM vw_sales LIMIT 10").allowed()).isFalse();
+        assertThat(partialSchemaEng.evaluate("SELECT id FROM vw_sales LIMIT 10").allowed()).isTrue();
+
+        // Security P1 #18: Dynamic, parenthesized, cast, named-param, and subquery OFFSET expressions blocked
+        assertThat(partialSchemaEng.evaluate("SELECT id FROM vw_sales LIMIT 10 OFFSET 1000000 + 0").allowed())
+                .isFalse();
+        assertThat(partialSchemaEng.evaluate("SELECT id FROM vw_sales LIMIT 10 OFFSET (50000)").allowed())
+                .isFalse();
+        assertThat(partialSchemaEng.evaluate("SELECT id FROM vw_sales LIMIT 10 OFFSET 50000::bigint").allowed())
+                .isFalse();
+        assertThat(partialSchemaEng.evaluate("SELECT id FROM vw_sales LIMIT 10 OFFSET :off").allowed())
+                .isFalse();
+        assertThat(partialSchemaEng.evaluate("SELECT id FROM safe_metrics LIMIT 10 OFFSET (SELECT 50000)").allowed())
+                .isFalse();
+    }
 }

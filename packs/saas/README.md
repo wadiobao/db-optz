@@ -89,8 +89,8 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 | Rule ID | Category | Order | What It Enforces |
 |---|---|---|---|
-| `GUARD_TENANT_ISOLATION` | `GUARD` | `35` | Requires a bound top-level conjunctive (`AND`) equality (`=` or non-negated literal/param `IN`) on the tenant column for **every table instance** across `SELECT`, `TABLE <tbl>`, `UPDATE`, `DELETE`, CTEs, subqueries, self-joins, and joins; blocks `TRUNCATE`, `MERGE`, and `INSERT ... ON CONFLICT DO UPDATE` on tenant tables |
-| `GUARD_TENANT_INSERT_REQUIRED` | `GUARD` | `36` | Requires every `INSERT` into a tenant-scoped table to declare an explicit column list containing the tenant column, rejects literal `VALUES (NULL)` for the tenant column, and honors `fail-closed-on-unknown-table` |
+| `GUARD_TENANT_ISOLATION` | `GUARD` | `35` | Requires a bound top-level conjunctive (`AND`) equality (`=` or non-negated literal/param `IN`) on the tenant column for **every table instance** across `SELECT`, `TABLE <tbl>`, `COPY ... TO`, `UPDATE`, `DELETE`, CTEs, subqueries, self-joins, and joins; unconditionally blocks unscoped mutations (`TRUNCATE`, `MERGE`, `DROP`, `COPY ... FROM`, `INSERT ... ON CONFLICT DO UPDATE`, even alongside sibling writable CTEs) and 3-part `catalog.schema.table` references on tenant tables |
+| `GUARD_TENANT_INSERT_REQUIRED` | `GUARD` | `36` | Requires every `INSERT` into a tenant-scoped table to declare an explicit column list containing the tenant column, rejects literal `NULL` for the tenant column, blocks unverified `COPY ... FROM STDIN` bulk loads, and honors `fail-closed-on-unknown-table` |
 
 ---
 

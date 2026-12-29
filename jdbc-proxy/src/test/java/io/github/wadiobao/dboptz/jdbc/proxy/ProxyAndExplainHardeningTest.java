@@ -255,6 +255,15 @@ class ProxyAndExplainHardeningTest {
         }
         // Exactly 1 parse per addBatch() (from engine.evaluate), zero duplicate engine.parse(sql) calls!
         assertThat(parseCalls.get()).isEqualTo(5);
+
+        // 3. txConfig enabled -> regular execute() ALSO parses exactly once by reusing Outcome.statementInfo()
+        parseCalls.set(0);
+        try (Connection conn = enabledTxProxy.getConnection();
+                Statement stmt = conn.createStatement()) {
+            stmt.execute("SELECT 1");
+            stmt.execute("SELECT 2");
+        }
+        assertThat(parseCalls.get()).isEqualTo(2);
     }
 
     @Test

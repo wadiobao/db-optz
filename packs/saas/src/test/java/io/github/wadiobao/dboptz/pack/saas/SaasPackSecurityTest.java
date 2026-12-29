@@ -348,4 +348,50 @@ class SaasPackSecurityTest {
         assertThat(tagEng.evaluate("SELECT id FROM mixed_tags").allowed()).isFalse();
         assertThat(tagEng.evaluate("SELECT id FROM mixed_tags WHERE org_id = ?").allowed()).isTrue();
     }
+
+    @Test
+    void waveBRedTeamBlocksWritableCteMaskingCopyMultiDropAndThreePartNames() {
+        TenantIsolationRule isolation = new TenantIsolationRule(
+                "tenant_id", List.of("public.orders", "invoices"), List.of("public.plans"), false, false);
+        TenantInsertRequiredRule insertRequired = new TenantInsertRequiredRule(isolation);
+        RuleEngine eng = engine(SchemaMetadata.EMPTY, isolation, insertRequired);
+        RuleEngine insertOnlyEng = engine(SchemaMetadata.EMPTY, insertRequired);
+
+        // Security P0 #5: Sibling tenant-scoped writable CTE must NEVER mask ON CONFLICT DO UPDATE / MERGE
+        assertThat(eng.evaluate(
+                "WITH ok AS (UPDATE orders SET status = 'x' WHERE id = 0 AND tenant_id = ?) "
+                        + "INSERT INTO orders (id, tenant_id, status) VALUES (42, 999, 'pwned') "
+                        + "ON CONFLICT (id) DO UPDATE SET status = 'pwned', tenant_id = 1").allowed())
+                .isFalse();
+        assertThat(eng.evaluate(
+                "WITH ok AS (DELETE FROM orders WHERE id = 0 AND tenant_id = ?) "
+                        + "MERGE INTO orders o USING plans p ON o.id = p.id WHEN MATCHED THEN DELETE").allowed())
+                .isFalse();
+
+        // Security P0 #6: PostgreSQL COPY TO / COPY FROM blocked fail-closed across both SaaS rules
+        assertThat(eng.evaluate("COPY orders TO STDOUT").allowed()).isFalse();
+        assertThat(eng.evaluate("COPY orders TO '/tmp/x'").allowed()).isFalse();
+        assertThat(eng.evaluate("COPY (SELECT id FROM orders) TO STDOUT").allowed()).isFalse();
+        assertThat(eng.evaluate("COPY orders FROM STDIN").allowed()).isFalse();
+        assertThat(eng.evaluate("COPY orders (id, tenant_id) FROM STDIN").allowed()).isFalse();
+        assertThat(insertOnlyEng.evaluate("COPY orders FROM STDIN").allowed()).isFalse();
+        assertThat(insertOnlyEng.evaluate("COPY orders (id, tenant_id) FROM STDIN").allowed()).isFalse();
+        // Exempt table COPY TO remains allowed when no tenant table is touched
+        assertThat(eng.evaluate("COPY plans TO STDOUT").allowed()).isTrue();
+
+        // Security P0 #7: Multi-table DROP TABLE blocks when any listed table is tenant-scoped
+        assertThat(eng.evaluate("DROP TABLE plans, orders").allowed()).isFalse();
+        assertThat(eng.evaluate("DROP TABLE plans, public.orders").allowed()).isFalse();
+
+        // Security P1 #16: 3-part catalog.schema.table matches 2-part schema.table config
+        assertThat(eng.evaluate("SELECT id FROM mydb.public.orders").allowed()).isFalse();
+        assertThat(eng.evaluate("DELETE FROM mydb.public.orders WHERE id = 1").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM mydb.public.orders WHERE tenant_id = ?").allowed()).isTrue();
+
+        TenantIsolationRule enforceAll = new TenantIsolationRule(
+                "tenant_id", List.of(), List.of("public.plans"), true, false);
+        RuleEngine enforceAllEng = engine(SchemaMetadata.EMPTY, enforceAll);
+        assertThat(enforceAllEng.evaluate("SELECT id FROM mydb.public.plans").allowed()).isTrue();
+        assertThat(enforceAllEng.evaluate("SELECT id FROM mydb.public.orders").allowed()).isFalse();
+    }
 }

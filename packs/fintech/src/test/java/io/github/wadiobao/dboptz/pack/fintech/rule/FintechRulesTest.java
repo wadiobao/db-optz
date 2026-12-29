@@ -149,10 +149,12 @@ class FintechRulesTest {
     @ValueSource(strings = {
             "UPDATE wallets SET balance = balance - ? WHERE id = ? AND balance >= ?",
             "UPDATE wallets SET balance = balance + ? WHERE id = ? AND balance >= 0",
-            "UPDATE wallets SET balance = ? WHERE id = ? AND version = ?",
-            "UPDATE wallets SET balance = ? WHERE id = ? AND opt_lock = ?",
+            "UPDATE wallets SET balance = balance - 50 WHERE id = 1 AND balance >= 50",
+            "UPDATE wallets SET balance = ?, version = version + 1 WHERE id = ? AND version = ?",
+            "UPDATE wallets SET balance = ?, opt_lock = opt_lock + 1 WHERE id = ? AND opt_lock = ?",
             "UPDATE wallets SET label = ? WHERE id = ?",
-            "UPDATE orders SET balance = ? WHERE id = ?"
+            "UPDATE orders SET balance = ? WHERE id = ?",
+            "INSERT INTO wallets (id, label) VALUES (1, 'ok') ON CONFLICT (id) DO UPDATE SET label = 'ok'"
     })
     void balanceRuleAllowsGuardedRelativeDebitsOptimisticLocksAndOtherColumns(String sql) {
         RuleEngine engine = engine(SchemaMetadata.EMPTY, BalanceAtomicUpdateRule.of("wallets.balance"));
@@ -297,5 +299,146 @@ class FintechRulesTest {
         assertThat(strict.evaluate("SELECT * FROM customers WHERE id = ?").allowed()).isFalse();
         assertThat(strict.evaluate("UPDATE customers SET status = 'OK' WHERE id = ? RETURNING cccd").allowed())
                 .isFalse();
+    }
+
+    // ---- Wave B Red-Team Regression Tests ----
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "UPDATE wallets SET balance = balance - balance + ? WHERE id = ? AND balance >= 0",
+            "UPDATE wallets SET balance = 0 * balance + 1000000 WHERE id = 1 AND balance >= 0",
+            "UPDATE wallets SET balance = COALESCE(?, balance) WHERE id = ? AND balance >= 0",
+            "UPDATE wallets w SET balance = src.balance FROM staging src WHERE w.id = src.id AND w.balance >= 0",
+            "INSERT INTO wallets (id, balance) VALUES (1, 999999) ON CONFLICT (id) DO UPDATE SET balance = 999999",
+            "MERGE INTO wallets w USING (SELECT 1 AS id) s ON w.id = s.id WHEN MATCHED THEN UPDATE SET balance = 999999",
+            "UPDATE wallets SET balance = balance - 1000000 WHERE id = 1 AND balance <= 999999999",
+            "UPDATE wallets SET balance = balance - 1000000 WHERE id = 1 AND balance >= -100",
+            "UPDATE wallets SET balance = balance - 1000000 WHERE id = 1 AND balance >= 0",
+            "UPDATE wallets SET balance = 500, version = version + 1 WHERE id = 1 AND version IN (1, 2, 3)",
+            "UPDATE wallets SET balance = 500, version = version + 1 WHERE id = 1 AND version = ANY(?)",
+            "UPDATE wallets SET balance = 500 WHERE id = 1 AND version = ?",
+            "COPY wallets FROM STDIN",
+            "TRUNCATE wallets"
+    })
+    void waveBRedTeamBalanceAtomicUpdateBlocksAllBypasses(String sql) {
+        RuleEngine engine = engine(SchemaMetadata.EMPTY, BalanceAtomicUpdateRule.of("wallets.balance"));
+        Outcome outcome = engine.evaluate(sql);
+        assertThat(outcome.allowed()).as(sql).isFalse();
+        assertThat(outcome.violation().getRuleId()).isEqualTo("GUARD_BALANCE_ATOMIC_UPDATE");
+    }
+
+    @Test
+    void waveBRedTeamMultiDropThreePartCatalogAndUnqualifiedBalanceLookup() {
+        // Security P0 #7: Multi-table DROP TABLE
+        RuleEngine ledger = engine(SchemaMetadata.EMPTY, LedgerAppendOnlyRule.of("public.ledger_entries"));
+        assertThat(ledger.evaluate("DROP TABLE other_tbl, public.ledger_entries").allowed()).isFalse();
+        assertThat(ledger.evaluate("DROP TABLE other_tbl, ledger_entries").allowed()).isFalse();
+
+        // Security P1 #16: 3-part catalog.schema.table for Ledger and Balance + 1-part lookup for 2-part Balance config
+        assertThat(ledger.evaluate("DELETE FROM mydb.public.ledger_entries WHERE id = 1").allowed()).isFalse();
+        assertThat(ledger.evaluate("UPDATE mydb.public.ledger_entries SET amount = 0 WHERE id = 1").allowed())
+                .isFalse();
+
+        RuleEngine qualBalance = engine(SchemaMetadata.EMPTY, BalanceAtomicUpdateRule.of("public.wallets.balance"));
+        assertThat(qualBalance.evaluate("UPDATE wallets SET balance = 500 WHERE id = 1").allowed()).isFalse();
+        assertThat(qualBalance.evaluate("UPDATE mydb.public.wallets SET balance = 500 WHERE id = 1").allowed())
+                .isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "SELECT FIRST_VALUE(cccd) OVER (PARTITION BY id) FROM customers",
+            "SELECT ARRAY[cccd] FROM customers",
+            "SELECT TRIM(cccd) FROM customers",
+            "SELECT OVERLAY(cccd PLACING '' FROM 1 FOR 0) FROM customers",
+            "SELECT SUBSTRING(cccd FROM 1 FOR 20) FROM customers",
+            "SELECT COUNT(*) FILTER (WHERE cccd LIKE '0%') FROM customers",
+            "SELECT COUNT(DISTINCT cccd) FROM customers",
+            "SELECT id FROM customers WHERE cccd LIKE '0%'",
+            "SELECT id FROM customers ORDER BY cccd",
+            "SELECT COUNT(*) FROM customers GROUP BY cccd",
+            "SELECT id FROM customers GROUP BY id, cccd HAVING cccd LIKE '0%'",
+            "UPDATE customers SET status = status RETURNING id, cccd",
+            "DELETE FROM customers RETURNING id, cccd",
+            "INSERT INTO customers (id, cccd) VALUES (1, '0123') RETURNING id, cccd",
+            "COPY customers TO STDOUT",
+            "COPY customers (cccd) TO STDOUT"
+    })
+    void waveBRedTeamPiiAstGapsDmlReturningAndCopyCaughtAcrossAllFintechPiiRules(String sql) {
+        SchemaMetadata schema = customersSchemaWithPkAndUniqueEmail();
+        RuleEngine strictPii = engine(schema, PiiColumnAccessRule.strict(PiiColumnAccessRule.DEFAULT_PII_PATTERNS, true));
+        RuleEngine bulkGuard = engine(schema, new PiiBulkExportGuardRule(PiiColumnAccessRule.DEFAULT_PII_PATTERNS, 100));
+        RuleEngine auditRule = engine(schema, new PiiReadAuditRule(PiiColumnAccessRule.DEFAULT_PII_PATTERNS));
+
+        assertThat(strictPii.evaluate(sql).allowed()).as("strict: " + sql).isFalse();
+        assertThat(bulkGuard.evaluate(sql).allowed()).as("bulk: " + sql).isFalse();
+        assertThat(auditRule.evaluate(sql).findings())
+                .as("audit: " + sql)
+                .extracting(Finding::ruleId)
+                .contains("AUDIT_PII_READ");
+    }
+
+    @Test
+    void waveBRedTeamPiiWildcardWithoutSchemaCopyWithoutSchemaPartialAndExpressionUniqueIndexesAndFastPath() {
+        // Security P0 #6 & P1 #17: COPY / SELECT * / TABLE fail closed without SchemaMetadata
+        RuleEngine strictEmpty = engine(
+                SchemaMetadata.EMPTY, PiiColumnAccessRule.strict(PiiColumnAccessRule.DEFAULT_PII_PATTERNS, true));
+        RuleEngine bulkEmpty = engine(
+                SchemaMetadata.EMPTY, new PiiBulkExportGuardRule(PiiColumnAccessRule.DEFAULT_PII_PATTERNS, 100));
+        RuleEngine auditEmpty = engine(
+                SchemaMetadata.EMPTY, new PiiReadAuditRule(PiiColumnAccessRule.DEFAULT_PII_PATTERNS));
+
+        assertThat(strictEmpty.evaluate("COPY customers TO STDOUT").allowed()).isFalse();
+        assertThat(bulkEmpty.evaluate("COPY customers TO STDOUT").allowed()).isFalse();
+        assertThat(bulkEmpty.evaluate("SELECT * FROM customers").allowed()).isFalse();
+        assertThat(bulkEmpty.evaluate("TABLE customers").allowed()).isFalse();
+        assertThat(bulkEmpty.evaluate("SELECT * FROM customers LIMIT 500").allowed()).isFalse();
+        assertThat(bulkEmpty.evaluate("SELECT * FROM customers LIMIT 50").allowed()).isTrue();
+        assertThat(auditEmpty.evaluate("COPY customers TO STDOUT").findings())
+                .extracting(Finding::ruleId).contains("AUDIT_PII_READ");
+
+        // Security P0 #8: Single-row PK UPDATE ... RETURNING allowed by bulk guard but still audited
+        SchemaMetadata pkSchema = customersSchemaWithPkAndUniqueEmail();
+        RuleEngine bulkPk = engine(pkSchema, new PiiBulkExportGuardRule(PiiColumnAccessRule.DEFAULT_PII_PATTERNS, 100));
+        RuleEngine auditPk = engine(pkSchema, new PiiReadAuditRule(PiiColumnAccessRule.DEFAULT_PII_PATTERNS));
+        assertThat(bulkPk.evaluate("UPDATE customers SET status = 'OK' WHERE id = ? RETURNING id, cccd").allowed())
+                .isTrue();
+        assertThat(auditPk.evaluate("UPDATE customers SET status = 'OK' WHERE id = ? RETURNING id, cccd").findings())
+                .extracting(Finding::ruleId).contains("AUDIT_PII_READ");
+
+        // Security P1 #19: Composite expression unique index and partial unique index are NOT point lookups
+        TableMetadata trickyIndexes = new TableMetadata(
+                "public",
+                "customers",
+                Map.of(
+                        "id", new ColumnMetadata("id", "bigint", false),
+                        "tenant_id", new ColumnMetadata("tenant_id", "bigint", false),
+                        "full_name", new ColumnMetadata("full_name", "text", false),
+                        "cccd", new ColumnMetadata("cccd", "text", false)),
+                List.of("id", "tenant_id", "full_name", "cccd"),
+                List.of(
+                        new IndexMetadata("uq_tenant_lower_name", "btree",
+                                List.of("tenant_id"), java.util.Set.of("lower(full_name)"), true, false, false),
+                        new IndexMetadata("uq_tenant_partial", "btree",
+                                List.of("tenant_id"), java.util.Set.of(), true, false, true)));
+        SchemaMetadata trickySchema = (s, t) ->
+                "customers".equalsIgnoreCase(t) ? Optional.of(trickyIndexes) : Optional.empty();
+        RuleEngine bulkTricky = engine(
+                trickySchema, new PiiBulkExportGuardRule(PiiColumnAccessRule.DEFAULT_PII_PATTERNS, 100));
+        assertThat(bulkTricky.evaluate("SELECT cccd FROM customers WHERE tenant_id = ?").allowed()).isFalse();
+
+        // Perf P1 #3: Multi-statement SQL does not cross-contaminate sibling statements AND
+        // O(1) outerLimit <= maxExportRows fast-path runs before schema/PII inspection
+        assertThat(bulkPk.evaluate("SELECT cccd FROM customers LIMIT 10; SELECT id, status FROM customers").allowed())
+                .isTrue();
+        java.util.concurrent.atomic.AtomicInteger schemaLookups = new java.util.concurrent.atomic.AtomicInteger();
+        SchemaMetadata countingSchema = (s, t) -> {
+            schemaLookups.incrementAndGet();
+            return pkSchema.findTable(s, t);
+        };
+        RuleEngine fastPathEng = engine(
+                countingSchema, new PiiBulkExportGuardRule(PiiColumnAccessRule.DEFAULT_PII_PATTERNS, 100));
+        assertThat(fastPathEng.evaluate("SELECT cccd FROM customers LIMIT 10").allowed()).isTrue();
+        assertThat(schemaLookups.get()).isZero();
     }
 }

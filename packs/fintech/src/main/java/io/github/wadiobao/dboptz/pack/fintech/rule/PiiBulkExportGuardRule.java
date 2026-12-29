@@ -9,19 +9,26 @@ import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.StatementInfo;
 import io.github.wadiobao.dboptz.sql.api.StatementKind;
-import io.github.wadiobao.dboptz.sql.api.metadata.IndexMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 
 /**
- * Prevents mass PII data exfiltration by blocking {@code SELECT} queries that return PII columns
- * (matching configured patterns or {@code @dboptz:pii}) unless the query is bounded by either:
+ * Prevents mass PII data exfiltration by blocking {@code SELECT}, DML {@code RETURNING}, and
+ * {@code COPY ... TO} queries that return PII columns (matching configured patterns or
+ * {@code @dboptz:pii}) unless the query is bounded by either:
  * <ol>
- *   <li>An outer static literal {@code LIMIT <= maxExportRows}, or</li>
- *   <li>A primary-key / unique-index point lookup verified via {@link SchemaMetadata}.</li>
+ *   <li>An outer static literal {@code LIMIT <= maxExportRows} on {@code SELECT}, or</li>
+ *   <li>A single-table primary-key / non-partial non-expression unique-index point lookup verified
+ *       via {@link SchemaMetadata}.</li>
  * </ol>
+ *
+ * <p>Fails closed on {@code SELECT *} / {@code TABLE <tbl>} / {@code COPY ... TO} when
+ * {@link SchemaMetadata} is unavailable.
  *
  * @since 0.5.0
  */
@@ -36,7 +43,7 @@ public final class PiiBulkExportGuardRule implements SqlRule {
         if (maxExportRows <= 0) {
             throw new IllegalArgumentException("maxExportRows must be positive");
         }
-        this.piiDetector = PiiColumnAccessRule.advisory(piiPatterns, true);
+        this.piiDetector = PiiColumnAccessRule.failClosedWildcardDetector(piiPatterns);
         this.maxExportRows = maxExportRows;
     }
 
@@ -57,23 +64,28 @@ public final class PiiBulkExportGuardRule implements SqlRule {
 
     @Override
     public RuleResult detect(RuleContext context) {
+        SchemaMetadata schema = context.schemaMetadata();
         for (StatementInfo stmt : context.info().statements()) {
-            if (stmt.kind() != StatementKind.SELECT) {
+            boolean isSelect = stmt.kind() == StatementKind.SELECT;
+            if (!isSelect && !stmt.hasReturning()) {
                 continue;
             }
-            if (!(piiDetector.detect(context) instanceof RuleResult.Detected)) {
+            // O(1) fast-path: bounded SELECTs within maxExportRows skip PII column/schema scanning.
+            if (isSelect) {
+                QueryComplexity c = stmt.complexity();
+                if (stmt.hasLimit() && !c.hasUnboundedOrDynamicLimit()
+                        && c.outerLimit() != null && c.outerLimit() <= maxExportRows) {
+                    continue;
+                }
+            }
+            if (!(piiDetector.detectStatement(stmt, schema) instanceof RuleResult.Detected)) {
                 continue;
             }
-            QueryComplexity c = stmt.complexity();
-            if (stmt.hasLimit() && !c.hasUnboundedOrDynamicLimit()
-                    && c.outerLimit() != null && c.outerLimit() <= maxExportRows) {
-                continue;
-            }
-            if (isSingleTableUniquePointLookup(stmt, context.schemaMetadata())) {
+            if (isSingleTableUniquePointLookup(stmt, schema)) {
                 continue;
             }
             return RuleResult.block(
-                    "bulk PII export blocked: SELECT reading sensitive PII columns requires outer LIMIT <= "
+                    "bulk PII export blocked: statement returning sensitive PII columns requires outer LIMIT <= "
                             + maxExportRows + " or a primary-key/unique point lookup",
                     "Append LIMIT " + maxExportRows + " or filter by a unique key (WHERE id = ?)");
         }
@@ -81,9 +93,20 @@ public final class PiiBulkExportGuardRule implements SqlRule {
     }
 
     private static boolean isSingleTableUniquePointLookup(StatementInfo stmt, SchemaMetadata schema) {
-        if (schema == null || schema == SchemaMetadata.EMPTY
+        StatementKind kind = stmt.kind();
+        boolean eligibleKind = kind == StatementKind.SELECT
+                || (stmt.hasReturning() && (kind == StatementKind.UPDATE || kind == StatementKind.DELETE));
+        if (!eligibleKind
+                || schema == null || schema == SchemaMetadata.EMPTY
                 || stmt.tables().size() != 1
-                || stmt.complexity().setOperationCount() > 0) {
+                || stmt.complexity().setOperationCount() > 0
+                || stmt.scopes().size() != 1) {
+            return false;
+        }
+        QueryScopeInfo outerScope = stmt.scopes().get(0);
+        if (outerScope.kind() != kind
+                || outerScope.tableInstances().size() != 1
+                || outerScope.conjunctiveEqualityColumns().isEmpty()) {
             return false;
         }
         String tableName = stmt.tables().iterator().next();
@@ -92,43 +115,13 @@ public final class PiiBulkExportGuardRule implements SqlRule {
             return false;
         }
         TableMetadata tm = metaOpt.get();
-        QueryScopeInfo outerScope = null;
-        int selectScopeCount = 0;
-        for (QueryScopeInfo s : stmt.scopes()) {
-            if (s.kind() == StatementKind.SELECT) {
-                selectScopeCount++;
-                outerScope = s;
+        Set<String> singleValueEqCols = new HashSet<>(outerScope.conjunctiveEqualityColumns().size() * 2);
+        for (ColumnRef eq : outerScope.conjunctiveEqualityColumns()) {
+            if (!outerScope.multiValueEqualityColumns().contains(eq)) {
+                singleValueEqCols.add(eq.column().toLowerCase(Locale.ROOT));
             }
         }
-        if (selectScopeCount != 1
-                || outerScope == null
-                || outerScope.tableInstances().size() != 1
-                || outerScope.conjunctiveEqualityColumns().isEmpty()) {
-            return false;
-        }
-        for (IndexMetadata idx : tm.indexes()) {
-            if ((!idx.primaryKey() && !idx.unique()) || idx.columns().isEmpty()) {
-                continue;
-            }
-            boolean allCovered = true;
-            for (String idxCol : idx.columns()) {
-                boolean matched = false;
-                for (ColumnRef eq : outerScope.conjunctiveEqualityColumns()) {
-                    if (eq.column().equalsIgnoreCase(idxCol)
-                            && !outerScope.multiValueEqualityColumns().contains(eq)) {
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    allCovered = false;
-                    break;
-                }
-            }
-            if (allCovered) {
-                return true;
-            }
-        }
-        return false;
+        // Rejects partial unique indexes (idx.partial()) and composite expression indexes (!idx.expressions().isEmpty()).
+        return tm.hasUniqueOrPrimaryKeyCoveredBy(singleValueEqCols);
     }
 }

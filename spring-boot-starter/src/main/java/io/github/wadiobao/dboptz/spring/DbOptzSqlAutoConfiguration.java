@@ -12,6 +12,9 @@ import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.metrics.MicrometerOptzMetrics;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
+import io.github.wadiobao.dboptz.sql.api.dialect.GenericSqlDialect;
+import io.github.wadiobao.dboptz.sql.api.dialect.SqlDialect;
+import io.github.wadiobao.dboptz.sql.api.dialect.SqlDialectLoader;
 import io.github.wadiobao.dboptz.sql.api.pack.RulePack;
 import io.github.wadiobao.dboptz.sql.api.pack.RulePackLoader;
 import io.github.wadiobao.dboptz.sql.api.parse.ParserConfig;
@@ -76,7 +79,16 @@ public class DbOptzSqlAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public ParserConfig dbOptzParserConfig(DbOptzProperties properties) {
-        return properties.getParser().toParserConfig();
+        SqlDialect sqlDialect = resolveSqlDialect(properties.getDialect());
+        return properties.getParser().toParserConfig().withDialect(sqlDialect);
+    }
+
+    private static SqlDialect resolveSqlDialect(String configuredDialect) {
+        String key = configuredDialect == null ? "auto" : configuredDialect.trim().toLowerCase(Locale.ROOT);
+        if (key.isEmpty() || "auto".equals(key)) {
+            return SqlDialectLoader.defaultDialect();
+        }
+        return SqlDialectLoader.findById(key).orElse(GenericSqlDialect.INSTANCE);
     }
 
     @Bean
