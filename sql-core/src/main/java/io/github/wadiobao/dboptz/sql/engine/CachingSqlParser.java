@@ -13,7 +13,6 @@ import io.github.wadiobao.dboptz.sql.internal.parse.JSqlParserBackend;
 import java.util.Comparator;
 import java.util.Objects;
 import java.util.ServiceLoader;
-import java.util.function.Function;
 
 /**
  * Standard {@link SqlStatementParser} combining length/blank guards, weight-bounded caching via
@@ -32,8 +31,6 @@ public final class CachingSqlParser implements SqlStatementParser {
     private final ParserConfig config;
     private final SqlParserBackend backend;
     private final OptzCache<String, SqlStatementInfo> cache;
-    /** Pre-bound loader eliminates per-call lambda allocation on warm cache hits. */
-    private final Function<String, SqlStatementInfo> loader = this::parseUncached;
 
     /**
      * Creates a parser with explicit backend and cache factory.
@@ -113,7 +110,17 @@ public final class CachingSqlParser implements SqlStatementParser {
             return SqlStatementInfo.failed(ParseStatus.TOO_LONG,
                     "sql longer than " + config.maxSqlLength() + " characters");
         }
-        return cache.get(sql, loader);
+        SqlStatementInfo cached = cache.getIfPresent(sql);
+        if (cached != null) {
+            return cached;
+        }
+        SqlStatementInfo parsed = parseUncached(sql);
+        // Never cache transient TIMEOUT results: doing so under expireAfterAccess would poison
+        // legitimate queries into permanent fail-closed DoS whenever retries keep refreshing TTL.
+        if (parsed.status() != ParseStatus.TIMEOUT) {
+            cache.put(sql, parsed);
+        }
+        return parsed;
     }
 
     @Override

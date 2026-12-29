@@ -3,10 +3,12 @@ package io.github.wadiobao.dboptz.sql.rule.guard;
 import io.github.wadiobao.dboptz.sql.api.ColumnRef;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
+import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.kernel.api.RuleResult;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.StatementInfo;
+import io.github.wadiobao.dboptz.sql.api.StatementKind;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -124,16 +126,46 @@ public final class TableColumnAllowlistRule implements SqlRule {
                     "Explicitly list only the allowed columns");
         }
 
+        // Positional INSERT (without explicit target column list) can write arbitrary disallowed
+        // columns by ordinal position and must be blocked fail-closed on restricted tables.
+        for (QueryScopeInfo scope : statement.scopes()) {
+            if (scope.kind() == StatementKind.INSERT && !scope.hasExplicitInsertColumns()) {
+                for (String rawTable : scope.tables()) {
+                    String normalized = normalizeIdentifier(rawTable);
+                    if (restrictedTables.contains(normalized)) {
+                        return RuleResult.block(
+                                "positional INSERT without an explicit column list is not permitted on restricted table "
+                                        + sanitizeForMessage(normalized),
+                                "Explicitly list only the allowed target columns in the INSERT statement");
+                    }
+                }
+            }
+        }
+
         for (ColumnRef ref : statement.columns()) {
             String normalizedColumn = normalizeIdentifier(ref.column());
             if (ref.table() != null) {
                 String normalizedTable = normalizeIdentifier(ref.table());
                 Set<String> allowedCols = allowedColumnsByTable.get(normalizedTable);
-                if (allowedCols != null && !allowedCols.contains(normalizedColumn)) {
-                    return RuleResult.block(
-                            "column is not on the allow-list for table " + sanitizeForMessage(normalizedTable)
-                                    + ": " + sanitizeForMessage(normalizedColumn),
-                            "Only reference columns configured in the allow-list for this table");
+                if (allowedCols != null) {
+                    if (!allowedCols.contains(normalizedColumn)) {
+                        return RuleResult.block(
+                                "column is not on the allow-list for table " + sanitizeForMessage(normalizedTable)
+                                        + ": " + sanitizeForMessage(normalizedColumn),
+                                "Only reference columns configured in the allow-list for this table");
+                    }
+                } else if (!referencedTables.contains(normalizedTable)) {
+                    // Fail-closed: qualified reference could not be resolved to an unrestricted
+                    // table in this statement; verify conservatively against all restricted tables.
+                    for (String restricted : restrictedTables) {
+                        Set<String> restrictedAllowed = allowedColumnsByTable.get(restricted);
+                        if (!restrictedAllowed.contains(normalizedColumn)) {
+                            return RuleResult.block(
+                                    "column with unresolved qualifier is not permitted across restricted tables: "
+                                            + sanitizeForMessage(normalizedColumn),
+                                    "Qualify column names with their table name or alias and use only allowed columns");
+                        }
+                    }
                 }
             } else if (referencedTables.size() == 1) {
                 String singleTable = referencedTables.iterator().next();

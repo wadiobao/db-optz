@@ -134,7 +134,8 @@ public final class PostgresMetadataDialect implements MetadataDialect {
                    k.attnum,
                    CASE WHEN k.attnum > 0 THEN a.attname
                         ELSE pg_catalog.pg_get_indexdef(i.indexrelid, k.pos::int, true)
-                   END AS key_def
+                   END AS key_def,
+                   (i.indpred IS NOT NULL) AS is_partial
             FROM pg_catalog.pg_index i
             JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
             JOIN pg_catalog.pg_am am ON am.oid = ic.relam
@@ -202,7 +203,8 @@ public final class PostgresMetadataDialect implements MetadataDialect {
                    k.attnum,
                    CASE WHEN k.attnum > 0 THEN a.attname
                         ELSE pg_catalog.pg_get_indexdef(i.indexrelid, k.pos::int, true)
-                   END AS key_def
+                   END AS key_def,
+                   (i.indpred IS NOT NULL) AS is_partial
             FROM pg_catalog.pg_index i
             JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
             JOIN pg_catalog.pg_am am ON am.oid = ic.relam
@@ -447,9 +449,10 @@ public final class PostgresMetadataDialect implements MetadataDialect {
                     boolean primary = rs.getBoolean(4);
                     short attnum = rs.getShort(6);
                     String keyDef = rs.getString(7);
+                    boolean partial = rs.getBoolean(8);
 
                     IndexBuilder builder = builders.computeIfAbsent(
-                            idxName, n -> new IndexBuilder(n, am, unique, primary));
+                            idxName, n -> new IndexBuilder(n, am, unique, primary, partial));
                     if (attnum > 0 && keyDef != null) {
                         builder.columns.add(stripQuotes(keyDef).toLowerCase(Locale.ROOT));
                     } else if (attnum == 0 && keyDef != null) {
@@ -460,7 +463,8 @@ public final class PostgresMetadataDialect implements MetadataDialect {
         }
         List<IndexMetadata> result = new ArrayList<>(builders.size());
         for (IndexBuilder b : builders.values()) {
-            result.add(new IndexMetadata(b.name, b.accessMethod, b.columns, b.expressions, b.unique, b.primary));
+            result.add(new IndexMetadata(
+                    b.name, b.accessMethod, b.columns, b.expressions, b.unique, b.primary, b.partial));
         }
         return result;
     }
@@ -532,9 +536,10 @@ public final class PostgresMetadataDialect implements MetadataDialect {
                     boolean primary = rs.getBoolean(5);
                     short attnum = rs.getShort(7);
                     String keyDef = rs.getString(8);
+                    boolean partial = rs.getBoolean(9);
                     Map<String, IndexBuilder> byName = buildersByOid.computeIfAbsent(oid, k -> new LinkedHashMap<>());
                     IndexBuilder builder = byName.computeIfAbsent(
-                            idxName, n -> new IndexBuilder(n, am, unique, primary));
+                            idxName, n -> new IndexBuilder(n, am, unique, primary, partial));
                     if (attnum > 0 && keyDef != null) {
                         builder.columns.add(stripQuotes(keyDef).toLowerCase(Locale.ROOT));
                     } else if (attnum == 0 && keyDef != null) {
@@ -547,7 +552,8 @@ public final class PostgresMetadataDialect implements MetadataDialect {
         for (Map.Entry<Long, Map<String, IndexBuilder>> entry : buildersByOid.entrySet()) {
             List<IndexMetadata> list = new ArrayList<>(entry.getValue().size());
             for (IndexBuilder b : entry.getValue().values()) {
-                list.add(new IndexMetadata(b.name, b.accessMethod, b.columns, b.expressions, b.unique, b.primary));
+                list.add(new IndexMetadata(
+                        b.name, b.accessMethod, b.columns, b.expressions, b.unique, b.primary, b.partial));
             }
             result.put(entry.getKey(), list);
         }
@@ -645,14 +651,16 @@ public final class PostgresMetadataDialect implements MetadataDialect {
         final String accessMethod;
         final boolean unique;
         final boolean primary;
+        final boolean partial;
         final List<String> columns = new ArrayList<>();
         final Set<String> expressions = new HashSet<>();
 
-        IndexBuilder(String name, String accessMethod, boolean unique, boolean primary) {
+        IndexBuilder(String name, String accessMethod, boolean unique, boolean primary, boolean partial) {
             this.name = name;
             this.accessMethod = accessMethod;
             this.unique = unique;
             this.primary = primary;
+            this.partial = partial;
         }
     }
 }

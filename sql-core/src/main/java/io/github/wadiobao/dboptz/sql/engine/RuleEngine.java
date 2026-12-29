@@ -285,7 +285,7 @@ public final class RuleEngine {
                 if (mode == Mode.ENFORCE && rule.category() == RuleCategory.GUARD) {
                     findings.add(finding(rule.id(), Severity.ERROR, mode, id, "rule failed while analysing", null));
                     return blocked(findings, rule.id(), Reason.ANALYSIS_ERROR, id,
-                            "Statement blocked: a security rule failed while analysing it");
+                            "Statement blocked: a security rule failed while analysing it", info);
                 }
                 findings.add(finding(rule.id(), Severity.WARN, mode, id, "rule failed to evaluate", null));
                 continue;
@@ -303,12 +303,12 @@ public final class RuleEngine {
                         findings.add(dryRunNotice(rule.id(), id));
                     } else {
                         return blocked(findings, rule.id(), Reason.RULE_VIOLATION, id,
-                                "Statement blocked by rule " + rule.id() + ": " + detected.message());
+                                "Statement blocked by rule " + rule.id() + ": " + detected.message(), info);
                     }
                 }
             }
         }
-        return new Outcome(findings == null ? List.of() : findings, null);
+        return new Outcome(findings == null ? List.of() : findings, null, info);
     }
 
     private static boolean analysable(SqlStatementInfo info) {
@@ -349,7 +349,7 @@ public final class RuleEngine {
         if (enforcingGuard != null) {
             findings.add(finding(enforcingGuard.id(), Severity.ERROR, Mode.ENFORCE, id, "statement " + why, null));
             return blocked(findings, enforcingGuard.id(), Reason.UNPARSEABLE, id,
-                    "Statement blocked: it could not be analysed (" + info.status() + ")");
+                    "Statement blocked: it could not be analysed (" + info.status() + ")", info);
         }
         if (suppressedGuard && bypass != null) {
             safeRecordBypass("rule");
@@ -357,7 +357,7 @@ public final class RuleEngine {
         }
         findings.add(finding("ENGINE_UNANALYSABLE", Severity.WARN, Mode.OBSERVE, id,
                 "statement " + why + "; rules were skipped", null));
-        return new Outcome(findings, null);
+        return new Outcome(findings, null, info);
     }
 
     private Outcome failure(List<Finding> findings, String id, String message) {
@@ -366,18 +366,24 @@ public final class RuleEngine {
                         && runtimeControl.effectiveMode(r, modes) == Mode.ENFORCE);
         if (enforcesGuard) {
             findings.add(finding(ENGINE, Severity.ERROR, Mode.ENFORCE, id, message, null));
-            return blocked(findings, ENGINE, Reason.ANALYSIS_ERROR, id, "Statement blocked: " + message);
+            return blocked(findings, ENGINE, Reason.ANALYSIS_ERROR, id, "Statement blocked: " + message, null);
         }
         findings.add(finding(ENGINE, Severity.WARN, Mode.OBSERVE, id, message, null));
         return new Outcome(findings, null);
     }
 
-    private Outcome blocked(List<Finding> findings, String ruleId, Reason reason, String id, String message) {
+    private Outcome blocked(
+            List<Finding> findings,
+            String ruleId,
+            Reason reason,
+            String id,
+            String message,
+            SqlStatementInfo info) {
         if (runtimeControl.isDryRun()) {
             findings.add(dryRunNotice(ruleId, id));
-            return new Outcome(findings, null);
+            return new Outcome(findings, null, info);
         }
-        return new Outcome(findings, new SqlGuardViolationException(ruleId, reason, id, dialect.id(), message));
+        return new Outcome(findings, new SqlGuardViolationException(ruleId, reason, id, dialect.id(), message), info);
     }
 
     private Finding dryRunNotice(String ruleId, String id) {

@@ -30,8 +30,14 @@ import java.util.Set;
  * @param updateTargetColumns          columns assigned in {@code UPDATE ... SET col = ...}
  * @param multiValueEqualityColumns    columns constrained only via multi-value {@code IN (v1, v2, ...)}
  *                                     or {@code = ANY(?)}
- * @param selfReferencingUpdateColumns {@code UPDATE SET} target columns whose assigned RHS expression
- *                                     references the column itself (for example {@code balance = balance - ?})
+ * @param selfReferencingUpdateColumns {@code UPDATE SET} target columns assigned via strict atomic
+ *                                     relative delta ({@code target_col + delta} or
+ *                                     {@code target_col - delta} with matching qualifier and
+ *                                     non-self-referencing delta)
+ * @param conjunctiveLowerBoundColumns columns constrained by a top-level {@code AND} lower-bound
+ *                                     predicate against a bound non-negative scalar or parameter
+ *                                     ({@code col >= ?}, {@code col > ?}, {@code ? <= col},
+ *                                     {@code ? < col}, or {@code col BETWEEN start AND end})
  * @since 0.4.0
  */
 public record QueryScopeInfo(
@@ -46,7 +52,8 @@ public record QueryScopeInfo(
         boolean hasOuterJoin,
         Set<ColumnRef> updateTargetColumns,
         Set<ColumnRef> multiValueEqualityColumns,
-        Set<ColumnRef> selfReferencingUpdateColumns) {
+        Set<ColumnRef> selfReferencingUpdateColumns,
+        Set<ColumnRef> conjunctiveLowerBoundColumns) {
 
     public QueryScopeInfo {
         Objects.requireNonNull(kind, "kind");
@@ -66,6 +73,27 @@ public record QueryScopeInfo(
                 ? Set.of() : Set.copyOf(multiValueEqualityColumns);
         selfReferencingUpdateColumns = selfReferencingUpdateColumns == null || selfReferencingUpdateColumns.isEmpty()
                 ? Set.of() : Set.copyOf(selfReferencingUpdateColumns);
+        conjunctiveLowerBoundColumns = conjunctiveLowerBoundColumns == null || conjunctiveLowerBoundColumns.isEmpty()
+                ? Set.of() : Set.copyOf(conjunctiveLowerBoundColumns);
+    }
+
+    /** Backward-compatible 12-arg constructor. */
+    public QueryScopeInfo(
+            StatementKind kind,
+            Set<String> tables,
+            Map<String, String> tableInstances,
+            Set<ColumnRef> conjunctiveEqualityColumns,
+            Set<ColumnRef> conjunctiveFilterColumns,
+            Set<String> insertTargetColumns,
+            Set<String> insertNullColumns,
+            boolean hasExplicitInsertColumns,
+            boolean hasOuterJoin,
+            Set<ColumnRef> updateTargetColumns,
+            Set<ColumnRef> multiValueEqualityColumns,
+            Set<ColumnRef> selfReferencingUpdateColumns) {
+        this(kind, tables, tableInstances, conjunctiveEqualityColumns, conjunctiveFilterColumns,
+                insertTargetColumns, insertNullColumns, hasExplicitInsertColumns, hasOuterJoin,
+                updateTargetColumns, multiValueEqualityColumns, selfReferencingUpdateColumns, Set.of());
     }
 
     /** Backward-compatible 11-arg constructor. */
@@ -83,7 +111,7 @@ public record QueryScopeInfo(
             Set<ColumnRef> multiValueEqualityColumns) {
         this(kind, tables, tableInstances, conjunctiveEqualityColumns, conjunctiveFilterColumns,
                 insertTargetColumns, insertNullColumns, hasExplicitInsertColumns, hasOuterJoin,
-                updateTargetColumns, multiValueEqualityColumns, Set.of());
+                updateTargetColumns, multiValueEqualityColumns, Set.of(), Set.of());
     }
 
     /** Backward-compatible 9-arg constructor (v0.4.0). */
@@ -99,7 +127,7 @@ public record QueryScopeInfo(
             boolean hasOuterJoin) {
         this(kind, tables, tableInstances, conjunctiveEqualityColumns, conjunctiveFilterColumns,
                 insertTargetColumns, insertNullColumns, hasExplicitInsertColumns, hasOuterJoin,
-                Set.of(), Set.of(), Set.of());
+                Set.of(), Set.of(), Set.of(), Set.of());
     }
 
     /** Backward-compatible 7-arg constructor. */
@@ -113,6 +141,6 @@ public record QueryScopeInfo(
             boolean hasOuterJoin) {
         this(kind, tables, Map.of(), conjunctiveEqualityColumns, conjunctiveFilterColumns,
                 insertTargetColumns, Set.of(), hasExplicitInsertColumns, hasOuterJoin,
-                Set.of(), Set.of(), Set.of());
+                Set.of(), Set.of(), Set.of(), Set.of());
     }
 }
