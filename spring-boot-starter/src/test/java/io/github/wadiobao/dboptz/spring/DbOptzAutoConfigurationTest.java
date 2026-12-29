@@ -1,11 +1,13 @@
 package io.github.wadiobao.dboptz.spring;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.wadiobao.dboptz.kernel.api.Mode;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.kernel.api.RuleResult;
+import io.github.wadiobao.dboptz.sql.api.SqlGuardViolationException;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.sql.engine.RuleRegistry;
@@ -113,6 +115,55 @@ class DbOptzAutoConfigurationTest {
             DataSource ds = ctx.getBean(DataSource.class);
             assertThat(ds).isNotInstanceOf(SmartDataSourceProxy.class);
         }
+    }
+
+    @Test
+    void autoRegistersReadOnlyGuardRuleWhenConfiguredInRulesWithoutReadOnlyFlag() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = createContext(
+                Map.of(
+                        "db-optz.metadata.enabled", "false",
+                        "db-optz.read-only", "false",
+                        "db-optz.rules.GUARD_READ_ONLY", "ENFORCE"),
+                SampleDataSourceConfig.class)) {
+
+            RuleRegistry registry = ctx.getBean(RuleRegistry.class);
+            assertThat(registry.rules()).extracting(SqlRule::id).contains("GUARD_READ_ONLY");
+
+            DataSource ds = ctx.getBean(DataSource.class);
+            try (var conn = ds.getConnection(); var stmt = conn.createStatement()) {
+                assertThatThrownBy(() -> stmt.executeUpdate("DELETE FROM users WHERE id = 1"))
+                        .isInstanceOf(SqlGuardViolationException.class)
+                        .hasMessageContaining("GUARD_READ_ONLY");
+            }
+        }
+    }
+
+    @Test
+    void allowsExplicitGuardReadOnlyOffWithoutRegisteringIt() {
+        try (AnnotationConfigApplicationContext ctx = createContext(
+                Map.of(
+                        "db-optz.metadata.enabled", "false",
+                        "db-optz.read-only", "false",
+                        "db-optz.rules.GUARD_READ_ONLY", "OFF"),
+                SampleDataSourceConfig.class)) {
+
+            RuleRegistry registry = ctx.getBean(RuleRegistry.class);
+            assertThat(registry.rules()).extracting(SqlRule::id).doesNotContain("GUARD_READ_ONLY");
+        }
+    }
+
+    @Test
+    void failsFastOnUnknownRuleIdInRulesConfiguration() {
+        assertThatThrownBy(() -> {
+            try (AnnotationConfigApplicationContext ignored = createContext(
+                    Map.of(
+                            "db-optz.metadata.enabled", "false",
+                            "db-optz.rules.GUARD_TYPO_NON_EXISTENT", "ENFORCE"),
+                    SampleDataSourceConfig.class)) {
+                // should fail during context refresh
+            }
+        }).hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasStackTraceContaining("GUARD_TYPO_NON_EXISTENT");
     }
 
     private static AnnotationConfigApplicationContext createContext(Map<String, Object> props, Class<?>... configs) {

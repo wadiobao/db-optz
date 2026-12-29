@@ -55,7 +55,9 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
     public static final long DEFAULT_MAX_CACHE_SIZE = 1_000L;
 
     private static final int WARMUP_MAX_TABLES = 500;
-    private static final int MAX_PINNED_TAGGED_ENTRIES = 2_000;
+    static final int DEFAULT_MAX_PINNED_TAGGED_ENTRIES = 2_000;
+    static final Duration DEFAULT_FAILURE_BACKOFF = Duration.ofSeconds(5);
+    private static final int MAX_FAILURE_BACKOFF_ENTRIES = 2_048;
 
     private final DataSource dataSource;
     private final MetadataDialect dialect;
@@ -65,7 +67,10 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
      * or {@code 4x cacheTtl} hard expiry never re-opens a fail-open window for tag-driven security guards.
      */
     private final ConcurrentHashMap<String, CacheEntry> pinnedTaggedEntries = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> failureBackoffUntilNanos = new ConcurrentHashMap<>();
     private final long refreshAfterNanos;
+    private final long failureBackoffNanos;
+    private final int maxPinnedTaggedEntries;
     private final boolean nonBlockingHotPath;
     private final Set<String> inFlightKeys;
     private final ExecutorService refreshExecutor;
@@ -147,6 +152,19 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
             boolean nonBlockingHotPath,
             OptzCacheFactory cacheFactory,
             MetadataDialect dialect) {
+        this(dataSource, cacheTtl, maxCacheSize, nonBlockingHotPath, cacheFactory, dialect,
+                DEFAULT_FAILURE_BACKOFF, DEFAULT_MAX_PINNED_TAGGED_ENTRIES);
+    }
+
+    JdbcMetadataExtractor(
+            DataSource dataSource,
+            Duration cacheTtl,
+            long maxCacheSize,
+            boolean nonBlockingHotPath,
+            OptzCacheFactory cacheFactory,
+            MetadataDialect dialect,
+            Duration failureBackoff,
+            int maxPinnedTaggedEntries) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
         this.dialect = Objects.requireNonNull(dialect, "dialect");
         Objects.requireNonNull(cacheTtl, "cacheTtl");
@@ -156,9 +174,18 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
         if (maxCacheSize <= 0) {
             throw new IllegalArgumentException("maxCacheSize must be > 0");
         }
+        Objects.requireNonNull(failureBackoff, "failureBackoff");
+        if (failureBackoff.isNegative()) {
+            throw new IllegalArgumentException("failureBackoff must not be negative");
+        }
+        if (maxPinnedTaggedEntries <= 0) {
+            throw new IllegalArgumentException("maxPinnedTaggedEntries must be > 0");
+        }
         Objects.requireNonNull(cacheFactory, "cacheFactory");
         this.nonBlockingHotPath = nonBlockingHotPath;
         this.refreshAfterNanos = cacheTtl.toNanos();
+        this.failureBackoffNanos = failureBackoff.toNanos();
+        this.maxPinnedTaggedEntries = maxPinnedTaggedEntries;
         // Hard expiry is 4x soft refresh in non-blocking mode so stale entries keep serving while refreshing.
         Duration hardExpiry = nonBlockingHotPath ? cacheTtl.multipliedBy(4) : cacheTtl;
         this.cache = cacheFactory.createSizeBounded(maxCacheSize, hardExpiry, true);
@@ -213,9 +240,14 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
             return Optional.empty();
         }
 
-        // Synchronous path (rewriter/ITs): do NOT cache transient SQLException failures.
+        // Synchronous path (rewriter/ITs): do NOT cache transient SQLException failures for the full TTL,
+        // but still honor short failure backoff when configured to avoid hammering an unhealthy pool.
+        if (isInFailureBackoff(cacheKey)) {
+            return Optional.empty();
+        }
         Optional<TableMetadata> loaded = loadTableOrNull(effectiveSchema, normTable);
         if (loaded == null) {
+            recordFailureBackoff(cacheKey);
             return Optional.empty();
         }
         cacheLoaded(cacheKey, loaded);
@@ -223,7 +255,7 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
     }
 
     private void triggerAsyncLoad(String cacheKey, String schema, String table) {
-        if (refreshExecutor == null || !inFlightKeys.add(cacheKey)) {
+        if (refreshExecutor == null || isInFailureBackoff(cacheKey) || !inFlightKeys.add(cacheKey)) {
             return;
         }
         try {
@@ -232,6 +264,8 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
                     Optional<TableMetadata> loaded = loadTableOrNull(schema, table);
                     if (loaded != null) {
                         cacheLoaded(cacheKey, loaded);
+                    } else {
+                        recordFailureBackoff(cacheKey);
                     }
                 } finally {
                     inFlightKeys.remove(cacheKey);
@@ -244,22 +278,81 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
 
     private void cacheLoaded(String requestedKey, Optional<TableMetadata> loaded) {
         CacheEntry entry = new CacheEntry(loaded, System.nanoTime());
+        failureBackoffUntilNanos.remove(requestedKey);
         cache.put(requestedKey, entry);
         boolean tagged = loaded.isPresent() && hasAnySemanticTag(loaded.get());
-        if (tagged && pinnedTaggedEntries.size() < MAX_PINNED_TAGGED_ENTRIES) {
-            pinnedTaggedEntries.put(requestedKey, entry);
+        if (tagged) {
+            putPinnedIfAllowed(requestedKey, entry);
+        } else {
+            CacheEntry removed = pinnedTaggedEntries.remove(requestedKey);
+            if (removed != null && removed.value().isPresent()) {
+                TableMetadata prev = removed.value().get();
+                String prevCanonical = prev.schema().toLowerCase(Locale.ROOT)
+                        + ":" + prev.tableName().toLowerCase(Locale.ROOT);
+                if (!prevCanonical.equals(requestedKey)) {
+                    pinnedTaggedEntries.remove(prevCanonical, removed);
+                }
+            }
         }
         // Also populate canonical schema:table key when loaded via unqualified name to avoid duplicate loads.
         if (loaded.isPresent()) {
             TableMetadata tm = loaded.get();
             String canonical = tm.schema().toLowerCase(Locale.ROOT) + ":" + tm.tableName().toLowerCase(Locale.ROOT);
             if (!canonical.equals(requestedKey)) {
+                failureBackoffUntilNanos.remove(canonical);
                 cache.put(canonical, entry);
-                if (tagged && pinnedTaggedEntries.size() < MAX_PINNED_TAGGED_ENTRIES) {
-                    pinnedTaggedEntries.put(canonical, entry);
+                if (tagged) {
+                    putPinnedIfAllowed(canonical, entry);
+                } else {
+                    pinnedTaggedEntries.remove(canonical);
+                }
+            } else if (!tagged) {
+                String unqual = tm.tableName().toLowerCase(Locale.ROOT);
+                CacheEntry existingUnqual = pinnedTaggedEntries.get(unqual);
+                if (existingUnqual != null
+                        && existingUnqual.value().isPresent()
+                        && existingUnqual.value().get().schema().equalsIgnoreCase(tm.schema())) {
+                    pinnedTaggedEntries.remove(unqual, existingUnqual);
                 }
             }
         }
+    }
+
+    private void putPinnedIfAllowed(String key, CacheEntry entry) {
+        if (pinnedTaggedEntries.containsKey(key) || pinnedTaggedEntries.size() < maxPinnedTaggedEntries) {
+            pinnedTaggedEntries.put(key, entry);
+        }
+    }
+
+    private void recordFailureBackoff(String cacheKey) {
+        if (failureBackoffNanos <= 0L) {
+            return;
+        }
+        long now = System.nanoTime();
+        long until = now + failureBackoffNanos;
+        if (failureBackoffUntilNanos.size() >= MAX_FAILURE_BACKOFF_ENTRIES
+                && !failureBackoffUntilNanos.containsKey(cacheKey)) {
+            failureBackoffUntilNanos.entrySet().removeIf(e -> (e.getValue() - now) <= 0L);
+            if (failureBackoffUntilNanos.size() >= MAX_FAILURE_BACKOFF_ENTRIES) {
+                return;
+            }
+        }
+        failureBackoffUntilNanos.put(cacheKey, until);
+    }
+
+    private boolean isInFailureBackoff(String cacheKey) {
+        if (failureBackoffNanos <= 0L) {
+            return false;
+        }
+        Long until = failureBackoffUntilNanos.get(cacheKey);
+        if (until == null) {
+            return false;
+        }
+        if ((until - System.nanoTime()) > 0L) {
+            return true;
+        }
+        failureBackoffUntilNanos.remove(cacheKey, until);
+        return false;
     }
 
     private static boolean hasAnySemanticTag(TableMetadata tm) {
@@ -277,6 +370,7 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
     /** Clears all cached and pinned table metadata entries. */
     public void invalidateAll() {
         pinnedTaggedEntries.clear();
+        failureBackoffUntilNanos.clear();
         cache.invalidateAll();
     }
 
@@ -309,16 +403,12 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
                 CacheEntry entry = new CacheEntry(Optional.of(tm), now);
                 String canonical = tm.schema().toLowerCase(Locale.ROOT) + ":" + tm.tableName().toLowerCase(Locale.ROOT);
                 cache.put(canonical, entry);
-                if (pinnedTaggedEntries.size() < MAX_PINNED_TAGGED_ENTRIES) {
-                    pinnedTaggedEntries.put(canonical, entry);
-                }
+                putPinnedIfAllowed(canonical, entry);
                 if (item.eligibleForUnqualifiedKey()
                         && claimedUnqualified.add(tm.tableName().toLowerCase(Locale.ROOT))) {
                     String unqual = tm.tableName().toLowerCase(Locale.ROOT);
                     cache.put(unqual, entry);
-                    if (pinnedTaggedEntries.size() < MAX_PINNED_TAGGED_ENTRIES) {
-                        pinnedTaggedEntries.put(unqual, entry);
-                    }
+                    putPinnedIfAllowed(unqual, entry);
                 }
             }
             LOG.info("bulk pre-loaded {} tagged table(s) into metadata cache via dialect '{}'",

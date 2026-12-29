@@ -87,6 +87,9 @@ public class DbOptzProperties {
     /** Shift-left testing helper settings (e.g. {@code @AssertDbOptzClean} finding recorder). */
     private Testing testing = new Testing();
 
+    /** Spring Boot Actuator endpoint ({@code /actuator/dboptz}) security settings. */
+    private Actuator actuator = new Actuator();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -229,6 +232,14 @@ public class DbOptzProperties {
 
     public void setTesting(Testing testing) {
         this.testing = testing;
+    }
+
+    public Actuator getActuator() {
+        return actuator;
+    }
+
+    public void setActuator(Actuator actuator) {
+        this.actuator = actuator;
     }
 
     public static class Lint {
@@ -496,6 +507,7 @@ public class DbOptzProperties {
         private List<String> excludeBeanNames = new ArrayList<>(
                 List.of("flywayDataSource", "liquibaseDataSource"));
         private boolean unwrapForMigrations = true;
+        private boolean allowVendorUnwrap = false;
 
         public List<String> getExcludeBeanNames() {
             return excludeBeanNames;
@@ -511,6 +523,14 @@ public class DbOptzProperties {
 
         public void setUnwrapForMigrations(boolean unwrapForMigrations) {
             this.unwrapForMigrations = unwrapForMigrations;
+        }
+
+        public boolean isAllowVendorUnwrap() {
+            return allowVendorUnwrap;
+        }
+
+        public void setAllowVendorUnwrap(boolean allowVendorUnwrap) {
+            this.allowVendorUnwrap = allowVendorUnwrap;
         }
     }
 
@@ -570,6 +590,24 @@ public class DbOptzProperties {
 
         public void setRecordFindings(boolean recordFindings) {
             this.recordFindings = recordFindings;
+        }
+    }
+
+    public static class Actuator {
+
+        /**
+         * Enables mutating {@code @WriteOperation} calls on {@code /actuator/dboptz} (runtime
+         * kill-switch, dry-run toggle, and per-rule mode overrides). Disabled by default so
+         * wildcard Actuator exposure does not silently open a runtime security kill-switch.
+         */
+        private boolean allowWrite = false;
+
+        public boolean isAllowWrite() {
+            return allowWrite;
+        }
+
+        public void setAllowWrite(boolean allowWrite) {
+            this.allowWrite = allowWrite;
         }
     }
 }

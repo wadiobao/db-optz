@@ -32,6 +32,7 @@ public final class SmartDataSourceProxy implements DataSource {
     private final AsyncExplainAnalyzer explainAnalyzer;
     private final TransactionMonitorConfig transactionMonitorConfig;
     private final Clock clock;
+    private final boolean allowVendorUnwrap;
 
     /**
      * Creates a proxy without a {@link FindingPublisher} (blocking still throws exceptions).
@@ -87,7 +88,32 @@ public final class SmartDataSourceProxy implements DataSource {
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer,
             TransactionMonitorConfig transactionMonitorConfig) {
-        this(delegate, engine, publisher, explainAnalyzer, transactionMonitorConfig, Clock.systemUTC());
+        this(delegate, engine, publisher, explainAnalyzer, transactionMonitorConfig, Clock.systemUTC(), false);
+    }
+
+    /**
+     * Creates a proxy with optional {@link FindingPublisher}, {@link AsyncExplainAnalyzer},
+     * {@link TransactionMonitorConfig}, and explicit control over vendor {@code unwrap()} /
+     * {@code isWrapperFor()} delegation.
+     *
+     * @param delegate                 underlying data source; never {@code null}
+     * @param engine                   rule engine used to evaluate SQL statements; never {@code null}
+     * @param publisher                optional finding publisher; may be {@code null}
+     * @param explainAnalyzer          optional async EXPLAIN analyzer; may be {@code null}
+     * @param transactionMonitorConfig transaction/N+1 monitor configuration; {@code null} disables
+     * @param allowVendorUnwrap        when {@code false} (recommended default), blocks unwrapping to
+     *                                 vendor/driver types not satisfied by the proxy itself
+     * @since 0.5.0
+     */
+    public SmartDataSourceProxy(
+            DataSource delegate,
+            RuleEngine engine,
+            FindingPublisher publisher,
+            AsyncExplainAnalyzer explainAnalyzer,
+            TransactionMonitorConfig transactionMonitorConfig,
+            boolean allowVendorUnwrap) {
+        this(delegate, engine, publisher, explainAnalyzer, transactionMonitorConfig, Clock.systemUTC(),
+                allowVendorUnwrap);
     }
 
     SmartDataSourceProxy(
@@ -97,6 +123,17 @@ public final class SmartDataSourceProxy implements DataSource {
             AsyncExplainAnalyzer explainAnalyzer,
             TransactionMonitorConfig transactionMonitorConfig,
             Clock clock) {
+        this(delegate, engine, publisher, explainAnalyzer, transactionMonitorConfig, clock, false);
+    }
+
+    SmartDataSourceProxy(
+            DataSource delegate,
+            RuleEngine engine,
+            FindingPublisher publisher,
+            AsyncExplainAnalyzer explainAnalyzer,
+            TransactionMonitorConfig transactionMonitorConfig,
+            Clock clock,
+            boolean allowVendorUnwrap) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.engine = Objects.requireNonNull(engine, "engine");
         this.publisher = publisher;
@@ -105,6 +142,16 @@ public final class SmartDataSourceProxy implements DataSource {
                 ? TransactionMonitorConfig.disabled()
                 : transactionMonitorConfig;
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.allowVendorUnwrap = allowVendorUnwrap;
+    }
+
+    /**
+     * Returns whether vendor {@code unwrap()} / {@code isWrapperFor()} delegation is enabled.
+     *
+     * @return {@code true} only if explicitly opted in
+     */
+    public boolean isAllowVendorUnwrap() {
+        return allowVendorUnwrap;
     }
 
     /**
@@ -119,14 +166,15 @@ public final class SmartDataSourceProxy implements DataSource {
     @Override
     public Connection getConnection() throws SQLException {
         return JdbcProxyHandlers.wrapConnection(
-                delegate.getConnection(), engine, publisher, explainAnalyzer, transactionMonitorConfig, clock);
+                delegate.getConnection(),
+                engine, publisher, explainAnalyzer, transactionMonitorConfig, clock, allowVendorUnwrap);
     }
 
     @Override
     public Connection getConnection(String username, String password) throws SQLException {
         return JdbcProxyHandlers.wrapConnection(
                 delegate.getConnection(username, password),
-                engine, publisher, explainAnalyzer, transactionMonitorConfig, clock);
+                engine, publisher, explainAnalyzer, transactionMonitorConfig, clock, allowVendorUnwrap);
     }
 
     @Override
@@ -156,14 +204,23 @@ public final class SmartDataSourceProxy implements DataSource {
 
     @Override
     public <T> T unwrap(Class<T> iface) throws SQLException {
+        Objects.requireNonNull(iface, "iface");
         if (iface.isInstance(this)) {
             return iface.cast(this);
         }
-        return delegate.unwrap(iface);
+        if (allowVendorUnwrap) {
+            return delegate.unwrap(iface);
+        }
+        throw new SQLException("Unwrapping SmartDataSourceProxy to " + iface.getName()
+                + " is blocked to prevent bypassing db-optz guards (enable allowVendorUnwrap to opt in)");
     }
 
     @Override
     public boolean isWrapperFor(Class<?> iface) throws SQLException {
-        return iface.isInstance(this) || delegate.isWrapperFor(iface);
+        Objects.requireNonNull(iface, "iface");
+        if (iface.isInstance(this)) {
+            return true;
+        }
+        return allowVendorUnwrap && delegate.isWrapperFor(iface);
     }
 }

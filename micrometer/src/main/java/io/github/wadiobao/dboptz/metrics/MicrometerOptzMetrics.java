@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Engine-agnostic Micrometer instrumentation adapter for {@code db-optz}.
@@ -43,7 +44,8 @@ public final class MicrometerOptzMetrics implements GuardListener, ExplainMetric
     private final Counter bypassOtherCounter;
     private final Map<ParseStatus, Counter> parseFailureCounters = new EnumMap<>(ParseStatus.class);
     private final Map<Result, Counter> explainCounters = new EnumMap<>(Result.class);
-    private final ConcurrentHashMap<String, Counter[]> findingCountersByRule = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicReferenceArray<Counter>> findingCountersByRule =
+            new ConcurrentHashMap<>();
     private final AtomicInteger registeredRuleSlots = new AtomicInteger();
     private final Counter[] otherFindingCounters = new Counter[MATRIX_SIZE];
 
@@ -142,7 +144,7 @@ public final class MicrometerOptzMetrics implements GuardListener, ExplainMetric
         Objects.requireNonNull(finding, "finding");
         int idx = matrixIndex(finding.severity(), finding.mode());
         String ruleId = finding.ruleId();
-        Counter[] slot = findingCountersByRule.get(ruleId);
+        AtomicReferenceArray<Counter> slot = findingCountersByRule.get(ruleId);
         if (slot == null) {
             slot = tryAllocateRuleSlot(ruleId);
         }
@@ -150,10 +152,10 @@ public final class MicrometerOptzMetrics implements GuardListener, ExplainMetric
             otherFindingCounters[idx].increment();
             return;
         }
-        Counter counter = slot[idx];
+        Counter counter = slot.getAcquire(idx);
         if (counter == null) {
             synchronized (slot) {
-                counter = slot[idx];
+                counter = slot.getAcquire(idx);
                 if (counter == null) {
                     counter = Counter.builder("dboptz.findings.total")
                             .description("Total findings emitted by db-optz rules and explain analyzers")
@@ -161,15 +163,15 @@ public final class MicrometerOptzMetrics implements GuardListener, ExplainMetric
                             .tag("severity", finding.severity().name())
                             .tag("mode", finding.mode().name())
                             .register(registry);
-                    slot[idx] = counter;
+                    slot.setRelease(idx, counter);
                 }
             }
         }
         counter.increment();
     }
 
-    private Counter[] tryAllocateRuleSlot(String ruleId) {
-        Counter[] existing = findingCountersByRule.get(ruleId);
+    private AtomicReferenceArray<Counter> tryAllocateRuleSlot(String ruleId) {
+        AtomicReferenceArray<Counter> existing = findingCountersByRule.get(ruleId);
         if (existing != null) {
             return existing;
         }
@@ -179,8 +181,8 @@ public final class MicrometerOptzMetrics implements GuardListener, ExplainMetric
                 return null;
             }
             if (registeredRuleSlots.compareAndSet(current, current + 1)) {
-                Counter[] fresh = new Counter[MATRIX_SIZE];
-                Counter[] prev = findingCountersByRule.putIfAbsent(ruleId, fresh);
+                AtomicReferenceArray<Counter> fresh = new AtomicReferenceArray<>(MATRIX_SIZE);
+                AtomicReferenceArray<Counter> prev = findingCountersByRule.putIfAbsent(ruleId, fresh);
                 if (prev != null) {
                     registeredRuleSlots.decrementAndGet();
                     return prev;
