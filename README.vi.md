@@ -4,8 +4,8 @@
 
 **Thư viện bảo vệ SQL theo nguyên tắc fail-closed, kiểm tra anti-pattern hiệu năng PostgreSQL, rewrite SQL có chứng minh an toàn và phân tích `EXPLAIN (FORMAT JSON)` bất đồng bộ cho Java 17+ & Spring Boot 3.**
 
-[![CI](https://github.com/wadiobao/sql-optz/actions/workflows/ci.yml/badge.svg)](https://github.com/wadiobao/sql-optz/actions/workflows/ci.yml)
-[![Maven Central](https://img.shields.io/maven-central/v/io.github.wadiobao/sql-optz-spring-boot-starter?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.wadiobao/sql-optz-spring-boot-starter)
+[![CI](https://github.com/wadiobao/db-optz/actions/workflows/ci.yml/badge.svg)](https://github.com/wadiobao/db-optz/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.wadiobao/db-optz-spring-boot-starter?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.wadiobao/db-optz-spring-boot-starter)
 [![Java](https://img.shields.io/badge/Java-17%2B-ED8B00?logo=openjdk&logoColor=white)](https://adoptium.net/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)

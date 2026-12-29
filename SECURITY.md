@@ -6,8 +6,8 @@ Security fixes and dependency CVE patches are applied to the latest minor releas
 
 | Version | Java | Spring Boot | PostgreSQL | Supported |
 |---|---|---|---|---|
-| `0.2.x` | 17+ | 3.x (3.5.x tested) | 15 / 16 / 17 | Yes |
-| `0.1.x` | 17+ | 3.x | 15 / 16 / 17 | Security fixes only |
+| `0.5.x` (`db-optz`) | 17+ | 3.x (3.5.x tested) | 15 / 16 / 17 | Yes |
+| `0.4.x` (`sql-optz`) | 17+ | 3.x | 15 / 16 / 17 | Security fixes only |
 
 ## Security Model & Scope
 
@@ -27,7 +27,7 @@ Please review [docs/limitations.md](docs/limitations.md) for documented parser b
 If you discover a guard bypass, SQL literal leakage bug, parser DoS vector, or dependency vulnerability:
 
 1. **Do not open a public GitHub issue** with exploit details.
-2. Report it privately via [GitHub Security Advisories](https://github.com/wadiobao/sql-optz/security/advisories/new) on `wadiobao/sql-optz`.
+2. Report it privately via [GitHub Security Advisories](https://github.com/wadiobao/db-optz/security/advisories/new) on `wadiobao/db-optz`.
 3. Include:
    - Affected `db-optz` version and active rule configuration (`Mode`, `strict-semicolon`, `ParserConfig`).
    - Minimal reproducing SQL statement or JUnit test case.

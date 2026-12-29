@@ -11,7 +11,7 @@
 
   <name>db-optz</name>
   <description>Fail-closed database security guard, performance linter, provably-safe SQL rewriter, and async EXPLAIN analyzer for Java 17+ and Spring Boot 3.</description>
-  <url>https://github.com/wadiobao/sql-optz</url>
+  <url>https://github.com/wadiobao/db-optz</url>
 
   <licenses>
     <license>
@@ -30,9 +30,9 @@
   </developers>
 
   <scm>
-    <url>https://github.com/wadiobao/sql-optz</url>
-    <connection>scm:git:https://github.com/wadiobao/sql-optz.git</connection>
-    <developerConnection>scm:git:git@github.com:wadiobao/sql-optz.git</developerConnection>
+    <url>https://github.com/wadiobao/db-optz</url>
+    <connection>scm:git:https://github.com/wadiobao/db-optz.git</connection>
+    <developerConnection>scm:git:git@github.com:wadiobao/db-optz.git</developerConnection>
     <tag>HEAD</tag>
   </scm>
 
