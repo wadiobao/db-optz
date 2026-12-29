@@ -1,0 +1,57 @@
+name: javadoc
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-javadoc:
+    name: Build aggregated Javadoc
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+
+      - name: Generate multi-module aggregated Javadoc
+        run: ./mvnw -B -ntp compile javadoc:aggregate
+
+      - name: Prepare GitHub Pages artifact
+        run: |
+          mkdir -p target/pages-site
+          cp -r target/reports/apidocs/* target/pages-site/
+          touch target/pages-site/.nojekyll
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/pages-site
+
+  deploy:
+    name: Deploy Javadoc to GitHub Pages
+    needs: build-javadoc
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

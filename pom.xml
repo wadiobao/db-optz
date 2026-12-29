@@ -231,6 +231,44 @@
           <artifactId>maven-deploy-plugin</artifactId>
           <version>3.2.0</version>
         </plugin>
+        <plugin>
+          <artifactId>maven-javadoc-plugin</artifactId>
+          <version>3.11.2</version>
+          <configuration>
+            <doclint>none</doclint>
+            <quiet>true</quiet>
+            <source>17</source>
+            <windowtitle>db-optz ${project.version} API</windowtitle>
+            <doctitle>db-optz ${project.version} — Multi-Module Public API</doctitle>
+            <excludePackageNames>*.internal:*.internal.*:io.github.wadiobao.dboptz.testkit:io.github.wadiobao.dboptz.testkit.*:io.github.wadiobao.dboptz.bench:io.github.wadiobao.dboptz.bench.*</excludePackageNames>
+            <groups>
+              <group>
+                <title>Kernel (Database-Agnostic Governance)</title>
+                <packages>io.github.wadiobao.dboptz.kernel:io.github.wadiobao.dboptz.kernel.*</packages>
+              </group>
+              <group>
+                <title>SQL Core &amp; Dialect SPI</title>
+                <packages>io.github.wadiobao.dboptz.sql:io.github.wadiobao.dboptz.sql.*</packages>
+              </group>
+              <group>
+                <title>JDBC Proxy &amp; Telemetry</title>
+                <packages>io.github.wadiobao.dboptz.jdbc:io.github.wadiobao.dboptz.jdbc.*:io.github.wadiobao.dboptz.metrics:io.github.wadiobao.dboptz.metrics.*</packages>
+              </group>
+              <group>
+                <title>SQL Dialects</title>
+                <packages>io.github.wadiobao.dboptz.dialect.*</packages>
+              </group>
+              <group>
+                <title>Domain Rule Packs</title>
+                <packages>io.github.wadiobao.dboptz.pack.*</packages>
+              </group>
+              <group>
+                <title>Spring Boot Starter &amp; Shift-Left JUnit 5</title>
+                <packages>io.github.wadiobao.dboptz.spring:io.github.wadiobao.dboptz.spring.*:io.github.wadiobao.dboptz.junit:io.github.wadiobao.dboptz.junit.*</packages>
+              </group>
+            </groups>
+          </configuration>
+        </plugin>
       </plugins>
     </pluginManagement>
 
@@ -331,10 +369,6 @@
           </plugin>
           <plugin>
             <artifactId>maven-javadoc-plugin</artifactId>
-            <version>3.8.0</version>
-            <configuration>
-              <doclint>none</doclint>
-            </configuration>
             <executions>
               <execution>
                 <id>attach-javadocs</id>
