@@ -12,11 +12,8 @@ import java.util.Set;
  *
  * @param kind                   the category of the outermost statement; never {@code null}
  * @param tables                 names of all tables the statement refers to; never {@code null}
- * @param modifiedTables         names of tables targeted by non-append mutations ({@code UPDATE},
- *                               {@code DELETE}, {@code TRUNCATE}, {@code MERGE}, {@code DROP},
- *                               {@code ALTER}), including inside {@code WITH} CTEs; excludes
- *                               {@code INSERT} targets; never {@code null}
- * @param columns                column references extracted from the statement; never {@code null}
+ * @param modifiedTables         names of tables targeted by non-append mutations; never {@code null}
+ * @param columns                all column references extracted from the statement; never {@code null}
  * @param functionsOnColumns     function-wrapped column references in {@code WHERE}/{@code JOIN ON}
  * @param hasWhere               {@code true} if a {@code SELECT}, {@code UPDATE} or {@code DELETE}
  *                               has a {@code WHERE} clause
@@ -35,6 +32,8 @@ import java.util.Set;
  * @param orderByColumns         outermost {@code ORDER BY} expressions (column + direction)
  * @param scopes                 per-query-block structural scopes (CTE, subquery, outer block)
  * @param complexity             compact complexity and row-locking metrics
+ * @param valueReturningColumns  columns returned in {@code SELECT}/{@code RETURNING} projections
+ *                               excluding existence/count-only wrappers ({@code COUNT(col)})
  * @since 0.1.0
  */
 public record StatementInfo(
@@ -58,7 +57,8 @@ public record StatementInfo(
         int maxInListSize,
         List<String> orderByColumns,
         List<QueryScopeInfo> scopes,
-        QueryComplexity complexity) {
+        QueryComplexity complexity,
+        Set<ColumnRef> valueReturningColumns) {
 
     public StatementInfo {
         Objects.requireNonNull(kind, "kind");
@@ -74,6 +74,36 @@ public record StatementInfo(
         orderByColumns = orderByColumns == null ? List.of() : List.copyOf(orderByColumns);
         scopes = scopes == null ? List.of() : List.copyOf(scopes);
         complexity = complexity == null ? QueryComplexity.EMPTY : complexity;
+        valueReturningColumns = valueReturningColumns == null ? Set.of() : Set.copyOf(valueReturningColumns);
+    }
+
+    /** Backward-compatible 21-arg constructor (v0.4.0). */
+    public StatementInfo(
+            StatementKind kind,
+            Set<String> tables,
+            Set<String> modifiedTables,
+            Set<ColumnRef> columns,
+            Set<FunctionOnColumnRef> functionsOnColumns,
+            boolean hasWhere,
+            boolean hasLimit,
+            boolean selectsAllColumns,
+            boolean hasLeadingWildcardLike,
+            Set<Integer> likeParamIndexes,
+            boolean hasUnsafeWrite,
+            Long maxOffset,
+            Set<Integer> offsetParamIndexes,
+            Effects effects,
+            Set<ColumnRef> filterColumns,
+            Set<ColumnComparisonRef> columnComparisons,
+            boolean hasAggregateOrGroupBy,
+            int maxInListSize,
+            List<String> orderByColumns,
+            List<QueryScopeInfo> scopes,
+            QueryComplexity complexity) {
+        this(kind, tables, modifiedTables, columns, functionsOnColumns, hasWhere, hasLimit,
+                selectsAllColumns, hasLeadingWildcardLike, likeParamIndexes, hasUnsafeWrite,
+                maxOffset, offsetParamIndexes, effects, filterColumns, columnComparisons,
+                hasAggregateOrGroupBy, maxInListSize, orderByColumns, scopes, complexity, columns);
     }
 
     /** Backward-compatible 19-arg constructor (v0.3.0). */
@@ -100,7 +130,7 @@ public record StatementInfo(
         this(kind, tables, modifiedTables, columns, functionsOnColumns, hasWhere, hasLimit,
                 selectsAllColumns, hasLeadingWildcardLike, likeParamIndexes, hasUnsafeWrite,
                 maxOffset, offsetParamIndexes, effects, filterColumns, columnComparisons,
-                hasAggregateOrGroupBy, maxInListSize, orderByColumns, List.of(), QueryComplexity.EMPTY);
+                hasAggregateOrGroupBy, maxInListSize, orderByColumns, List.of(), QueryComplexity.EMPTY, columns);
     }
 
     /** Backward-compatible 14-arg constructor (v0.1.0 / v0.2.0). */
@@ -125,9 +155,7 @@ public record StatementInfo(
                 Set.of(), Set.of(), false, 0, List.of());
     }
 
-    /**
-     * Convenience constructor when column references and lint metrics are not populated.
-     */
+    /** Convenience constructor when column references and lint metrics are not populated. */
     public StatementInfo(
             StatementKind kind,
             Set<String> tables,

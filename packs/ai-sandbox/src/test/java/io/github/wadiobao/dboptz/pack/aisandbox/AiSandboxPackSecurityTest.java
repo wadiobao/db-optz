@@ -3,7 +3,13 @@ package io.github.wadiobao.dboptz.pack.aisandbox;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.kernel.api.metadata.SemanticTagParser;
+import io.github.wadiobao.dboptz.sql.api.ParamHints;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
+import io.github.wadiobao.dboptz.sql.api.metadata.ColumnMetadata;
+import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
+import io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata;
+import io.github.wadiobao.dboptz.sql.api.metadata.TableStatsMetadata;
 import io.github.wadiobao.dboptz.sql.api.pack.RulePack;
 import io.github.wadiobao.dboptz.kernel.api.pack.RulePackConfig;
 import io.github.wadiobao.dboptz.sql.api.pack.RulePackLoader;
@@ -16,6 +22,8 @@ import io.github.wadiobao.dboptz.sql.engine.RuleRegistry;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class AiSandboxPackSecurityTest {
@@ -146,5 +154,82 @@ class AiSandboxPackSecurityTest {
         // M-3: Legitimately bounded outer UNION LIMIT is allowed
         assertThat(eng.evaluate("SELECT id FROM orders UNION ALL SELECT id FROM invoices LIMIT 100").allowed())
                 .isTrue();
+    }
+
+    @Test
+    void phase2EnforcesTableAllowDenyListsPiiProtectionOffsetCapUnionBudgetAndDialectFunctions() {
+        TableMetadata customers = new TableMetadata(
+                "public", "customers",
+                Map.of(
+                        "id", new ColumnMetadata("id", "bigint", false),
+                        "full_name", new ColumnMetadata("full_name", "text", false),
+                        "cccd", new ColumnMetadata("cccd", "varchar", false,
+                                SemanticTagParser.parse("@dboptz:pii"))),
+                List.of("id", "full_name", "cccd"), List.of(), TableStatsMetadata.UNKNOWN, List.of(), List.of());
+        SchemaMetadata schema = (s, t) -> "customers".equalsIgnoreCase(t) ? Optional.of(customers) : Optional.empty();
+
+        AiSandboxRulePack pack = new AiSandboxRulePack();
+        List<SqlRule> rules = pack.createRules(new RulePackConfig(Map.of(
+                "enabled", true,
+                "max-rows", 200,
+                "max-offset", 500,
+                "max-set-operations", 2,
+                "allowed-tables", List.of("customers", "orders", "vw_sales"),
+                "denied-tables", List.of("orders"), // denied beats allowed (fail-closed)
+                "denied-columns", List.of("password_hash", "*_secret", "*_token"),
+                "forbid-pii-columns", true,
+                "forbid-amplifying-functions", true)));
+
+        RuleEngine eng = new RuleEngine(
+                CachingSqlParser.create(ParserConfig.defaults()),
+                new RuleRegistry(rules),
+                new ModeResolver(Mode.ENFORCE, Map.of()),
+                Clock.systemUTC(),
+                false,
+                schema);
+
+        // Allowed table + non-PII columns + within LIMIT/OFFSET
+        assertThat(eng.evaluate("SELECT id, full_name FROM customers LIMIT 50 OFFSET 100").allowed()).isTrue();
+        assertThat(eng.evaluate("SELECT id FROM vw_sales LIMIT 100").allowed()).isTrue();
+
+        // 1. Table allowlist & denylist precedence (denied beats allowed)
+        assertThat(eng.evaluate("SELECT id FROM api_keys LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM orders LIMIT 10").allowed()).isFalse();
+
+        // 2. Denied column globs & @dboptz:pii protection (explicit and SELECT *)
+        assertThat(eng.evaluate("SELECT id, api_secret FROM vw_sales LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id, password_hash FROM vw_sales LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id, cccd FROM customers LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT * FROM customers LIMIT 10").allowed()).isFalse();
+
+        // 3. OFFSET cap (literal and parameterised)
+        assertThat(eng.evaluate("SELECT id FROM vw_sales LIMIT 10 OFFSET 50000").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT id FROM vw_sales LIMIT 10 OFFSET ?",
+                new ParamHints(Set.of(), Map.of(1, 10_000L))).allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT id FROM vw_sales LIMIT 10 OFFSET ?",
+                new ParamHints(Set.of(), Map.of(1, 200L))).allowed()).isTrue();
+
+        // 4. UNION / set-operation budget (2 allowed, 3 blocked)
+        assertThat(eng.evaluate(
+                "SELECT id FROM vw_sales UNION ALL SELECT id FROM vw_sales UNION ALL SELECT id FROM vw_sales LIMIT 10")
+                .allowed()).isTrue();
+        Outcome tooManyUnions = eng.evaluate(
+                "SELECT id FROM vw_sales UNION ALL SELECT id FROM vw_sales "
+                        + "UNION ALL SELECT id FROM vw_sales UNION ALL SELECT id FROM vw_sales LIMIT 10");
+        assertThat(tooManyUnions.allowed()).isFalse();
+        assertThat(tooManyUnions.violation().getRuleId()).isEqualTo("GUARD_COMPLEXITY_BUDGET");
+
+        // 5. ReDoS / set-returning functions blocked (regexp_matches, jsonb_array_elements)
+        assertThat(eng.evaluate("SELECT regexp_matches('aaaa', '(a+)+$') FROM vw_sales LIMIT 1").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT jsonb_array_elements(payload) FROM vw_sales LIMIT 1").allowed()).isFalse();
+
+        // 6. YAML forbid-amplifying-functions=false actually propagates through AiSandboxRulePack
+        List<SqlRule> relaxedRules = pack.createRules(new RulePackConfig(Map.of(
+                "enabled", true,
+                "forbid-amplifying-functions", false)));
+        RuleEngine relaxedEng = engine(relaxedRules.toArray(SqlRule[]::new));
+        assertThat(relaxedEng.evaluate("SELECT repeat('a', 3) LIMIT 1").allowed()).isTrue();
     }
 }

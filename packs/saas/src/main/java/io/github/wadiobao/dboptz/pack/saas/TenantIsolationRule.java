@@ -67,6 +67,8 @@ public final class TenantIsolationRule implements SqlRule {
     private final Set<String> exemptBareTables;
     private final boolean enforceAllTablesExceptExempt;
     private final boolean failClosedOnUnknownTable;
+    private final boolean forbidTenantColumnUpdate;
+    private final boolean allowMultiTenantIn;
 
     public TenantIsolationRule(
             String defaultTenantColumn,
@@ -74,6 +76,24 @@ public final class TenantIsolationRule implements SqlRule {
             Collection<String> exemptTables,
             boolean enforceAllTablesExceptExempt,
             boolean failClosedOnUnknownTable) {
+        this(defaultTenantColumn, tenantTables, exemptTables, enforceAllTablesExceptExempt,
+                failClosedOnUnknownTable, true, true);
+    }
+
+    /**
+     * Full constructor controlling tenant column update protection and multi-tenant {@code IN} /
+     * {@code = ANY(?)} predicates.
+     *
+     * @since 0.5.0
+     */
+    public TenantIsolationRule(
+            String defaultTenantColumn,
+            Collection<String> tenantTables,
+            Collection<String> exemptTables,
+            boolean enforceAllTablesExceptExempt,
+            boolean failClosedOnUnknownTable,
+            boolean forbidTenantColumnUpdate,
+            boolean allowMultiTenantIn) {
         String col = defaultTenantColumn == null || defaultTenantColumn.isBlank()
                 ? DEFAULT_TENANT_COLUMN
                 : defaultTenantColumn.trim().toLowerCase(Locale.ROOT);
@@ -84,6 +104,8 @@ public final class TenantIsolationRule implements SqlRule {
         this.exemptBareTables = bareNamesOf(this.exemptTables);
         this.enforceAllTablesExceptExempt = enforceAllTablesExceptExempt;
         this.failClosedOnUnknownTable = failClosedOnUnknownTable;
+        this.forbidTenantColumnUpdate = forbidTenantColumnUpdate;
+        this.allowMultiTenantIn = allowMultiTenantIn;
     }
 
     @Override
@@ -187,6 +209,13 @@ public final class TenantIsolationRule implements SqlRule {
         if (policy.kind != PolicyKind.TENANT_SCOPED) {
             return null;
         }
+        if (forbidTenantColumnUpdate && scope.kind() == StatementKind.UPDATE
+                && updatesTenantColumn(scope, instanceKey, policy.tenantColumn)) {
+            return RuleResult.block(
+                    "UPDATE on tenant-scoped table '" + truncate(rawTable)
+                            + "' cannot reassign discriminator column " + policy.tenantColumn,
+                    "Remove " + policy.tenantColumn + " from the UPDATE SET clause to prevent cross-tenant row hijacking");
+        }
         if (!hasConjunctiveTenantEquality(scope, instanceKey, policy.tenantColumn)) {
             return RuleResult.block(
                     "tenant-scoped table '" + truncate(rawTable)
@@ -194,7 +223,38 @@ public final class TenantIsolationRule implements SqlRule {
                     "Add AND " + policy.tenantColumn
                             + " = ? inside every SELECT/UPDATE/DELETE scope (including CTEs/subqueries/self-joins)");
         }
+        if (!allowMultiTenantIn && isOnlyMultiValueConstrained(scope, instanceKey, policy.tenantColumn)) {
+            return RuleResult.block(
+                    "tenant-scoped table '" + truncate(rawTable)
+                            + "' uses multi-value IN/ANY on " + policy.tenantColumn
+                            + " under strict single-tenant policy",
+                    "Use single-tenant equality AND " + policy.tenantColumn + " = ? or set allow-multi-tenant-in=true");
+        }
         return null;
+    }
+
+    private static boolean updatesTenantColumn(QueryScopeInfo scope, String instanceKey, String requiredCol) {
+        for (ColumnRef ref : scope.updateTargetColumns()) {
+            if (!ref.column().equalsIgnoreCase(requiredCol)) {
+                continue;
+            }
+            if (ref.table() == null || ref.table().equals(instanceKey)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isOnlyMultiValueConstrained(QueryScopeInfo scope, String instanceKey, String requiredCol) {
+        for (ColumnRef ref : scope.multiValueEqualityColumns()) {
+            if (!ref.column().equalsIgnoreCase(requiredCol)) {
+                continue;
+            }
+            if (ref.table() == null || ref.table().equals(instanceKey)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

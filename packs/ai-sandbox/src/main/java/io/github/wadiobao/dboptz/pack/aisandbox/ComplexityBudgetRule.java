@@ -1,16 +1,17 @@
 package io.github.wadiobao.dboptz.pack.aisandbox;
 
-import io.github.wadiobao.dboptz.sql.api.QueryComplexity;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
-import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.kernel.api.RuleResult;
+import io.github.wadiobao.dboptz.sql.api.QueryComplexity;
+import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.StatementInfo;
 
 /**
- * Enforces structural query complexity budgets to protect PostgreSQL from resource-exhausting
+ * Enforces structural query complexity budgets to protect the database from resource-exhausting
  * LLM-generated or ad-hoc BI SQL (excessive JOINs, Cartesian products, deep subquery nesting,
- * unbounded CTE proliferation, and infinite {@code WITH RECURSIVE} loops).
+ * unbounded CTE proliferation, excessive {@code UNION}/{@code INTERSECT}/{@code EXCEPT} chains,
+ * and infinite {@code WITH RECURSIVE} loops).
  *
  * @since 0.4.0
  */
@@ -19,10 +20,12 @@ public final class ComplexityBudgetRule implements SqlRule {
     public static final int DEFAULT_MAX_JOINS = 4;
     public static final int DEFAULT_MAX_SUBQUERY_DEPTH = 2;
     public static final int DEFAULT_MAX_CTES = 3;
+    public static final int DEFAULT_MAX_SET_OPERATIONS = 2;
 
     private final int maxJoins;
     private final int maxSubqueryDepth;
     private final int maxCtes;
+    private final int maxSetOperations;
     private final boolean forbidCartesianJoin;
     private final boolean forbidRecursiveCte;
 
@@ -32,19 +35,37 @@ public final class ComplexityBudgetRule implements SqlRule {
             int maxCtes,
             boolean forbidCartesianJoin,
             boolean forbidRecursiveCte) {
-        if (maxJoins < 0 || maxSubqueryDepth < 0 || maxCtes < 0) {
+        this(maxJoins, maxSubqueryDepth, maxCtes, DEFAULT_MAX_SET_OPERATIONS,
+                forbidCartesianJoin, forbidRecursiveCte);
+    }
+
+    /**
+     * Full constructor including maximum {@code UNION}/{@code INTERSECT}/{@code EXCEPT} branch cap.
+     *
+     * @since 0.5.0
+     */
+    public ComplexityBudgetRule(
+            int maxJoins,
+            int maxSubqueryDepth,
+            int maxCtes,
+            int maxSetOperations,
+            boolean forbidCartesianJoin,
+            boolean forbidRecursiveCte) {
+        if (maxJoins < 0 || maxSubqueryDepth < 0 || maxCtes < 0 || maxSetOperations < 0) {
             throw new IllegalArgumentException("complexity limits must be non-negative");
         }
         this.maxJoins = maxJoins;
         this.maxSubqueryDepth = maxSubqueryDepth;
         this.maxCtes = maxCtes;
+        this.maxSetOperations = maxSetOperations;
         this.forbidCartesianJoin = forbidCartesianJoin;
         this.forbidRecursiveCte = forbidRecursiveCte;
     }
 
     public static ComplexityBudgetRule defaults() {
         return new ComplexityBudgetRule(
-                DEFAULT_MAX_JOINS, DEFAULT_MAX_SUBQUERY_DEPTH, DEFAULT_MAX_CTES, true, true);
+                DEFAULT_MAX_JOINS, DEFAULT_MAX_SUBQUERY_DEPTH, DEFAULT_MAX_CTES,
+                DEFAULT_MAX_SET_OPERATIONS, true, true);
     }
 
     @Override
@@ -91,6 +112,12 @@ public final class ComplexityBudgetRule implements SqlRule {
                 return RuleResult.block(
                         "query defines " + c.cteCount() + " CTE(s), exceeding complexity budget of " + maxCtes,
                         "Reduce the number of WITH CTEs to at most " + maxCtes);
+            }
+            if (c.setOperationCount() > maxSetOperations) {
+                return RuleResult.block(
+                        "query uses " + c.setOperationCount()
+                                + " set operation(s) (UNION/INTERSECT/EXCEPT), exceeding budget of " + maxSetOperations,
+                        "Reduce chained UNION/INTERSECT/EXCEPT branches to at most " + maxSetOperations);
             }
         }
         return RuleResult.pass();

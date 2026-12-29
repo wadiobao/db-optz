@@ -23,23 +23,30 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.MapPropertySource;
 
 /**
- * Verifies Spring Boot auto-discovery of pluggable {@code sql-optz-pack-*} modules under
- * {@code sql-optz.packs.*}, legacy {@code sql-optz.fintech.*} bridge, and custom
- * {@link SqlParserBackend} bean overriding.
+ * Verifies Spring Boot auto-discovery of pluggable {@code db-optz-pack-*} modules under
+ * {@code db-optz.packs.*} and custom {@link SqlParserBackend} bean overriding.
  */
 class RulePackAutoDiscoveryTest {
 
     @Test
     void autoDiscoversSaasAiSandboxAndFintechPacksViaUnifiedPacksNamespace() {
-        try (AnnotationConfigApplicationContext ctx = createContext(Map.of(
-                "db-optz.metadata.enabled", "false",
-                "db-optz.packs.saas.enabled", "true",
-                "db-optz.packs.saas.tenant-column", "tenant_id",
-                "db-optz.packs.saas.tenant-tables[0]", "orders",
-                "db-optz.packs.ai-sandbox.enabled", "true",
-                "db-optz.packs.ai-sandbox.max-rows", "250",
-                "db-optz.packs.fintech.ledger-tables[0]", "ledger_entries",
-                "db-optz.packs.fintech.pii-enabled", "true"))) {
+        try (AnnotationConfigApplicationContext ctx = createContext(Map.ofEntries(
+                Map.entry("db-optz.metadata.enabled", "false"),
+                Map.entry("db-optz.packs.saas.enabled", "true"),
+                Map.entry("db-optz.packs.saas.tenant-column", "tenant_id"),
+                Map.entry("db-optz.packs.saas.tenant-tables[0]", "orders"),
+                Map.entry("db-optz.packs.saas.allow-multi-tenant-in", "false"),
+                Map.entry("db-optz.packs.ai-sandbox.enabled", "true"),
+                Map.entry("db-optz.packs.ai-sandbox.max-rows", "250"),
+                Map.entry("db-optz.packs.ai-sandbox.max-offset", "5000"),
+                Map.entry("db-optz.packs.ai-sandbox.max-set-operations", "2"),
+                Map.entry("db-optz.packs.ai-sandbox.allowed-tables[0]", "orders_summary"),
+                Map.entry("db-optz.packs.fintech.ledger-tables[0]", "ledger_entries"),
+                Map.entry("db-optz.packs.fintech.balance-columns[0]", "wallets.balance"),
+                Map.entry("db-optz.packs.fintech.pii-enabled", "true"),
+                Map.entry("db-optz.packs.fintech.pii-max-export-rows", "100"),
+                Map.entry("db-optz.packs.fintech.pii-audit-reads", "true"),
+                Map.entry("db-optz.packs.fintech.pii-ignore-count-and-null-checks", "true")))) {
 
             RuleRegistry registry = ctx.getBean(RuleRegistry.class);
             assertThat(registry.rules()).extracting(SqlRule::id)
@@ -49,7 +56,10 @@ class RulePackAutoDiscoveryTest {
                             "GUARD_AI_SANDBOX",
                             "GUARD_COMPLEXITY_BUDGET",
                             "GUARD_LEDGER_APPEND_ONLY",
-                            "LINT_PII_COLUMN_ACCESS");
+                            "GUARD_BALANCE_ATOMIC_UPDATE",
+                            "LINT_PII_COLUMN_ACCESS",
+                            "GUARD_PII_BULK_EXPORT",
+                            "AUDIT_PII_READ");
 
             DbOptzActuatorEndpoint endpoint = ctx.getBean(DbOptzActuatorEndpoint.class);
             Map<String, Object> status = endpoint.status();

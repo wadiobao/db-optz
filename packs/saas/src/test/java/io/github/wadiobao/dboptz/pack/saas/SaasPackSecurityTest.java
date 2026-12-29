@@ -106,11 +106,113 @@ class SaasPackSecurityTest {
                 "SELECT o.id, i.id FROM orders o JOIN invoices i ON o.id = i.order_id WHERE o.tenant_id = ?")
                 .allowed()).isFalse();
 
-        // LEFT JOIN cannot rely on ON equality to guarantee isolation of right table -> BLOCKED
+        // Hibernate-style LEFT JOIN propagates tenant isolation left -> right when left side is bound
         assertThat(eng.evaluate(
                 "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
                         + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isTrue();
+
+        // Chained LEFT JOINs propagate left -> right safely
+        assertThat(eng.evaluate(
+                "SELECT o.id, i1.id, i2.id FROM orders o "
+                        + "LEFT JOIN invoices i1 ON o.id = i1.order_id AND i1.tenant_id = o.tenant_id "
+                        + "LEFT JOIN invoices i2 ON i1.id = i2.parent_id AND i2.tenant_id = i1.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isTrue();
+
+        // LEFT JOIN with bound ON on right table is allowed ONLY when left table is ALSO bound in WHERE
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id AND i.tenant_id = ? "
+                        + "WHERE o.tenant_id = ?").allowed()).isTrue();
+
+        // Red-team: LEFT JOIN MUST NEVER propagate backward (right -> left)
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id AND i.tenant_id = ?").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id").allowed()).isFalse();
+
+        // Red-team: LEFT JOIN with OR in ON clause fails closed
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON (o.id = i.order_id AND o.tenant_id = i.tenant_id) OR i.status = 'PUBLIC' "
                         + "WHERE o.tenant_id = ?").allowed()).isFalse();
+
+        // Red-team: LEFT JOIN missing tenant condition on right table fails closed
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id WHERE o.tenant_id = ?").allowed()).isFalse();
+
+        // Red-team: RIGHT JOIN and FULL OUTER JOIN remain strictly fail-closed
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o RIGHT JOIN invoices i "
+                        + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o FULL OUTER JOIN invoices i "
+                        + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isFalse();
+    }
+
+    @Test
+    void phase1BlocksTenantHijackUpdateEnforcesMultiTableDmlAndStrictSingleTenantIn() {
+        TenantIsolationRule defaultRule = new TenantIsolationRule(
+                "tenant_id", List.of("orders", "invoices"), List.of("plans"), false, false);
+        RuleEngine defaultEng = engine(SchemaMetadata.EMPTY, defaultRule);
+
+        // 1. Cross-tenant row hijacking via UPDATE ... SET tenant_id = ? is BLOCKED by default
+        Outcome hijack = defaultEng.evaluate(
+                "UPDATE orders SET tenant_id = ?, status = 'PAID' WHERE id = ? AND tenant_id = ?");
+        assertThat(hijack.allowed()).isFalse();
+        assertThat(hijack.violation().getMessage()).contains("cannot reassign discriminator column");
+
+        // Regular UPDATE without touching tenant_id in SET remains allowed
+        assertThat(defaultEng.evaluate(
+                "UPDATE orders SET status = 'PAID' WHERE id = ? AND tenant_id = ?").allowed()).isTrue();
+
+        // Opt-out forbidTenantColumnUpdate=false allows administrative tenant reassignment
+        TenantIsolationRule allowReassign = new TenantIsolationRule(
+                "tenant_id", List.of("orders"), List.of(), false, false, false, true);
+        assertThat(engine(SchemaMetadata.EMPTY, allowReassign)
+                .evaluate("UPDATE orders SET tenant_id = ? WHERE id = ? AND tenant_id = ?").allowed()).isTrue();
+
+        // 2. Multi-table UPDATE ... FROM and DELETE ... USING require isolation on auxiliary tenant tables
+        assertThat(defaultEng.evaluate(
+                "UPDATE orders o SET status = 'PAID' FROM invoices i "
+                        + "WHERE o.id = i.order_id AND o.tenant_id = ?").allowed()).isFalse();
+        assertThat(defaultEng.evaluate(
+                "UPDATE orders o SET status = 'PAID' FROM invoices i "
+                        + "WHERE o.id = i.order_id AND o.tenant_id = ? AND i.tenant_id = o.tenant_id")
+                .allowed()).isTrue();
+        assertThat(defaultEng.evaluate(
+                "DELETE FROM orders o USING invoices i WHERE o.id = i.order_id AND o.tenant_id = ?")
+                .allowed()).isFalse();
+        assertThat(defaultEng.evaluate(
+                "DELETE FROM orders o USING invoices i "
+                        + "WHERE o.id = i.order_id AND o.tenant_id = ? AND i.tenant_id = o.tenant_id")
+                .allowed()).isTrue();
+
+        // 3. Multi-value IN / PostgreSQL = ANY(?) allowed by default, blocked when allow-multi-tenant-in=false
+        assertThat(defaultEng.evaluate("SELECT id FROM orders WHERE tenant_id IN (?, ?)").allowed()).isTrue();
+        assertThat(defaultEng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(?)").allowed()).isTrue();
+        assertThat(defaultEng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(ARRAY[1, 2])").allowed()).isTrue();
+        // Subquery inside ANY(...) must ALWAYS be blocked
+        assertThat(defaultEng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(SELECT id FROM plans)")
+                .allowed()).isFalse();
+
+        TenantIsolationRule strictSingleTenant = new TenantIsolationRule(
+                "tenant_id", List.of("orders", "invoices"), List.of(), false, false, true, false);
+        RuleEngine strictEng = engine(SchemaMetadata.EMPTY, strictSingleTenant);
+
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id = ?").allowed()).isTrue();
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id IN (?)").allowed()).isTrue();
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id IN (?, ?)").allowed()).isFalse();
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(?)").allowed()).isFalse();
+        // Propagated multi-value constraint across JOIN is also blocked in strict single-tenant mode
+        assertThat(strictEng.evaluate(
+                "SELECT o.id, i.id FROM orders o JOIN invoices i ON o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id IN (1, 2)").allowed()).isFalse();
     }
 
     @Test

@@ -44,10 +44,11 @@ public final class FindingPublisher {
     /** Delivers findings to logs and all registered listeners. */
     public void publish(List<Finding> findings) {
         for (Finding finding : findings) {
-            if (!finding.severity().isAtLeast(minSeverity)) {
+            boolean mandatoryAudit = isMandatoryAudit(finding);
+            if (!mandatoryAudit && !finding.severity().isAtLeast(minSeverity)) {
                 continue;
             }
-            if (shouldLog(finding)) {
+            if (mandatoryAudit || shouldLog(finding)) {
                 log(finding);
             }
             for (GuardListener listener : listeners) {
@@ -60,10 +61,15 @@ public final class FindingPublisher {
         }
     }
 
+    private static boolean isMandatoryAudit(Finding finding) {
+        String id = finding.ruleId();
+        return "ENGINE_CONTROL_CHANGE".equals(id)
+                || "ENGINE_BYPASS".equals(id)
+                || id.startsWith("AUDIT_");
+    }
+
     private boolean shouldLog(Finding finding) {
-        if (recentlyLogged == null
-                || "ENGINE_CONTROL_CHANGE".equals(finding.ruleId())
-                || "ENGINE_BYPASS".equals(finding.ruleId())) {
+        if (recentlyLogged == null || isMandatoryAudit(finding)) {
             return true;
         }
         String key = finding.engine() + ':' + finding.ruleId() + ':' + finding.fingerprint() + ':' + finding.mode();

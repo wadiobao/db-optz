@@ -105,6 +105,8 @@ RuleRegistry registry = new RuleRegistry(List.of(
 | `enforce-all-tables` | `boolean` | `false` | Require tenant isolation on every table not in `exempt-tables` / `@dboptz:global` |
 | `fail-closed-on-unknown-table` | `boolean` | `false` | Block queries against tables whose metadata is not cached yet (pair with `warmup-tagged-tables: true`) |
 | `require-insert-column` | `boolean` | `true` | Register `GUARD_TENANT_INSERT_REQUIRED` alongside `GUARD_TENANT_ISOLATION` |
+| `forbid-tenant-column-update` | `boolean` | `true` | Block `UPDATE ... SET tenant_id = ?` to prevent cross-tenant row hijacking |
+| `allow-multi-tenant-in` | `boolean` | `true` | Allow `tenant_id IN (?, ?)` and `tenant_id = ANY(?)`; set `false` for strict single-tenant queries |
 
 ---
 
@@ -123,7 +125,10 @@ RuleRegistry registry = new RuleRegistry(List.of(
 | `WITH x AS (SELECT * FROM invoices) SELECT * FROM x WHERE tenant_id = ?` | **Blocked** | Inner CTE reads `invoices` without `tenant_id` filter |
 | `WITH orders AS (SELECT 1) DELETE FROM orders WHERE id = 1` | **Blocked** | DML target is always the real `orders` table (never shadowed by a CTE) |
 | `SELECT id FROM orders WHERE tenant_id = ? AND id IN (SELECT order_id FROM invoices)` | **Blocked** | Nested subquery reads `invoices` without `tenant_id` filter |
-| `SELECT o.id FROM orders o LEFT JOIN invoices i ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = ?` | **Blocked** | `LEFT JOIN` does not propagate isolation to nullable right table |
+| `SELECT o.id FROM orders o LEFT JOIN invoices i ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = ?` | **Allowed** | Directed `LEFT JOIN` propagation (`left → right` only) isolates nullable right table safely (Hibernate/JPA compatible) |
+| `SELECT o.id FROM orders o LEFT JOIN invoices i ON o.id = i.order_id AND i.tenant_id = ?` | **Blocked** | `LEFT JOIN` never propagates backward (`right → left`); `orders` remains unconstrained |
+| `UPDATE orders SET tenant_id = ?, status = 'PAID' WHERE id = ? AND tenant_id = ?` | **Blocked** | Reassigning `tenant_id` in `UPDATE SET` is forbidden (`forbid-tenant-column-update: true`) |
+| `UPDATE orders o SET status = 'X' FROM invoices i WHERE o.id = i.order_id AND o.tenant_id = ?` | **Blocked** | Auxiliary `FROM`/`USING` table `invoices` is unconstrained |
 | `TRUNCATE orders` / `MERGE INTO orders ...` / `INSERT INTO orders (tenant_id, id) VALUES (?, ?) ON CONFLICT (id) DO UPDATE ...` | **Blocked** | Unscoped bulk/upsert mutations can overwrite another tenant's rows |
 | `INSERT INTO orders (tenant_id, total) VALUES (?, ?)` | **Allowed** | Explicit column list includes `tenant_id` |
 | `INSERT INTO orders (tenant_id, total) VALUES (NULL, 100)` | **Blocked** | Literal `NULL` for tenant column rejected |

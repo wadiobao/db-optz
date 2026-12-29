@@ -62,8 +62,9 @@ public final class PiiColumnAccessRule implements SqlRule {
     private final Set<String> exactPatterns;
     private final List<String> wildcardPatterns;
     private final boolean blocking;
+    private final boolean ignoreCountAndNullChecks;
 
-    private PiiColumnAccessRule(Collection<String> patterns, boolean blocking) {
+    private PiiColumnAccessRule(Collection<String> patterns, boolean blocking, boolean ignoreCountAndNullChecks) {
         Objects.requireNonNull(patterns, "patterns");
         Set<String> exact = new HashSet<>();
         List<String> wildcards = new ArrayList<>();
@@ -80,21 +81,42 @@ public final class PiiColumnAccessRule implements SqlRule {
         this.exactPatterns = Set.copyOf(exact);
         this.wildcardPatterns = List.copyOf(wildcards);
         this.blocking = blocking;
+        this.ignoreCountAndNullChecks = ignoreCountAndNullChecks;
     }
 
     /** Creates an advisory {@link RuleCategory#LINT} rule with {@link #DEFAULT_PII_PATTERNS}. */
     public static PiiColumnAccessRule advisory() {
-        return new PiiColumnAccessRule(DEFAULT_PII_PATTERNS, false);
+        return new PiiColumnAccessRule(DEFAULT_PII_PATTERNS, false, false);
     }
 
     /** Creates an advisory {@link RuleCategory#LINT} rule with custom PII patterns. */
     public static PiiColumnAccessRule advisory(Collection<String> patterns) {
-        return new PiiColumnAccessRule(patterns, false);
+        return new PiiColumnAccessRule(patterns, false, false);
+    }
+
+    /**
+     * Creates an advisory {@link RuleCategory#LINT} rule optionally ignoring {@code COUNT(col)}
+     * and {@code WHERE col IS [NOT] NULL} references that do not return PII values.
+     *
+     * @since 0.5.0
+     */
+    public static PiiColumnAccessRule advisory(Collection<String> patterns, boolean ignoreCountAndNullChecks) {
+        return new PiiColumnAccessRule(patterns, false, ignoreCountAndNullChecks);
     }
 
     /** Creates a blocking {@link RuleCategory#GUARD} rule with custom PII patterns. */
     public static PiiColumnAccessRule strict(Collection<String> patterns) {
-        return new PiiColumnAccessRule(patterns, true);
+        return new PiiColumnAccessRule(patterns, true, false);
+    }
+
+    /**
+     * Creates a blocking {@link RuleCategory#GUARD} rule optionally ignoring {@code COUNT(col)}
+     * and {@code WHERE col IS [NOT] NULL} references that do not return PII values.
+     *
+     * @since 0.5.0
+     */
+    public static PiiColumnAccessRule strict(Collection<String> patterns, boolean ignoreCountAndNullChecks) {
+        return new PiiColumnAccessRule(patterns, true, ignoreCountAndNullChecks);
     }
 
     @Override
@@ -142,7 +164,11 @@ public final class PiiColumnAccessRule implements SqlRule {
                 }
             }
 
-            for (ColumnRef ref : statement.columns()) {
+            Set<ColumnRef> inspectedColumns = (ignoreCountAndNullChecks
+                    && statement.kind() == io.github.wadiobao.dboptz.sql.api.StatementKind.SELECT)
+                    ? statement.valueReturningColumns()
+                    : statement.columns();
+            for (ColumnRef ref : inspectedColumns) {
                 String col = TableColumnAllowlistRule.normalizeIdentifier(ref.column());
                 if (matchesAny(col) || (anyTaggedColumn && isTaggedPii(ref, col, resolvedTables, schema))) {
                     return reportOrBlock(
