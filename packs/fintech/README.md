@@ -1,8 +1,8 @@
-# `sql-optz-pack-fintech`
+# `db-optz-pack-fintech`
 
 **Fail-closed financial ledger immutability and PII column access protection for PostgreSQL & Spring Boot 3.**
 
-> Part of [`sql-optz`](../../README.md) • Zero extra runtime dependencies beyond `sql-optz-core` • Auto-discovered via `java.util.ServiceLoader`
+> Part of [`db-optz`](../../README.md) • Zero extra runtime dependencies beyond `db-optz-sql-core` • Auto-discovered via `java.util.ServiceLoader`
 
 ---
 
@@ -17,20 +17,20 @@ Financial systems rely on two non-negotiable invariants that ORM code and ad-hoc
 
 ## Installation
 
-Add alongside `sql-optz-spring-boot-starter` (or `sql-optz-core` for plain Java):
+Add alongside `db-optz-spring-boot-starter` (or `db-optz-sql-core` for plain Java):
 
 **Maven**
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-pack-fintech</artifactId>
-  <version>${sql-optz.version}</version>
+  <artifactId>db-optz-pack-fintech</artifactId>
+  <version>${db-optz.version}</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:sql-optz-pack-fintech:${sqlOptzVersion}")
+implementation("io.github.wadiobao:db-optz-pack-fintech:${sqlOptzVersion}")
 ```
 
 ---
@@ -40,30 +40,30 @@ implementation("io.github.wadiobao:sql-optz-pack-fintech:${sqlOptzVersion}")
 ### Option 1: Spring Boot (`application.yml`)
 
 ```yaml
-sql-optz:
+db-optz:
   rules:
     GUARD_LEDGER_APPEND_ONLY: ENFORCE
     GUARD_PII_COLUMN_ACCESS: ENFORCE   # or LINT_PII_COLUMN_ACCESS: SUGGEST
   metadata:
-    warmup-tagged-tables: true         # Required if relying on @sqloptz:* DB comments
+    warmup-tagged-tables: true         # Required if relying on @dboptz:* DB comments
   packs:
     fintech:
       ledger-tables: [ledger_entries, journal_entries]
-      use-schema-tags: true            # Also honor @sqloptz:append-only on PostgreSQL tables
+      use-schema-tags: true            # Also honor @dboptz:append-only on PostgreSQL tables
       pii-enabled: true
       pii-blocking: false              # true -> GUARD_PII_COLUMN_ACCESS; false -> LINT_PII_COLUMN_ACCESS
       pii-columns: [ssn, pan, cvv, iban, "*_secret", "*_token"]
 ```
 
-> Legacy `sql-optz.fintech.*` properties continue to work via an automatic compatibility bridge (with a deprecation warning).
+> Legacy `db-optz.fintech.*` properties continue to work via an automatic compatibility bridge (with a deprecation warning).
 
 ### Option 2: PostgreSQL Semantic Tagging (`COMMENT ON`)
 
 Annotate tables and columns once in your database migrations instead of duplicating names in YAML:
 
 ```sql
-COMMENT ON TABLE ledger_entries IS 'Immutable double-entry ledger @sqloptz:append-only';
-COMMENT ON COLUMN users.national_code IS 'Government ID @sqloptz:pii';
+COMMENT ON TABLE ledger_entries IS 'Immutable double-entry ledger @dboptz:append-only';
+COMMENT ON COLUMN users.national_code IS 'Government ID @dboptz:pii';
 ```
 
 ### Option 3: Plain Java / JDBC
@@ -81,19 +81,19 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 | Rule ID | Category | Order | What It Protects |
 |---|---|---|---|
-| `GUARD_LEDGER_APPEND_ONLY` | `GUARD` | `40` | Blocks `UPDATE`, `DELETE`, `INSERT ... ON CONFLICT DO UPDATE`, `TRUNCATE`, `MERGE`, `DROP`, `ALTER`, `SELECT ... INTO`, write CTEs (even when a CTE shares the ledger's name), and opaque statements targeting configured (`public.ledger_entries` also matches unqualified `ledger_entries`) or `@sqloptz:append-only` tables |
-| `LINT_PII_COLUMN_ACCESS` | `LINT` | `140` | Advisory (`WARN`) detection of direct PII column reads, `SELECT *`, `TABLE <tbl>`, `RETURNING *`, and whole-row projections (`SELECT u`, `row_to_json(u)`) on tables containing PII columns (glob patterns + `@sqloptz:pii` column tags) |
+| `GUARD_LEDGER_APPEND_ONLY` | `GUARD` | `40` | Blocks `UPDATE`, `DELETE`, `INSERT ... ON CONFLICT DO UPDATE`, `TRUNCATE`, `MERGE`, `DROP`, `ALTER`, `SELECT ... INTO`, write CTEs (even when a CTE shares the ledger's name), and opaque statements targeting configured (`public.ledger_entries` also matches unqualified `ledger_entries`) or `@dboptz:append-only` tables |
+| `LINT_PII_COLUMN_ACCESS` | `LINT` | `140` | Advisory (`WARN`) detection of direct PII column reads, `SELECT *`, `TABLE <tbl>`, `RETURNING *`, and whole-row projections (`SELECT u`, `row_to_json(u)`) on tables containing PII columns (glob patterns + `@dboptz:pii` column tags) |
 | `GUARD_PII_COLUMN_ACCESS` | `GUARD` | `45` | Blocking (`ERROR`) variant enabled when `pii-blocking: true` or `PiiColumnAccessRule.strict(...)`; **fails closed** on `SELECT *` / `TABLE` / `RETURNING *` / whole-row projections when schema metadata is unavailable |
 
 ---
 
-## Configuration Reference (`sql-optz.packs.fintech.*`)
+## Configuration Reference (`db-optz.packs.fintech.*`)
 
 | Property | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | `boolean` | `true` | Master toggle for the Fintech pack |
 | `ledger-tables` | `List<String>` | `[]` | Append-only ledger table names (bare or `schema.table`) |
-| `use-schema-tags` | `boolean` | `false` | Register `GUARD_LEDGER_APPEND_ONLY` even when `ledger-tables` is empty (driven by `@sqloptz:append-only` DB comments) |
+| `use-schema-tags` | `boolean` | `false` | Register `GUARD_LEDGER_APPEND_ONLY` even when `ledger-tables` is empty (driven by `@dboptz:append-only` DB comments) |
 | `pii-enabled` | `boolean` | `false` | Enable PII column access detection |
 | `pii-blocking` | `boolean` | `false` | `true` registers blocking `GUARD_PII_COLUMN_ACCESS`; `false` registers advisory `LINT_PII_COLUMN_ACCESS` |
 | `pii-columns` | `List<String>` | `DEFAULT_PII_PATTERNS` | Exact column names or ReDoS-free `*` wildcard globs (`*_secret`, `card_*`) |

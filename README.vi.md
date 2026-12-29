@@ -1,11 +1,11 @@
 <div align="center">
 
-# sql-optz
+# db-optz
 
 **Thư viện bảo vệ SQL theo nguyên tắc fail-closed, kiểm tra anti-pattern hiệu năng PostgreSQL, rewrite SQL có chứng minh an toàn và phân tích `EXPLAIN (FORMAT JSON)` bất đồng bộ cho Java 17+ & Spring Boot 3.**
 
-[![CI](https://github.com/wadiobao/sql-optz/actions/workflows/ci.yml/badge.svg)](https://github.com/wadiobao/sql-optz/actions/workflows/ci.yml)
-[![Maven Central](https://img.shields.io/maven-central/v/io.github.wadiobao/sql-optz-spring-boot-starter?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.wadiobao/sql-optz-spring-boot-starter)
+[![CI](https://github.com/wadiobao/db-optz/actions/workflows/ci.yml/badge.svg)](https://github.com/wadiobao/db-optz/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.wadiobao/db-optz-spring-boot-starter?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.wadiobao/db-optz-spring-boot-starter)
 [![Java](https://img.shields.io/badge/Java-17%2B-ED8B00?logo=openjdk&logoColor=white)](https://adoptium.net/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
@@ -19,15 +19,15 @@
 
 ---
 
-## Tại sao chọn `sql-optz`?
+## Tại sao chọn `db-optz`?
 
-Phần lớn sự cố SQL nghiêm trọng lọt qua code review vì truy vấn do ORM tự sinh, kiểu dữ liệu thật của tham số `?`, cấu trúc chỉ mục trên PostgreSQL và vòng lặp N+1 chỉ xuất hiện **lúc chạy thật (runtime)**. `sql-optz` bọc trực tiếp JDBC `DataSource` trong tiến trình với chi phí **~1.7 µs** và không thêm bước nhảy mạng:
+Phần lớn sự cố SQL nghiêm trọng lọt qua code review vì truy vấn do ORM tự sinh, kiểu dữ liệu thật của tham số `?`, cấu trúc chỉ mục trên PostgreSQL và vòng lặp N+1 chỉ xuất hiện **lúc chạy thật (runtime)**. `db-optz` bọc trực tiếp JDBC `DataSource` trong tiến trình với chi phí **~1.7 µs** và không thêm bước nhảy mạng:
 
 - **Bảo vệ Fail-Closed trước khi chạm DB:** Chặn `DELETE`/`UPDATE` thiếu `WHERE` hoặc dùng hằng đúng (`1 = 1`, `NOT false`), multi-statement injection, hàm nguy hiểm (`pg_sleep`, `pg_read_file`) và SQL không phân tích được (`SO001`–`SO003`).
 - **Trí tuệ hiệu năng độc quyền tầng JDBC:** Phát hiện ép kiểu ngầm làm hỏng B-Tree index (đối chiếu `ParamType` của `PreparedStatement` với catalog PostgreSQL), vi phạm cột dẫn đầu composite index, khóa ngoại thiếu index, `SELECT` không giới hạn, vòng lặp N+1, transaction mở quá lâu / `idle in transaction`, và 5 tín hiệu từ `EXPLAIN (FORMAT JSON)` (tuyệt đối không chạy `ANALYZE`).
-- **Giám sát Zero-Literal & Kill-Switch tức thì:** Chỉ ghi mã băm SHA-256 (an toàn PCI-DSS/GDPR), xuất JSON audit cho SIEM (sự kiện thay đổi cấu hình và bypass không bao giờ bị tiết lưu log), cho phép tắt khẩn cấp hoặc hạ bậc từng luật trong < 1 giây qua `/actuator/sqloptz` và `@SqlOptzBypass` có kiểm toán.
-- **Microkernel + Domain Rule Packs cắm-là-chạy:** Dễ dàng gắn thêm gói cho [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md) và [Fintech](packs/fintech/README.md) — cấu hình qua YAML hoặc thẻ ngữ nghĩa PostgreSQL `COMMENT ON TABLE / COLUMN` (`@sqloptz:*`).
-- **Chặn lỗi ngay trên CI (Shift-Left):** Đánh đỏ Pull Request tự động khi test phát sinh N+1 hoặc ép kiểu ngầm với `@AssertSqlOptzClean` (`sql-optz-junit`).
+- **Giám sát Zero-Literal & Kill-Switch tức thì:** Chỉ ghi mã băm SHA-256 (an toàn PCI-DSS/GDPR), xuất JSON audit cho SIEM (sự kiện thay đổi cấu hình và bypass không bao giờ bị tiết lưu log), cho phép tắt khẩn cấp hoặc hạ bậc từng luật trong < 1 giây qua `/actuator/dboptz` và `@DbOptzBypass` có kiểm toán.
+- **Microkernel + Domain Rule Packs cắm-là-chạy:** Dễ dàng gắn thêm gói cho [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md) và [Fintech](packs/fintech/README.md) — cấu hình qua YAML hoặc thẻ ngữ nghĩa PostgreSQL `COMMENT ON TABLE / COLUMN` (`@dboptz:*`).
+- **Chặn lỗi ngay trên CI (Shift-Left):** Đánh đỏ Pull Request tự động khi test phát sinh N+1 hoặc ép kiểu ngầm với `@AssertDbOptzClean` (`db-optz-junit`).
 
 ```mermaid
 flowchart LR
@@ -35,7 +35,7 @@ flowchart LR
     Proxy --> Engine["RuleEngine (Fail-Closed Guards + Lints)\n+ Giám sát N+1 / Transaction theo Connection"]
     Engine -->|Chặn: SO001–SO003| Reject["SqlGuardViolationException\n(Chưa chạm DB)"]
     Engine -->|Hợp lệ| PG[("PostgreSQL 15–17")]
-    Proxy -.->|Nền Bất đồng bộ| Meta["JdbcMetadataExtractor\n(pg_catalog + thẻ @sqloptz:*)"]
+    Proxy -.->|Nền Bất đồng bộ| Meta["JdbcMetadataExtractor\n(pg_catalog + thẻ @dboptz:*)"]
     Proxy -.->|Phễu 5 cổng Backpressure| Explain["AsyncExplainAnalyzer\n(Chỉ EXPLAIN JSON, không ANALYZE)"]
 ```
 
@@ -51,20 +51,20 @@ flowchart LR
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-spring-boot-starter</artifactId>
+  <artifactId>db-optz-spring-boot-starter</artifactId>
   <version>0.4.0</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:sql-optz-spring-boot-starter:0.4.0")
+implementation("io.github.wadiobao:db-optz-spring-boot-starter:0.4.0")
 ```
 
 ### 2. Cấu hình tối thiểu trong `application.yml`
 
 ```yaml
-sql-optz:
+db-optz:
   default-mode: SUGGEST          # OFF | OBSERVE | SUGGEST | ENFORCE
   rules:
     GUARD_MULTI_STATEMENT: ENFORCE
@@ -80,7 +80,7 @@ Mọi `DataSource` bean (HikariCP, ...) được tự động bọc trong suốt
 <summary><strong>Xem đầy đủ cấu hình Spring Boot (tất cả tùy chọn)</strong></summary>
 
 ```yaml
-sql-optz:
+db-optz:
   enabled: true
   default-mode: SUGGEST          # OFF | OBSERVE | SUGGEST | ENFORCE
   dry-run: false                 # Ghi log ENGINE_DRY_RUN thay vì ném ngoại lệ chặn
@@ -97,7 +97,7 @@ sql-optz:
   metadata:
     enabled: true
     cache-ttl: 5m
-    warmup-tagged-tables: true   # Nạp gộp & ghim sẵn bảng @sqloptz:* sau khi Flyway/Liquibase chạy xong
+    warmup-tagged-tables: true   # Nạp gộp & ghim sẵn bảng @dboptz:* sau khi Flyway/Liquibase chạy xong
   explain:
     enabled: true
     max-concurrency: 2
@@ -111,7 +111,7 @@ sql-optz:
     n-plus-one-threshold: 10
     max-duration: 5s
     max-statements: 100
-  packs:                         # Tự động phát hiện các gói RulePack (sql-optz-pack-*)
+  packs:                         # Tự động phát hiện các gói RulePack (db-optz-pack-*)
     fintech:
       ledger-tables: [ledger_entries]
       pii-enabled: true
@@ -146,46 +146,49 @@ sql-optz:
 
 ## Các Gói luật Đa Domain (Rule Packs)
 
-Các luật nghiệp vụ chuyên ngành được tách thành từng module độc lập (chỉ phụ thuộc duy nhất `sql-optz-core`), tự đăng ký qua `java.util.ServiceLoader` và cấu hình đồng nhất dưới `sql-optz.packs.<id>.*` (kiểm tra fail-fast khi trùng mã gói hoặc sai cờ boolean, kèm log `WARN` lúc khởi động nếu luật `GUARD` chưa đặt chế độ `ENFORCE`):
+Các luật nghiệp vụ chuyên ngành được tách thành từng module độc lập (chỉ phụ thuộc duy nhất `db-optz-sql-core`), tự đăng ký qua `java.util.ServiceLoader` và cấu hình đồng nhất dưới `db-optz.packs.<id>.*` (kiểm tra fail-fast khi trùng mã gói hoặc sai cờ boolean, kèm log `WARN` lúc khởi động nếu luật `GUARD` chưa đặt chế độ `ENFORCE`):
 
 | Gói Domain | Artifact | Luật cốt lõi | Tài liệu chi tiết |
 |---|---|---|---|
-| **Multi-Tenant SaaS** | `sql-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (kiểm tra từng thực thể bảng trong CTE/subquery/self-join/join), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
-| **AI / Text-to-SQL Sandbox** | `sql-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (chỉ đọc + ép `LIMIT <= maxRows` tầng ngoài + chặn hàm DoS & system catalog), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
-| **Fintech & Banking** | `sql-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (gồm `TABLE`, `RETURNING *`, chiếu nguyên dòng) | [packs/fintech/README.md](packs/fintech/README.md) |
+| **Multi-Tenant SaaS** | `db-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (kiểm tra từng thực thể bảng trong CTE/subquery/self-join/join), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
+| **AI / Text-to-SQL Sandbox** | `db-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (chỉ đọc + ép `LIMIT <= maxRows` tầng ngoài + chặn hàm DoS & system catalog), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
+| **Fintech & Banking** | `db-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (gồm `TABLE`, `RETURNING *`, chiếu nguyên dòng) | [packs/fintech/README.md](packs/fintech/README.md) |
 
 ### Gắn thẻ Ngữ nghĩa trực tiếp trên PostgreSQL (`COMMENT ON TABLE / COLUMN`)
 
-DBA chỉ cần gắn thẻ 1 lần trên PostgreSQL — mọi microservice gắn `sql-optz` sẽ tự động áp đúng luật mà không cần lặp lại danh sách bảng ở từng file YAML (đọc từ `pg_description` với **0 round-trip bổ sung**):
+DBA chỉ cần gắn thẻ 1 lần trên PostgreSQL — mọi microservice gắn `db-optz` sẽ tự động áp đúng luật mà không cần lặp lại danh sách bảng ở từng file YAML (đọc từ `pg_description` với **0 round-trip bổ sung**):
 
 ```sql
-COMMENT ON TABLE ledger_entries IS 'Sổ cái bất biến @sqloptz:append-only';
-COMMENT ON TABLE invoices       IS 'Hóa đơn khách hàng @sqloptz:tenant-scoped(tenant_id)';
-COMMENT ON TABLE plans          IS 'Danh mục dùng chung @sqloptz:global';
-COMMENT ON COLUMN users.ssn     IS 'Mã định danh cá nhân @sqloptz:pii';
+COMMENT ON TABLE ledger_entries IS 'Sổ cái bất biến @dboptz:append-only';
+COMMENT ON TABLE invoices       IS 'Hóa đơn khách hàng @dboptz:tenant-scoped(tenant_id)';
+COMMENT ON TABLE plans          IS 'Danh mục dùng chung @dboptz:global';
+COMMENT ON COLUMN users.ssn     IS 'Mã định danh cá nhân @dboptz:pii';
 ```
 
-Bật `sql-optz.metadata.warmup-tagged-tables: true` để tự động nạp trước toàn bộ bảng gắn thẻ **sau khi Flyway/Liquibase hoàn tất** bằng **1 kết nối + 4 câu truy vấn gộp** (tôn trọng đúng `search_path` của PostgreSQL). Mọi bảng mang thẻ `@sqloptz:*` được **ghim vĩnh viễn trong RAM** để chính sách bảo mật không bao giờ hết hạn hay bị đẩy khỏi cache.
+Bật `db-optz.metadata.warmup-tagged-tables: true` để tự động nạp trước toàn bộ bảng gắn thẻ **sau khi Flyway/Liquibase hoàn tất** bằng **1 kết nối + 4 câu truy vấn gộp** (tôn trọng đúng `search_path` của PostgreSQL). Mọi bảng mang thẻ `@dboptz:*` được **ghim vĩnh viễn trong RAM** để chính sách bảo mật không bao giờ hết hạn hay bị đẩy khỏi cache.
 
 ---
 
 ## Kiến trúc & Độc lập SPI
 
-`sql-optz` thiết kế theo kiến trúc **Microkernel (Ports & Adapters)**. Toàn bộ thư viện ngoài (`JSqlParser`, `Caffeine`, `Micrometer`, `Spring`) được ẩn sau các interface JDK thuần và được kiểm tra tự động trong CI qua `PublicApiBoundaryTest` & `JdbcProxyBoundaryTest`:
+`db-optz` thiết kế theo kiến trúc **Two-Tier Polyglot Microkernel (Ports & Adapters)**. Toàn bộ thư viện ngoài (`JSqlParser`, `Caffeine`, `Micrometer`, `Spring`, JDBC driver từng hãng) được ẩn sau các interface JDK thuần và được kiểm tra tự động trong CI qua `KernelBoundaryTest`, `PublicApiBoundaryTest` và `JdbcProxyBoundaryTest`:
 
 | Module | Vai trò |
 |---|---|
-| `sql-optz-core` | Public API & SPI 100% JDK thuần (`SqlStatementParser`, `SqlParserBackend`, `SqlOptzCache`, `RulePack`, `SchemaMetadata`), `RuleEngine` fail-closed, bộ luật phổ quát, `SafeSqlRewriter`, `AuditLogListener` (chỉ 3 dependency runtime: `jsqlparser`, `caffeine`, `slf4j-api`) |
-| `sql-optz-micrometer` | Adapter Micrometer tách rời khỏi `core` (`MicrometerSqlOptzMetrics`) |
-| `sql-optz-jdbc-proxy` | `SmartDataSourceProxy`, `JdbcMetadataExtractor` bất đồng bộ (`pg_catalog` + `pg_description`), `ConnectionTransactionTracker`, `AsyncExplainAnalyzer` |
-| `sql-optz-pack-*` | Các gói domain (`fintech`, `saas`, `ai-sandbox`) chỉ phụ thuộc duy nhất `sql-optz-core` |
-| `sql-optz-spring-boot-starter` | Auto-config Spring Boot 3, tự phát hiện `RulePack`, `/actuator/sqloptz`, AOP `@SqlOptzBypass`, tự unwrap Flyway/Liquibase |
-| `sql-optz-junit` | JUnit 5 Extension (`@AssertSqlOptzClean`) đánh đỏ CI sớm |
+| `db-optz-kernel` | Lõi quản trị 100% JDK thuần không phụ thuộc loại DB (`Mode`, `Severity`, `Finding`, `GuardViolation`, `RuntimeControl`, `OptzBypass`, `Fingerprints`, `FindingPublisher`, `AuditLogListener`, `SemanticTagParser`, `OptzCache` SPI — 0 `java.sql.*`, 0 `jsqlparser`, 0 Spring/Micrometer) |
+| `db-optz-sql-core` | Cổng phân tích cú pháp SQL (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), `RuleEngine` fail-closed, bộ luật SQL phổ quát và `SafeSqlRewriter` |
+| `db-optz-jdbc-proxy` | `SmartDataSourceProxy`, `JdbcMetadataExtractor` bất đồng bộ SWR (`MetadataDialect` SPI), `ConnectionTransactionTracker`, và `AsyncExplainAnalyzer` 5 cổng điều áp (`ExplainDialect` SPI) |
+| `db-optz-dialect-postgres` | Provider PostgreSQL cho `SqlDialect`, `MetadataDialect` (`pg_catalog` + nạp trước `@dboptz:*` / `@sqloptz:*`), và `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), tự đăng ký qua `META-INF/services/` |
+| `db-optz-micrometer` | Adapter Micrometer dùng chung cho mọi DB (`MicrometerOptzMetrics`), chỉ phụ thuộc `db-optz-kernel` |
+| `db-optz-pack-*` | Các gói luật domain (`fintech`, `saas`, `ai-sandbox`) chỉ phụ thuộc duy nhất `db-optz-sql-core` |
+| `db-optz-spring-boot-starter` | Auto-config Spring Boot 3 tách lớp (`DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration`), tự phát hiện `RulePack`, `/actuator/dboptz`, AOP `@DbOptzBypass`, tự unwrap Flyway/Liquibase |
+| `db-optz-junit` | JUnit 5 Extension (`@AssertDbOptzClean`) đánh đỏ CI sớm, chỉ phụ thuộc `db-optz-kernel` |
 
 **Các cổng mở rộng SPI (không cần sửa code lõi):**
+- **Thêm SQL Dialect (`SqlDialect`, `MetadataDialect`, `ExplainDialect`):** Cắm thêm JAR dialect qua `META-INF/services` hoặc chọn qua `db-optz.dialect`.
 - **Thay SQL Parser (`SqlParserBackend`):** Khai báo `@Bean SqlParserBackend` hoặc `META-INF/services` để cắm `libpg_query` (JNI/FFM).
-- **Thay Cache (`SqlOptzCacheFactory`):** Khai báo `@Bean SqlOptzCacheFactory` để thay adapter Caffeine mặc định.
-- **Thay Telemetry (`EvaluationMetrics`, `ExplainMetrics`, `SqlGuardListener`):** Tự triển khai cho OpenTelemetry hoặc hệ thống SIEM nội bộ.
+- **Thay Cache (`OptzCacheFactory`):** Khai báo `@Bean OptzCacheFactory` để thay adapter Caffeine mặc định.
+- **Thay Telemetry (`EvaluationMetrics`, `ExplainMetrics`, `GuardListener`):** Tự triển khai cho OpenTelemetry hoặc hệ thống SIEM nội bộ.
 
 ---
 
@@ -214,18 +217,18 @@ public class SqlGuardExceptionHandler {
 
 ### Cổng thoát có kiểm toán (Escape Hatch) & Kill-Switch thời gian thực
 
-`sql-optz` chủ động **không hỗ trợ** comment hint (`/* sql-optz:ignore */`) để tránh kẻ tấn công tự chèn chỉ thị tắt tường lửa. Hãy dùng scope Java/Spring hoặc Actuator:
+`db-optz` chủ động **không hỗ trợ** comment hint (`/* db-optz:ignore */`) để tránh kẻ tấn công tự chèn chỉ thị tắt tường lửa. Hãy dùng scope Java/Spring hoặc Actuator:
 
 ```java
 // Phạm vi hẹp theo luồng (luôn ghi ENGINE_BYPASS sang SIEM)
-SqlOptzBypass.suppressRules(
+OptzBypass.suppressRules(
         Set.of("GUARD_WRITE_WITHOUT_WHERE"),
         "JIRA-1420: dọn bảng tạm ban đêm",
         () -> jdbcTemplate.update("DELETE FROM staging_import_buffer")
 );
 
 // Hoặc annotation Spring AOP (cần spring-boot-starter-aop)
-@SqlOptzBypass(rules = {"GUARD_WRITE_WITHOUT_WHERE"}, reason = "JIRA-1420: dọn bảng tạm")
+@DbOptzBypass(rules = {"GUARD_WRITE_WITHOUT_WHERE"}, reason = "JIRA-1420: dọn bảng tạm")
 public void purgeStagingBuffer() {
     jdbcTemplate.update("DELETE FROM staging_import_buffer");
 }
@@ -233,24 +236,24 @@ public void purgeStagingBuffer() {
 
 ```bash
 # Xem trạng thái sống & thống kê cache
-curl -s http://localhost:8080/actuator/sqloptz
+curl -s http://localhost:8080/actuator/dboptz
 
 # Tắt khẩn cấp toàn cục hoặc hạ bậc 1 luật (không cần restart, luôn ghi audit SIEM)
-curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"enabled": false}'
-curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"ruleId": "GUARD_WRITE_WITHOUT_WHERE", "mode": "OBSERVE"}'
+curl -X POST http://localhost:8080/actuator/dboptz -H "Content-Type: application/json" -d '{"enabled": false}'
+curl -X POST http://localhost:8080/actuator/dboptz -H "Content-Type: application/json" -d '{"ruleId": "GUARD_WRITE_WITHOUT_WHERE", "mode": "OBSERVE"}'
 ```
 
 > [!WARNING]
-> **Bảo mật — Bắt buộc khóa chặt `/actuator/sqloptz` trên production:** Bất kỳ ai gọi được `POST /actuator/sqloptz` đều có thể tắt toàn bộ lớp bảo vệ SQL (`{"enabled": false}`) hoặc hạ bậc luật về `OBSERVE`. Tuyệt đối không mở endpoint này ra Internet công khai: hãy khóa bằng **Spring Security** (chỉ cho role quản trị/SRE qua `EndpointRequest.to("sqloptz")`) và/hoặc cô lập Actuator trên cổng management nội bộ (`management.server.port=8081`, `management.server.address=127.0.0.1`).
+> **Bảo mật — Bắt buộc khóa chặt `/actuator/dboptz` trên production:** Bất kỳ ai gọi được `POST /actuator/dboptz` đều có thể tắt toàn bộ lớp bảo vệ database (`{"enabled": false}`) hoặc hạ bậc luật về `OBSERVE`. Tuyệt đối không mở endpoint này ra Internet công khai: hãy khóa bằng **Spring Security** (chỉ cho role quản trị/SRE qua `EndpointRequest.to("dboptz")`) và/hoặc cô lập Actuator trên cổng management nội bộ (`management.server.port=8081`, `management.server.address=127.0.0.1`).
 
-### Cổng chất lượng trên CI (`sql-optz-junit`)
+### Cổng chất lượng trên CI (`db-optz-junit`)
 
 ```java
-@SpringBootTest(properties = "sql-optz.testing.record-findings=true")
+@SpringBootTest(properties = "db-optz.testing.record-findings=true")
 class OrderServiceIT {
 
     @Test
-    @AssertSqlOptzClean(failOnRules = {"LINT_SELECT_STAR"})
+    @AssertDbOptzClean(failOnRules = {"LINT_SELECT_STAR"})
     void listOrdersHasNoNPlusOneOrImplicitCasts() {
         orderService.listRecentOrders(42L);
     }

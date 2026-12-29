@@ -6,23 +6,54 @@ spring:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/fintech_demo}
     username: ${SPRING_DATASOURCE_USERNAME:app_user}
     password: ${SPRING_DATASOURCE_PASSWORD:app_password}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: false
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,metrics
+        include: health,metrics,dboptz
 
-sql-optz:
+db-optz:
   enabled: true
-  default-mode: ENFORCE
+  dialect: auto                  # auto | postgresql | generic
+  default-mode: SUGGEST          # Global fallback: OFF | OBSERVE | SUGGEST | ENFORCE
+  dry-run: false
   strict-semicolon: true
   log-throttle: 0s
+  rules:
+    GUARD_MULTI_STATEMENT: ENFORCE
+    GUARD_WRITE_WITHOUT_WHERE: ENFORCE
+    GUARD_LEDGER_APPEND_ONLY: ENFORCE
+    GUARD_TENANT_ISOLATION: ENFORCE
+    GUARD_TENANT_INSERT_REQUIRED: ENFORCE
+    LINT_PII_COLUMN_ACCESS: SUGGEST
+    LINT_FUNCTION_ON_INDEXED_COLUMN: SUGGEST
+    LINT_INDEX_LEFTMOST_PREFIX: SUGGEST
+    LINT_IMPLICIT_TYPE_CAST: SUGGEST
+    LINT_LARGE_OFFSET: SUGGEST
+    LINT_LEADING_WILDCARD: SUGGEST
+    LINT_UNINDEXED_FOREIGN_KEY: SUGGEST
+    LINT_N_PLUS_ONE: SUGGEST
   lint:
     large-offset: 1000
+    unbounded-select-rows: 100000
+    large-in-list: 100
   metadata:
     enabled: true
     cache-ttl: 5m
+    warmup-tagged-tables: true   # Bulk pre-load & pin @dboptz:* / @sqloptz:* tags after startup
+  transaction:
+    enabled: true
+    n-plus-one-threshold: 8      # Triggers LINT_N_PLUS_ONE when same query repeats >= 8x in 1 tx
+    max-duration: 5s
+    max-statements: 100
   explain:
     enabled: true
     max-concurrency: 2
@@ -31,11 +62,23 @@ sql-optz:
     dedupe-ttl: 5s
     min-rows-threshold: 1000
     statement-timeout: 1s
-  fintech:
-    ledger-tables:
-      - ledger_entries
-    pii-enabled: true
-    pii-blocking: false
+  packs:
+    fintech:
+      ledger-tables:
+        - ledger_entries
+      use-schema-tags: true      # Honors @dboptz:append-only on pg_description
+      pii-enabled: true
+      pii-blocking: false        # Advisory LINT_PII_COLUMN_ACCESS (flip to ENFORCE to block)
+    saas:
+      enabled: true
+      tenant-column: tenant_id
+      tenant-tables:
+        - customers
+        - orders
+      exempt-tables:
+        - plans
+        - ledger_entries
+        - big_events
   audit:
     enabled: true
     min-severity: WARN

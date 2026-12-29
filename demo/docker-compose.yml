@@ -21,9 +21,9 @@ services:
 
   backend:
     build:
-      context: .
-      dockerfile: Dockerfile
-    image: sql-optz-demo-backend:latest
+      context: ..
+      dockerfile: demo/Dockerfile
+    image: db-optz-demo-backend:latest
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/fintech_demo
       SPRING_DATASOURCE_USERNAME: app_user
@@ -33,7 +33,7 @@ services:
     networks:
       - backend-net
       - frontend-net
-    mem_limit: 384m
+    mem_limit: 512m
     restart: unless-stopped
     depends_on:
       postgres:
@@ -48,7 +48,7 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
-    image: sql-optz-demo-frontend:latest
+    image: db-optz-demo-frontend:latest
     ports:
       - "127.0.0.1:3000:3000"
     networks:

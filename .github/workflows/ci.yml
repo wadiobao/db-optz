@@ -53,7 +53,7 @@ jobs:
       matrix:
         pg: ["postgres:15-alpine", "postgres:16-alpine", "postgres:17-alpine"]
     env:
-      SQLOPTZ_PG_IMAGE: ${{ matrix.pg }}
+      DBOPTZ_PG_IMAGE: ${{ matrix.pg }}
     steps:
       - uses: actions/checkout@v7
 

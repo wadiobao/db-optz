@@ -6,19 +6,19 @@
 
   <parent>
     <groupId>io.github.wadiobao</groupId>
-    <artifactId>sql-optz-parent</artifactId>
-    <version>0.4.1-SNAPSHOT</version>
+    <artifactId>db-optz-parent</artifactId>
+    <version>0.5.0-SNAPSHOT</version>
     <relativePath>../../pom.xml</relativePath>
   </parent>
 
-  <artifactId>sql-optz-pack-saas</artifactId>
-  <name>sql-optz Pack: Multi-Tenant SaaS</name>
+  <artifactId>db-optz-pack-saas</artifactId>
+  <name>db-optz Pack: Multi-Tenant SaaS</name>
   <description>Fail-closed multi-tenant SQL isolation guard pack enforcing conjunctive tenant_id predicates across SELECT/UPDATE/DELETE scopes (including CTEs and subqueries) and explicit INSERT tenant columns.</description>
 
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>sql-optz-core</artifactId>
+      <artifactId>db-optz-sql-core</artifactId>
     </dependency>
 
     <dependency>

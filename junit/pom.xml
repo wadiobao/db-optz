@@ -6,18 +6,18 @@
 
   <parent>
     <groupId>io.github.wadiobao</groupId>
-    <artifactId>sql-optz-parent</artifactId>
-    <version>0.4.1-SNAPSHOT</version>
+    <artifactId>db-optz-parent</artifactId>
+    <version>0.5.0-SNAPSHOT</version>
   </parent>
 
-  <artifactId>sql-optz-junit</artifactId>
-  <name>sql-optz JUnit 5 Extension</name>
-  <description>Shift-left JUnit 5 extension (@AssertSqlOptzClean) failing CI tests on SQL guard, lint, and N+1 violations.</description>
+  <artifactId>db-optz-junit</artifactId>
+  <name>db-optz JUnit 5 Extension</name>
+  <description>Shift-left JUnit 5 extension (@AssertDbOptzClean) failing CI tests on database guard, lint, and N+1 violations.</description>
 
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>sql-optz-core</artifactId>
+      <artifactId>db-optz-kernel</artifactId>
     </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
@@ -28,7 +28,7 @@
       <artifactId>spring-boot-starter-test</artifactId>
       <scope>test</scope>
       <exclusions>
-        <!-- AssertSqlOptzCleanSpringTest only exercises SpringExtension; exclude Mockito/ByteBuddy agent
+        <!-- AssertDbOptzCleanSpringTest only exercises SpringExtension; exclude Mockito/ByteBuddy agent
              so Spring TestContext does not self-attach ByteBuddy (incompatible with AssertJ's older byte-buddy on JDK 25). -->
         <exclusion>
           <groupId>org.mockito</groupId>
@@ -43,7 +43,7 @@
 
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>sql-optz-jdbc-proxy</artifactId>
+      <artifactId>db-optz-jdbc-proxy</artifactId>
       <scope>test</scope>
     </dependency>
     <dependency>

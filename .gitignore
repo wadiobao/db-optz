@@ -30,4 +30,10 @@ hs_err_pid*
 .env.*
 !.env.example
 
+# Demo frontend build artifacts
+demo/frontend/node_modules/
+demo/frontend/.next/
+demo/frontend/out/
+demo/frontend/next-env.d.ts
+
 .agent

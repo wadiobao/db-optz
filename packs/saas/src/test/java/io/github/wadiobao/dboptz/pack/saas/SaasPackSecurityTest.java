@@ -1,0 +1,249 @@
+package io.github.wadiobao.dboptz.pack.saas;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.sql.api.SqlRule;
+import io.github.wadiobao.dboptz.sql.api.metadata.ColumnMetadata;
+import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
+import io.github.wadiobao.dboptz.kernel.api.metadata.SemanticTagParser;
+import io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata;
+import io.github.wadiobao.dboptz.sql.api.metadata.TableStatsMetadata;
+import io.github.wadiobao.dboptz.sql.api.pack.RulePack;
+import io.github.wadiobao.dboptz.kernel.api.pack.RulePackConfig;
+import io.github.wadiobao.dboptz.sql.api.pack.RulePackLoader;
+import io.github.wadiobao.dboptz.sql.api.parse.ParserConfig;
+import io.github.wadiobao.dboptz.sql.engine.CachingSqlParser;
+import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
+import io.github.wadiobao.dboptz.sql.engine.Outcome;
+import io.github.wadiobao.dboptz.sql.engine.RuleEngine;
+import io.github.wadiobao.dboptz.sql.engine.RuleRegistry;
+import java.time.Clock;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+
+class SaasPackSecurityTest {
+
+    private static RuleEngine engine(SchemaMetadata schema, SqlRule... rules) {
+        return new RuleEngine(
+                CachingSqlParser.create(ParserConfig.defaults()),
+                new RuleRegistry(List.of(rules)),
+                new ModeResolver(Mode.ENFORCE, Map.of()),
+                Clock.systemUTC(),
+                false,
+                schema);
+    }
+
+    @Test
+    void serviceLoaderDiscoversSaasPackAndWiresRules() {
+        assertThat(RulePackLoader.discover()).extracting(RulePack::id).contains("saas");
+
+        SaasRulePack pack = new SaasRulePack();
+        List<SqlRule> rules = pack.createRules(new RulePackConfig(Map.of(
+                "enabled", true,
+                "tenant-column", "tenant_id",
+                "tenant-tables", List.of("orders", "invoices"))));
+        assertThat(rules).extracting(SqlRule::id)
+                .containsExactly("GUARD_TENANT_ISOLATION", "GUARD_TENANT_INSERT_REQUIRED");
+    }
+
+    @Test
+    void blocksMissingTenantPredicateOrBypassCteBypassSubqueryBypassAndSelfComparison() {
+        TenantIsolationRule rule = new TenantIsolationRule(
+                "tenant_id", List.of("orders", "invoices"), List.of("plans"), false, false);
+        RuleEngine eng = engine(SchemaMetadata.EMPTY, rule, new TenantInsertRequiredRule(rule));
+
+        // Valid isolated queries
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ? AND status = 'PAID'").allowed()).isTrue();
+        assertThat(eng.evaluate("UPDATE orders SET status = 'DONE' WHERE id = ? AND tenant_id = ?").allowed()).isTrue();
+        assertThat(eng.evaluate("DELETE FROM orders WHERE id = ? AND tenant_id = ?").allowed()).isTrue();
+        assertThat(eng.evaluate("SELECT id FROM plans").allowed()).isTrue(); // exempt global table
+
+        // Missing tenant_id
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE status = 'PAID'").allowed()).isFalse();
+        assertThat(eng.evaluate("UPDATE orders SET status = 'DONE' WHERE id = ?").allowed()).isFalse();
+        assertThat(eng.evaluate("DELETE FROM orders WHERE id = ?").allowed()).isFalse();
+
+        // Red-team: OR bypass
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ? OR status = 'PUBLIC'").allowed()).isFalse();
+
+        // Red-team: Self-comparison tautology
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = tenant_id").allowed()).isFalse();
+
+        // Red-team: Unconstrained inner CTE masked by outer filter
+        assertThat(eng.evaluate(
+                "WITH all_inv AS (SELECT id, tenant_id FROM invoices) SELECT id FROM all_inv WHERE tenant_id = ?")
+                .allowed()).isFalse();
+
+        // Red-team: Unconstrained subquery inside constrained outer query
+        assertThat(eng.evaluate(
+                "SELECT id FROM orders WHERE tenant_id = ? AND id IN (SELECT order_id FROM invoices)")
+                .allowed()).isFalse();
+
+        // Valid CTE + subquery where EVERY scope constrains tenant_id
+        assertThat(eng.evaluate(
+                "WITH scoped_inv AS (SELECT order_id FROM invoices WHERE tenant_id = ?) "
+                        + "SELECT id FROM orders WHERE tenant_id = ? AND id IN (SELECT order_id FROM scoped_inv)")
+                .allowed()).isTrue();
+    }
+
+    @Test
+    void multiTableInnerJoinPropagatesTenantConstraintWhileLeftJoinAndUnlinkedJoinFailClosed() {
+        TenantIsolationRule rule = new TenantIsolationRule(
+                "tenant_id", List.of("orders", "invoices"), List.of(), false, false);
+        RuleEngine eng = engine(SchemaMetadata.EMPTY, rule);
+
+        // INNER JOIN linking o.tenant_id = i.tenant_id with o.tenant_id = ? constrains both tables
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o JOIN invoices i "
+                        + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isTrue();
+
+        // INNER JOIN missing tenant_id link -> invoices is unconstrained -> BLOCKED
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o JOIN invoices i ON o.id = i.order_id WHERE o.tenant_id = ?")
+                .allowed()).isFalse();
+
+        // LEFT JOIN cannot rely on ON equality to guarantee isolation of right table -> BLOCKED
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isFalse();
+    }
+
+    @Test
+    void enforcesExplicitTenantColumnOnInsertAndHonorsSemanticTags() {
+        TableMetadata orgDocs = new TableMetadata(
+                "public", "documents",
+                Map.of("id", new ColumnMetadata("id", "bigint", false),
+                        "org_id", new ColumnMetadata("org_id", "uuid", false)),
+                List.of("id", "org_id"), List.of(), TableStatsMetadata.UNKNOWN, List.of(), List.of(),
+                SemanticTagParser.parse("Tenant docs @sqloptz:tenant-scoped(org_id)"));
+        TableMetadata currencies = new TableMetadata(
+                "public", "currencies",
+                Map.of("code", new ColumnMetadata("code", "text", false)),
+                List.of("code"), List.of(), TableStatsMetadata.UNKNOWN, List.of(), List.of(),
+                SemanticTagParser.parse("Lookup @sqloptz:global"));
+        SchemaMetadata schema = (s, t) -> switch (t.toLowerCase()) {
+            case "documents" -> Optional.of(orgDocs);
+            case "currencies" -> Optional.of(currencies);
+            default -> Optional.empty();
+        };
+
+        TenantIsolationRule isolation = new TenantIsolationRule(
+                "tenant_id", List.of(), List.of(), false, true);
+        RuleEngine eng = engine(schema, isolation, new TenantInsertRequiredRule(isolation));
+
+        // @sqloptz:tenant-scoped(org_id) requires org_id (not default tenant_id)
+        assertThat(eng.evaluate("SELECT id FROM documents WHERE org_id = ?").allowed()).isTrue();
+        assertThat(eng.evaluate("SELECT id FROM documents WHERE tenant_id = ?").allowed()).isFalse();
+
+        // @sqloptz:global exempts lookup table even under failClosedOnUnknownTable
+        assertThat(eng.evaluate("SELECT code FROM currencies").allowed()).isTrue();
+
+        // Uncached unknown table blocked under failClosedOnUnknownTable=true
+        Outcome unknown = eng.evaluate("SELECT id FROM mystery_table");
+        assertThat(unknown.allowed()).isFalse();
+        assertThat(unknown.violation().getRuleId()).isEqualTo("GUARD_TENANT_ISOLATION");
+
+        // INSERT checks
+        assertThat(eng.evaluate("INSERT INTO documents (id, org_id) VALUES (?, ?)").allowed()).isTrue();
+        Outcome missingCol = eng.evaluate("INSERT INTO documents (id) VALUES (?)");
+        assertThat(missingCol.allowed()).isFalse();
+        assertThat(missingCol.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
+
+        Outcome positionalInsert = eng.evaluate("INSERT INTO documents VALUES (?, ?)");
+        assertThat(positionalInsert.allowed()).isFalse();
+        assertThat(positionalInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
+
+        // SEC-H6: INSERT into unknown table fails closed under failClosedOnUnknownTable=true
+        Outcome unknownInsert = eng.evaluate("INSERT INTO mystery_table (id, tenant_id) VALUES (1, 1)");
+        assertThat(unknownInsert.allowed()).isFalse();
+        assertThat(unknownInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
+
+        // L-1: INSERT binding literal NULL to tenant column is blocked
+        Outcome nullTenantInsert = eng.evaluate("INSERT INTO documents (id, org_id) VALUES (1, NULL)");
+        assertThat(nullTenantInsert.allowed()).isFalse();
+        assertThat(nullTenantInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
+    }
+
+    @Test
+    void redTeamBypassesAllBlockedFailClosed() {
+        TenantIsolationRule isolation = new TenantIsolationRule(
+                "tenant_id", List.of("public.orders", "invoices"), List.of("plans"), false, false);
+        RuleEngine eng = engine(SchemaMetadata.EMPTY, isolation, new TenantInsertRequiredRule(isolation));
+
+        // SEC-H1: Schema-qualified config "public.orders" catches unqualified queries
+        assertThat(eng.evaluate("SELECT id FROM orders").allowed()).isFalse();
+
+        // SEC-C3: Scoped cteNames & DML target shadowing
+        assertThat(eng.evaluate("WITH orders AS (SELECT 1) DELETE FROM orders").allowed()).isFalse();
+        assertThat(eng.evaluate("WITH orders AS (SELECT 1) UPDATE orders SET amount = 0").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT (WITH orders AS (SELECT 1) SELECT 1 FROM orders), id FROM orders").allowed()).isFalse();
+
+        // SEC-C4: PostgreSQL TABLE <tbl> statement (standalone and inside UNION)
+        assertThat(eng.evaluate("TABLE orders").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT 1 UNION ALL TABLE orders").allowed()).isFalse();
+
+        // SEC-C5: Non-bound / subquery / tautology equalities
+        assertThat(eng.evaluate(
+                "SELECT id FROM orders WHERE tenant_id IN (SELECT id FROM plans)").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = (tenant_id)").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE orders.tenant_id = tenant_id").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = tenant_id + 0").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = id").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT o.id FROM orders o JOIN invoices i ON o.id = i.order_id WHERE o.tenant_id = i.tenant_id")
+                .allowed()).isFalse();
+
+        // SEC-C6: Self-join, correlated outer alias, and cross-schema same-name join
+        assertThat(eng.evaluate(
+                "SELECT o2.id FROM orders o1 JOIN orders o2 ON o1.id <> o2.id WHERE o1.tenant_id = ?")
+                .allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT o2.id FROM orders o1 JOIN orders o2 ON o1.tenant_id = o2.tenant_id WHERE o1.tenant_id = ?")
+                .allowed()).isTrue();
+        assertThat(eng.evaluate(
+                "SELECT o.id FROM orders o WHERE o.tenant_id = ? "
+                        + "AND EXISTS (SELECT 1 FROM orders o2 WHERE o.tenant_id = ?)")
+                .allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT * FROM public.orders JOIN schema_b.orders "
+                        + "ON public.orders.id = schema_b.orders.id WHERE schema_b.orders.tenant_id = ?")
+                .allowed()).isFalse();
+
+        RuleEngine bareTenantEng = engine(SchemaMetadata.EMPTY,
+                new TenantIsolationRule("tenant_id", List.of("orders"), List.of(), false, false));
+        assertThat(bareTenantEng.evaluate(
+                "SELECT * FROM schema_a.orders JOIN schema_b.orders "
+                        + "ON schema_a.orders.id = schema_b.orders.id WHERE schema_a.orders.tenant_id = ?")
+                .allowed()).isFalse();
+
+        // SEC-C7: TRUNCATE, MERGE, and INSERT ... ON CONFLICT DO UPDATE
+        assertThat(eng.evaluate("TRUNCATE TABLE orders").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "MERGE INTO orders o USING plans p ON o.id = p.id WHEN MATCHED THEN DELETE").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "INSERT INTO orders (id, tenant_id, amount) VALUES (42, 1, 0) "
+                        + "ON CONFLICT (id) DO UPDATE SET amount = 0").allowed()).isFalse();
+
+        // M-2: Tag-only SaaS pack config activates without explicit enabled=true
+        SaasRulePack pack = new SaasRulePack();
+        assertThat(pack.createRules(new RulePackConfig(Map.of("tenant-column", "org_id")))).hasSize(2);
+
+        // M-4: Co-occurring @sqloptz:tenant-scoped and @sqloptz:global fails closed (tenant-scoped wins)
+        TableMetadata conflicting = new TableMetadata(
+                "public", "mixed_tags",
+                Map.of("id", new ColumnMetadata("id", "bigint", false)),
+                List.of("id"), List.of(), TableStatsMetadata.UNKNOWN, List.of(), List.of(),
+                SemanticTagParser.parse("@sqloptz:global @sqloptz:tenant-scoped(org_id)"));
+        RuleEngine tagEng = engine(
+                (s, t) -> "mixed_tags".equalsIgnoreCase(t) ? Optional.of(conflicting) : Optional.empty(),
+                new TenantIsolationRule("tenant_id", List.of(), List.of(), false, false));
+        assertThat(tagEng.evaluate("SELECT id FROM mixed_tags").allowed()).isFalse();
+        assertThat(tagEng.evaluate("SELECT id FROM mixed_tags WHERE org_id = ?").allowed()).isTrue();
+    }
+}

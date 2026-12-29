@@ -6,26 +6,30 @@
 
   <parent>
     <groupId>io.github.wadiobao</groupId>
-    <artifactId>sql-optz-parent</artifactId>
-    <version>0.4.1-SNAPSHOT</version>
+    <artifactId>db-optz-parent</artifactId>
+    <version>0.5.0-SNAPSHOT</version>
   </parent>
 
-  <artifactId>sql-optz-benchmarks</artifactId>
-  <name>sql-optz benchmarks</name>
+  <artifactId>db-optz-benchmarks</artifactId>
+  <name>db-optz benchmarks</name>
   <description>JMH microbenchmarks measuring per-statement overhead. Not published.</description>
 
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>sql-optz-core</artifactId>
+      <artifactId>db-optz-sql-core</artifactId>
     </dependency>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>sql-optz-jdbc-proxy</artifactId>
+      <artifactId>db-optz-jdbc-proxy</artifactId>
     </dependency>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>sql-optz-pack-fintech</artifactId>
+      <artifactId>db-optz-dialect-postgres</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-pack-fintech</artifactId>
     </dependency>
     <dependency>
       <groupId>org.openjdk.jmh</groupId>

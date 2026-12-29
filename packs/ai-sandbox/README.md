@@ -1,8 +1,8 @@
-# `sql-optz-pack-ai-sandbox`
+# `db-optz-pack-ai-sandbox`
 
 **Fail-closed SQL execution sandbox for LLM-generated (Text-to-SQL) and untrusted BI queries on PostgreSQL & Spring Boot 3.**
 
-> Part of [`sql-optz`](../../README.md) • Zero extra runtime dependencies beyond `sql-optz-core` • Auto-discovered via `java.util.ServiceLoader`
+> Part of [`db-optz`](../../README.md) • Zero extra runtime dependencies beyond `db-optz-sql-core` • Auto-discovered via `java.util.ServiceLoader`
 
 ---
 
@@ -15,26 +15,26 @@ AI agents and Text-to-SQL pipelines routinely generate valid PostgreSQL queries 
 - Dangerous built-in functions (`pg_sleep(60)`, `pg_read_file('/etc/passwd')`, `dblink`, `lo_import`)
 - Schema/credential reconnaissance (`pg_catalog.pg_roles`, `pg_shadow`, `information_schema.tables`, 3-part `<db>.information_schema.*`, `pg_temp.*`, `pg_toast.*`)
 
-`sql-optz-pack-ai-sandbox` acts as a **fail-closed in-process firewall** blocking all of these before PostgreSQL ever sees the query.
+`db-optz-pack-ai-sandbox` acts as a **fail-closed in-process firewall** blocking all of these before PostgreSQL ever sees the query.
 
 ---
 
 ## Installation
 
-Add alongside `sql-optz-spring-boot-starter` (or `sql-optz-core` for plain Java):
+Add alongside `db-optz-spring-boot-starter` (or `db-optz-sql-core` for plain Java):
 
 **Maven**
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-pack-ai-sandbox</artifactId>
-  <version>${sql-optz.version}</version>
+  <artifactId>db-optz-pack-ai-sandbox</artifactId>
+  <version>${db-optz.version}</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:sql-optz-pack-ai-sandbox:${sqlOptzVersion}")
+implementation("io.github.wadiobao:db-optz-pack-ai-sandbox:${sqlOptzVersion}")
 ```
 
 ---
@@ -44,7 +44,7 @@ implementation("io.github.wadiobao:sql-optz-pack-ai-sandbox:${sqlOptzVersion}")
 ### Option 1: Spring Boot (`application.yml`)
 
 ```yaml
-sql-optz:
+db-optz:
   rules:
     GUARD_MULTI_STATEMENT: ENFORCE
     GUARD_AI_SANDBOX: ENFORCE
@@ -63,7 +63,7 @@ sql-optz:
       forbid-recursive-cte: true
 ```
 
-> **Defense-in-Depth Recommendation:** Always pair `sql-optz-pack-ai-sandbox` with a PostgreSQL read-only role, `statement_timeout`, and `TableColumnAllowlistRule` restricting the LLM to approved reporting tables.
+> **Defense-in-Depth Recommendation:** Always pair `db-optz-pack-ai-sandbox` with a PostgreSQL read-only role, `statement_timeout`, and `TableColumnAllowlistRule` restricting the LLM to approved reporting tables.
 
 ### Option 2: Plain Java / JDBC
 
@@ -86,7 +86,7 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 ---
 
-## Configuration Reference (`sql-optz.packs.ai-sandbox.*`)
+## Configuration Reference (`db-optz.packs.ai-sandbox.*`)
 
 | Property | Type | Default | Description |
 |---|---|---|---|

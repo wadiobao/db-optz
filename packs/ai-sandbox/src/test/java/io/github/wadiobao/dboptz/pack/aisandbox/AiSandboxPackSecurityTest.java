@@ -1,0 +1,150 @@
+package io.github.wadiobao.dboptz.pack.aisandbox;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.sql.api.SqlRule;
+import io.github.wadiobao.dboptz.sql.api.pack.RulePack;
+import io.github.wadiobao.dboptz.kernel.api.pack.RulePackConfig;
+import io.github.wadiobao.dboptz.sql.api.pack.RulePackLoader;
+import io.github.wadiobao.dboptz.sql.api.parse.ParserConfig;
+import io.github.wadiobao.dboptz.sql.engine.CachingSqlParser;
+import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
+import io.github.wadiobao.dboptz.sql.engine.Outcome;
+import io.github.wadiobao.dboptz.sql.engine.RuleEngine;
+import io.github.wadiobao.dboptz.sql.engine.RuleRegistry;
+import java.time.Clock;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+
+class AiSandboxPackSecurityTest {
+
+    private static RuleEngine engine(SqlRule... rules) {
+        return new RuleEngine(
+                CachingSqlParser.create(ParserConfig.defaults()),
+                new RuleRegistry(List.of(rules)),
+                new ModeResolver(Mode.ENFORCE, Map.of()),
+                Clock.systemUTC(),
+                false);
+    }
+
+    @Test
+    void serviceLoaderDiscoversAiSandboxPackAndWiresBudget() {
+        assertThat(RulePackLoader.discover()).extracting(RulePack::id).contains("ai-sandbox");
+
+        AiSandboxRulePack pack = new AiSandboxRulePack();
+        List<SqlRule> rules = pack.createRules(new RulePackConfig(Map.of(
+                "enabled", true,
+                "max-rows", 500,
+                "max-joins", 3)));
+        assertThat(rules).extracting(SqlRule::id)
+                .containsExactly("GUARD_AI_SANDBOX", "GUARD_COMPLEXITY_BUDGET");
+    }
+
+    @Test
+    void blocksWritesDangerousFunctionsSystemCatalogsRowLocksAndUnboundedOrExcessiveLimits() {
+        RuleEngine eng = engine(
+                new AiSandboxGuardRule(500, true, false, true),
+                new ComplexityBudgetRule(2, 1, 2, true, true));
+
+        // Valid bounded analytical SELECT
+        assertThat(eng.evaluate(
+                "SELECT o.status, COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id "
+                        + "GROUP BY o.status LIMIT 100").allowed()).isTrue();
+
+        // Missing LIMIT
+        Outcome noLimit = eng.evaluate("SELECT id FROM orders");
+        assertThat(noLimit.allowed()).isFalse();
+        assertThat(noLimit.violation().getRuleId()).isEqualTo("GUARD_AI_SANDBOX");
+
+        // Excessive LIMIT 999999
+        assertThat(eng.evaluate("SELECT id FROM orders LIMIT 999999").allowed()).isFalse();
+
+        // Parameterized LIMIT ? blocked when allowParameterizedLimit=false
+        assertThat(eng.evaluate("SELECT id FROM orders LIMIT ?").allowed()).isFalse();
+
+        // Dangerous PostgreSQL functions
+        assertThat(eng.evaluate("SELECT pg_sleep(60) LIMIT 1").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT pg_read_file('/etc/passwd') LIMIT 1").allowed()).isFalse();
+
+        // System catalog exfiltration
+        assertThat(eng.evaluate("SELECT rolname FROM pg_catalog.pg_roles LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT table_name FROM information_schema.tables LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT usename FROM pg_shadow LIMIT 10").allowed()).isFalse();
+
+        // Mutations & row locks
+        assertThat(eng.evaluate("DELETE FROM orders WHERE id = 1").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM orders LIMIT 10 FOR UPDATE").allowed()).isFalse();
+    }
+
+    @Test
+    void blocksCartesianJoinsRecursiveCtesExcessiveJoinsDeepSubqueriesAndTooManyCtes() {
+        RuleEngine eng = engine(
+                AiSandboxGuardRule.defaults(),
+                new ComplexityBudgetRule(2, 1, 2, true, true));
+
+        // CROSS JOIN & comma-join Cartesian product
+        Outcome cross = eng.evaluate("SELECT a.id FROM orders a CROSS JOIN users b LIMIT 10");
+        assertThat(cross.allowed()).isFalse();
+        assertThat(cross.violation().getRuleId()).isEqualTo("GUARD_COMPLEXITY_BUDGET");
+
+        assertThat(eng.evaluate("SELECT a.id FROM orders a, users b LIMIT 10").allowed()).isFalse();
+
+        // WITH RECURSIVE DoS
+        assertThat(eng.evaluate(
+                "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 10")
+                .allowed()).isFalse();
+
+        // Too many JOINs (3 > maxJoins=2)
+        assertThat(eng.evaluate(
+                "SELECT a.id FROM a JOIN b ON b.a_id = a.id JOIN c ON c.b_id = b.id JOIN d ON d.c_id = c.id LIMIT 10")
+                .allowed()).isFalse();
+
+        // Deep nested subqueries (depth 2 > maxSubqueryDepth=1)
+        assertThat(eng.evaluate(
+                "SELECT id FROM a WHERE id IN (SELECT a_id FROM b WHERE b_id IN (SELECT id FROM c)) LIMIT 10")
+                .allowed()).isFalse();
+
+        // Too many CTEs (3 > maxCtes=2)
+        assertThat(eng.evaluate(
+                "WITH c1 AS (SELECT 1), c2 AS (SELECT 2), c3 AS (SELECT 3) SELECT * FROM c1 LIMIT 10")
+                .allowed()).isFalse();
+
+        // SEC-H3: Degenerate JOIN ON 1 = 1 / ON true Cartesian product bypass
+        assertThat(eng.evaluate("SELECT a.id FROM big_a a JOIN big_b b ON 1 = 1 LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT a.id FROM big_a a JOIN big_b b ON true LIMIT 10").allowed()).isFalse();
+    }
+
+    @Test
+    void redTeamLimitFetchCatalogAndDosFunctionBypassesBlocked() {
+        RuleEngine eng = engine(
+                new AiSandboxGuardRule(500, true, false, true, true),
+                ComplexityBudgetRule.defaults());
+
+        // SEC-C1: Inner subquery LIMIT 1 cannot mask unbounded/dynamic/parameterized outer LIMIT
+        assertThat(eng.evaluate("SELECT id FROM users WHERE EXISTS (SELECT 1 LIMIT 1) LIMIT ALL").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM users WHERE EXISTS (SELECT 1 LIMIT 1) LIMIT NULL").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM users WHERE EXISTS (SELECT 1 LIMIT 1) LIMIT 1000000 + 0").allowed())
+                .isFalse();
+        assertThat(eng.evaluate("SELECT id FROM users WHERE EXISTS (SELECT 1 LIMIT 1) LIMIT ?").allowed()).isFalse();
+
+        // SEC-C2: FETCH FIRST ... WITH TIES and PERCENT full-table dump bypasses
+        assertThat(eng.evaluate("SELECT id FROM users ORDER BY true FETCH FIRST 1 ROW WITH TIES").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM users FETCH FIRST 100 PERCENT ROWS ONLY").allowed()).isFalse();
+
+        // SEC-H2: 3-part catalog.information_schema.* and pg_temp/pg_toast exfiltration
+        assertThat(eng.evaluate("SELECT table_name FROM mydb.information_schema.tables LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT * FROM pg_temp.leaked_staging LIMIT 10").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT * FROM pg_toast.pg_toast_1234 LIMIT 10").allowed()).isFalse();
+
+        // SEC-H3: Set-returning / memory-amplifying DoS functions under LIMIT 1
+        assertThat(eng.evaluate("SELECT count(*) FROM generate_series(1, 1000000000) LIMIT 1").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT repeat('a', 1000000000) LIMIT 1").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT lpad('a', 1000000000, 'a') LIMIT 1").allowed()).isFalse();
+
+        // M-3: Legitimately bounded outer UNION LIMIT is allowed
+        assertThat(eng.evaluate("SELECT id FROM orders UNION ALL SELECT id FROM invoices LIMIT 100").allowed())
+                .isTrue();
+    }
+}
