@@ -1,15 +1,17 @@
 # syntax=docker/dockerfile:1.7
 
-# ---- Stage 1: Install local sql-optz modules & build Spring Boot layered demo JAR ----
+# ---- Stage 1: Install local db-optz modules & build Spring Boot layered demo JAR ----
 FROM maven:3.9-eclipse-temurin-17-alpine AS builder
 WORKDIR /workspace
 
 # Copy root & library POMs first for layer caching
 COPY pom.xml ./
 COPY testkit/pom.xml testkit/pom.xml
-COPY core/pom.xml core/pom.xml
+COPY kernel/pom.xml kernel/pom.xml
+COPY sql-core/pom.xml sql-core/pom.xml
 COPY micrometer/pom.xml micrometer/pom.xml
 COPY jdbc-proxy/pom.xml jdbc-proxy/pom.xml
+COPY dialects/postgres/pom.xml dialects/postgres/pom.xml
 COPY packs/fintech/pom.xml packs/fintech/pom.xml
 COPY packs/saas/pom.xml packs/saas/pom.xml
 COPY packs/ai-sandbox/pom.xml packs/ai-sandbox/pom.xml
@@ -17,18 +19,20 @@ COPY spring-boot-starter/pom.xml spring-boot-starter/pom.xml
 COPY junit/pom.xml junit/pom.xml
 
 # Copy library sources and install locally into BuildKit cache
-COPY core/src core/src
+COPY kernel/src kernel/src
+COPY sql-core/src sql-core/src
 COPY micrometer/src micrometer/src
 COPY jdbc-proxy/src jdbc-proxy/src
+COPY dialects/postgres/src dialects/postgres/src
 COPY packs/fintech/src packs/fintech/src
 COPY packs/saas/src packs/saas/src
 COPY packs/ai-sandbox/src packs/ai-sandbox/src
 COPY spring-boot-starter/src spring-boot-starter/src
 
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B -q -Dmaven.test.skip=true -pl core,micrometer,jdbc-proxy,packs/fintech,packs/saas,packs/ai-sandbox,spring-boot-starter -am install
+    mvn -B -q -Dmaven.test.skip=true -pl kernel,sql-core,micrometer,jdbc-proxy,dialects/postgres,packs/fintech,packs/saas,packs/ai-sandbox,spring-boot-starter -am install
 
-# Build demo application against the freshly installed sql-optz modules
+# Build demo application against the freshly installed db-optz modules
 WORKDIR /workspace/demo
 COPY demo/pom.xml ./pom.xml
 COPY demo/src ./src

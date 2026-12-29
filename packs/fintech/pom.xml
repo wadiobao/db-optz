@@ -6,19 +6,19 @@
 
   <parent>
     <groupId>io.github.wadiobao</groupId>
-    <artifactId>sql-optz-parent</artifactId>
-    <version>0.4.1-SNAPSHOT</version>
+    <artifactId>db-optz-parent</artifactId>
+    <version>0.5.0-SNAPSHOT</version>
     <relativePath>../../pom.xml</relativePath>
   </parent>
 
-  <artifactId>sql-optz-pack-fintech</artifactId>
-  <name>sql-optz Pack: Fintech</name>
-  <description>Fintech &amp; banking rule pack (append-only ledger immutability and PII column access protection with PostgreSQL @sqloptz:* semantic tag support).</description>
+  <artifactId>db-optz-pack-fintech</artifactId>
+  <name>db-optz Pack: Fintech</name>
+  <description>Fintech &amp; banking rule pack (append-only ledger immutability and PII column access protection with @dboptz:* semantic tag support).</description>
 
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>sql-optz-core</artifactId>
+      <artifactId>db-optz-sql-core</artifactId>
     </dependency>
 
     <dependency>

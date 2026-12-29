@@ -6,19 +6,19 @@
 
   <parent>
     <groupId>io.github.wadiobao</groupId>
-    <artifactId>sql-optz-parent</artifactId>
-    <version>0.4.1-SNAPSHOT</version>
+    <artifactId>db-optz-parent</artifactId>
+    <version>0.5.0-SNAPSHOT</version>
     <relativePath>../../pom.xml</relativePath>
   </parent>
 
-  <artifactId>sql-optz-pack-ai-sandbox</artifactId>
-  <name>sql-optz Pack: AI / Text-to-SQL Sandbox</name>
+  <artifactId>db-optz-pack-ai-sandbox</artifactId>
+  <name>db-optz Pack: AI / Text-to-SQL Sandbox</name>
   <description>Fail-closed guard pack for LLM-generated and BI SQL queries: strict read-only execution, mandatory row limits, system-catalog blocking, and query complexity budgets.</description>
 
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>sql-optz-core</artifactId>
+      <artifactId>db-optz-sql-core</artifactId>
     </dependency>
 
     <dependency>

@@ -15,13 +15,13 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "sql-optz Workbench — Hibernate, JPA, Native SQL & JDBC Inspector",
+  title: "db-optz Workbench — Hibernate, JPA, Native SQL & JDBC Inspector",
   description:
-    "Live PostgreSQL 16 + Spring Boot 3 workbench demonstrating how sql-optz intercepts Hibernate, Spring Data JPA, Native SQL, and raw JDBC against live schema metadata and YAML policy.",
+    "Live PostgreSQL 16 + Spring Boot 3 workbench demonstrating how db-optz intercepts Hibernate, Spring Data JPA, Native SQL, and raw JDBC against live schema metadata and YAML policy.",
 };
 
 /**
- * Root layout for the sql-optz engineering workbench.
+ * Root layout for the db-optz engineering workbench.
  */
 export default function RootLayout({
   children,

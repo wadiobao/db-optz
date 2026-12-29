@@ -22,7 +22,7 @@ interface ExecutionLabProps {
 }
 
 /**
- * Interactive execution lab showing how sql-optz intercepts real Hibernate, Spring Data JPA,
+ * Interactive execution lab showing how db-optz intercepts real Hibernate, Spring Data JPA,
  * Native SQL, and raw JDBC queries through SmartDataSourceProxy.
  */
 export function ExecutionLab({

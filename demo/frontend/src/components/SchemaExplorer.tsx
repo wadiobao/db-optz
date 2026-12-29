@@ -12,7 +12,7 @@ interface SchemaExplorerProps {
 
 /**
  * Live PostgreSQL pg_catalog schema inspector showing columns, types, nullability, indexes,
- * foreign keys (with index coverage check), @sqloptz:* semantic COMMENT tags, and live sample rows.
+ * foreign keys (with index coverage check), @dboptz:* semantic COMMENT tags, and live sample rows.
  */
 export function SchemaExplorer({
   dict,

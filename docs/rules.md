@@ -1,6 +1,6 @@
 # Built-in Rules
 
-`sql-optz` separates rules into two categories:
+`db-optz` separates rules into two categories:
 
 - **`GUARD`** — Security rules. In `ENFORCE` mode they block violating statements with `SqlGuardViolationException` (SQLState `SO001`). Unparseable statements or rule errors fail **closed** (`SO002` / `SO003`).
 - **`LINT`** — Performance and style rules. Advisory only; they emit findings (`INFO` / `WARN`) and never block execution. Unparseable statements fail **open**.
@@ -76,10 +76,10 @@ predicate (`WHERE 1 = 1`, `WHERE true`, `WHERE id = 1 OR 1 = 1`), including writ
 | `OBSERVE` / `SUGGEST` | Emits `ERROR` finding; statement runs |
 | `ENFORCE` | Throws `SqlGuardViolationException` (`SO001`) |
 
-### `GUARD_LEDGER_APPEND_ONLY` (`order = 40`, module `sql-optz-pack-fintech`)
+### `GUARD_LEDGER_APPEND_ONLY` (`order = 40`, module `db-optz-pack-fintech`)
 
 Enforces append-only immutability on configured financial ledger tables (e.g. `ledger_entries`)
-**or** any table carrying the PostgreSQL semantic tag `@sqloptz:append-only` in `COMMENT ON TABLE`.
+**or** any table carrying the PostgreSQL semantic tag `@dboptz:append-only` in `COMMENT ON TABLE`.
 Allows `SELECT` and plain `INSERT` / `ON CONFLICT DO NOTHING`, while blocking `UPDATE`, `DELETE`,
 `INSERT ... ON CONFLICT DO UPDATE`, `TRUNCATE`, `MERGE`, `DROP`, and `ALTER` targeting ledger
 tables—including writes nested inside `WITH` CTEs.
@@ -91,29 +91,29 @@ tables—including writes nested inside `WITH` CTEs.
 
 ---
 
-## Domain Rule Packs (`sql-optz-pack-*`, *since 0.4.0*)
+## Domain Rule Packs (`db-optz-pack-*`, *since 0.4.0*)
 
-Domain packs live in standalone modules depending solely on `sql-optz-core`, self-register via
-`java.util.ServiceLoader`, and configure uniformly under `sql-optz.packs.<id>.*`.
+Domain packs live in standalone modules depending solely on `db-optz-sql-core`, self-register via
+`java.util.ServiceLoader`, and configure uniformly under `db-optz.packs.<id>.*`.
 
-### Multi-Tenant SaaS Pack (`sql-optz-pack-saas`, `sql-optz.packs.saas.*`)
+### Multi-Tenant SaaS Pack (`db-optz-pack-saas`, `db-optz.packs.saas.*`)
 
 #### `GUARD_TENANT_ISOLATION` (`order = 35`, `RuleCategory.GUARD`)
 Enforces a top-level conjunctive (`AND`) equality predicate (`=` or non-negated `IN`) on
-`tenant_id` (or a per-table column overridden via `@sqloptz:tenant-scoped(org_id)`) in **every**
+`tenant_id` (or a per-table column overridden via `@dboptz:tenant-scoped(org_id)`) in **every**
 `SELECT`, `UPDATE`, and `DELETE` scope—including individual CTEs, subqueries, and multi-table joins.
 - Rejects `OR` bypasses (`WHERE tenant_id = ? OR status = 'PUBLIC'`), self-comparison tautologies
   (`WHERE tenant_id = tenant_id`), unconstrained inner CTEs/subqueries, and `LEFT JOIN` right-side
   tables lacking isolation.
 - Propagates `INNER JOIN` equivalences (`o.tenant_id = i.tenant_id AND o.tenant_id = ?`).
-- Exempts tables listed in `exempt-tables` or tagged `@sqloptz:global`.
-- Supports `fail-closed-on-unknown-table: true` (pair with `sql-optz.metadata.warmup-tagged-tables: true`).
+- Exempts tables listed in `exempt-tables` or tagged `@dboptz:global`.
+- Supports `fail-closed-on-unknown-table: true` (pair with `db-optz.metadata.warmup-tagged-tables: true`).
 
 #### `GUARD_TENANT_INSERT_REQUIRED` (`order = 36`, `RuleCategory.GUARD`)
 Blocks `INSERT` statements targeting a tenant-scoped table unless they explicitly list target
 columns (`INSERT INTO orders (tenant_id, ...) VALUES (?, ...)`) including the required tenant column.
 
-### AI / Text-to-SQL Sandbox Pack (`sql-optz-pack-ai-sandbox`, `sql-optz.packs.ai-sandbox.*`)
+### AI / Text-to-SQL Sandbox Pack (`db-optz-pack-ai-sandbox`, `db-optz.packs.ai-sandbox.*`)
 
 #### `GUARD_AI_SANDBOX` (`order = 25`, `RuleCategory.GUARD`)
 Fail-closed execution sandbox for LLM-generated or untrusted BI queries:
@@ -133,10 +133,10 @@ Protects PostgreSQL from resource-exhausting queries by enforcing:
 
 | Tag | Target | Used By |
 |---|---|---|
-| `@sqloptz:append-only` | Table | `GUARD_LEDGER_APPEND_ONLY` (`sql-optz-pack-fintech`) |
-| `@sqloptz:pii` | Column | `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (`sql-optz-pack-fintech`) |
-| `@sqloptz:tenant-scoped` / `@sqloptz:tenant-scoped(<col>)` | Table | `GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED` (`sql-optz-pack-saas`) |
-| `@sqloptz:global` | Table | Exempts shared lookup tables from `GUARD_TENANT_ISOLATION` |
+| `@dboptz:append-only` | Table | `GUARD_LEDGER_APPEND_ONLY` (`db-optz-pack-fintech`) |
+| `@dboptz:pii` | Column | `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (`db-optz-pack-fintech`) |
+| `@dboptz:tenant-scoped` / `@dboptz:tenant-scoped(<col>)` | Table | `GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED` (`db-optz-pack-saas`) |
+| `@dboptz:global` | Table | Exempts shared lookup tables from `GUARD_TENANT_ISOLATION` |
 
 ---
 
@@ -182,7 +182,7 @@ omitted and no other B-tree index leads with the filtered column.
 ### `LINT_UNBOUNDED_SELECT` (`order = 137`, `Severity.WARN`) *(since 0.3.0)*
 
 Flags `SELECT` statements lacking `LIMIT`/`FETCH` and lacking aggregates/`GROUP BY` on large
-tables (`pg_class.reltuples >= 100,000`, configurable via `sql-optz.lint.unbounded-select-rows`).
+tables (`pg_class.reltuples >= 100,000`, configurable via `db-optz.lint.unbounded-select-rows`).
 Automatically exempts single-row point lookups constrained by `PRIMARY KEY` or `UNIQUE` equality.
 
 ### `LINT_UNINDEXED_FOREIGN_KEY` (`order = 138`, `Severity.WARN`) *(since 0.3.0)*
@@ -193,18 +193,18 @@ suggestion.
 
 ### `LINT_LARGE_IN_LIST` (`order = 139`, `Severity.WARN`) *(since 0.3.0)*
 
-Flags `IN (?, ?, ...)` lists exceeding `100` items (configurable via `sql-optz.lint.large-in-list`),
+Flags `IN (?, ?, ...)` lists exceeding `100` items (configurable via `db-optz.lint.large-in-list`),
 recommending PostgreSQL array binding (`= ANY(?)`) to improve planning and avoid statement cache
 fragmentation.
 
-### `LINT_PII_COLUMN_ACCESS` / `GUARD_PII_COLUMN_ACCESS` (`order = 140` / `45`, module `sql-optz-pack-fintech`)
+### `LINT_PII_COLUMN_ACCESS` / `GUARD_PII_COLUMN_ACCESS` (`order = 140` / `45`, module `db-optz-pack-fintech`)
 
 Detects access to sensitive PII / financial columns (`ssn`, `national_id`, `cccd`, `tax_id`,
 `card_number`, `pan`, `cvv`, `bank_account`, `iban`, `password_hash`, `*_secret`, `*_token`,
-custom wildcard patterns, or columns annotated with `@sqloptz:pii` in `COMMENT ON COLUMN`). When
+custom wildcard patterns, or columns annotated with `@dboptz:pii` in `COMMENT ON COLUMN`). When
 `SchemaMetadata` is present, also flags `SELECT *` on any table containing a matching or
-`@sqloptz:pii`-tagged column. Defaults to advisory `LINT` (`WARN`); can be configured in strict
-blocking `GUARD` mode via `PiiColumnAccessRule.strict(...)` or `sql-optz.packs.fintech.pii-blocking=true`.
+`@dboptz:pii`-tagged column. Defaults to advisory `LINT` (`WARN`); can be configured in strict
+blocking `GUARD` mode via `PiiColumnAccessRule.strict(...)` or `db-optz.packs.fintech.pii-blocking=true`.
 
 ---
 
@@ -214,14 +214,14 @@ blocking `GUARD` mode via `PiiColumnAccessRule.strict(...)` or `sql-optz.packs.f
 
 Counts repeated identical `SELECT` statement fingerprints per borrowed `Connection` / transaction
 (excluding `addBatch()`). Emits once per fingerprint per transaction when executions reach
-`sql-optz.transaction.n-plus-one-threshold` (default `10`).
+`db-optz.transaction.n-plus-one-threshold` (default `10`).
 
 ### `GUARD_LONG_TRANSACTION` (`Severity.WARN`, default `Mode.SUGGEST`)
 
 Monitors explicit transactions (`autoCommit = false` or `BEGIN`) across duration (including
 `idle in transaction` periods checked on both subsequent statements and `commit`/`rollback`/`close`)
-and statement count (`sql-optz.transaction.max-duration`, default `5s`; `max-statements`, default `100`).
-Set `sql-optz.rules.GUARD_LONG_TRANSACTION: ENFORCE` to block further statements on runaway transactions.
+and statement count (`db-optz.transaction.max-duration`, default `5s`; `max-statements`, default `100`).
+Set `db-optz.rules.GUARD_LONG_TRANSACTION: ENFORCE` to block further statements on runaway transactions.
 
 ---
 

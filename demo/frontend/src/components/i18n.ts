@@ -194,7 +194,7 @@ const VI: Dictionary = {
   },
   schema: {
     loading: "Đang đọc siêu dữ liệu trực tiếp từ pg_catalog của PostgreSQL...",
-    heading: "Lược đồ PostgreSQL sống & thẻ ngữ nghĩa @sqloptz:*",
+    heading: "Lược đồ PostgreSQL sống & thẻ ngữ nghĩa @dboptz:*",
     subheadingPrefix: "Truy vấn trực tiếp từ ",
     subheadingAnd: " và ",
     tablesTitle: (count) => `Danh sách bảng (${count})`,
@@ -286,7 +286,7 @@ const VI: Dictionary = {
     "hibernate-entity-pii": {
       title: "HQL tải nguyên Entity làm lộ cột PII (cccd)",
       summary:
-        "Lập trình viên chỉ viết HQL trên CustomerEntity mà không gõ SQL. Hibernate tự SELECT cả cột cccd (@sqloptz:pii) và bị bắt tự động.",
+        "Lập trình viên chỉ viết HQL trên CustomerEntity mà không gõ SQL. Hibernate tự SELECT cả cột cccd (@dboptz:pii) và bị bắt tự động.",
     },
     "hibernate-ledger-tamper": {
       title: "HQL UPDATE sửa đổi sổ cái bất biến",
@@ -319,9 +319,9 @@ const VI: Dictionary = {
         "Câu Native lọc o1.tenant_id = :tid nhưng nối o2 không có ràng buộc tenant. Đồ thị BFS theo từng thực thể phát hiện o2 hở và chặn ngay.",
     },
     "native-global-join-fk": {
-      title: "Nối bảng Tenant với @sqloptz:global & Khóa ngoại thiếu Index",
+      title: "Nối bảng Tenant với @dboptz:global & Khóa ngoại thiếu Index",
       summary:
-        "Nối orders + customers (tenant-scoped) với plans (@sqloptz:global). Vượt qua kiểm tra tenant, đồng thời cảnh báo orders.customer_id thiếu FK index.",
+        "Nối orders + customers (tenant-scoped) với plans (@dboptz:global). Vượt qua kiểm tra tenant, đồng thời cảnh báo orders.customer_id thiếu FK index.",
     },
     "jdbc-implicit-cast": {
       title: "PreparedStatement ép kiểu ngầm (Long vào cột VARCHAR)",

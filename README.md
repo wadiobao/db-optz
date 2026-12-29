@@ -1,6 +1,6 @@
 <div align="center">
 
-# sql-optz
+# db-optz
 
 **Fail-closed SQL security guard, PostgreSQL performance linter, provably-safe SQL rewriter, and async `EXPLAIN (FORMAT JSON)` analyzer for Java 17+ & Spring Boot 3.**
 
@@ -19,15 +19,15 @@
 
 ---
 
-## Why `sql-optz`?
+## Why `db-optz`?
 
-Most SQL mistakes slip through code review because ORM-generated queries, bound `?` parameter types, live PostgreSQL indexes, and N+1 loops only exist **at runtime**. `sql-optz` wraps your JDBC `DataSource` in-process with **~1.7 µs** overhead and zero network hops:
+Most SQL mistakes slip through code review because ORM-generated queries, bound `?` parameter types, live PostgreSQL indexes, and N+1 loops only exist **at runtime**. `db-optz` wraps your JDBC `DataSource` in-process with **~1.7 µs** overhead and zero network hops:
 
 - **Fail-Closed Security Guards:** Blocks dangerous writes (`DELETE`/`UPDATE` without `WHERE` or tautologies like `1 = 1`), multi-statement injection, non-pure functions (`pg_sleep`, `pg_read_file`), and unparseable SQL *before* reaching PostgreSQL (`SO001`–`SO003`).
 - **JDBC-Exclusive Performance Intelligence:** Catches index-breaking implicit type casts (via bound `PreparedStatement` `ParamType`), composite index leftmost-prefix misses, unindexed foreign keys, unbounded reads, N+1 loops, long/`idle in transaction` sessions, and 5 planner-only `EXPLAIN (FORMAT JSON)` signals (never `ANALYZE`).
-- **Zero-Literal Observability & Live Kill-Switch:** Logs only SHA-256 query fingerprints (PCI-DSS/GDPR safe), ships structured SIEM JSON audit logs (control-plane & bypass events are never throttled), and supports instant runtime overrides via `/actuator/sqloptz` and audited `@SqlOptzBypass`.
-- **Microkernel + Pluggable Domain Packs:** Add drop-in packs for [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), and [Fintech](packs/fintech/README.md) — configured via YAML or PostgreSQL `COMMENT ON TABLE / COLUMN` (`@sqloptz:*`).
-- **Shift-Left CI Gate:** Fail Pull Requests automatically on N+1 queries or lint regressions using `@AssertSqlOptzClean` (`sql-optz-junit`).
+- **Zero-Literal Observability & Live Kill-Switch:** Logs only SHA-256 query fingerprints (PCI-DSS/GDPR safe), ships structured SIEM JSON audit logs (control-plane & bypass events are never throttled), and supports instant runtime overrides via `/actuator/dboptz` and audited `@DbOptzBypass`.
+- **Microkernel + Pluggable Domain Packs:** Add drop-in packs for [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), and [Fintech](packs/fintech/README.md) — configured via YAML or PostgreSQL `COMMENT ON TABLE / COLUMN` (`@dboptz:*`).
+- **Shift-Left CI Gate:** Fail Pull Requests automatically on N+1 queries or lint regressions using `@AssertDbOptzClean` (`db-optz-junit`).
 
 ```mermaid
 flowchart LR
@@ -35,7 +35,7 @@ flowchart LR
     Proxy --> Engine["RuleEngine (Fail-Closed Guards + Lints)\n+ Per-Connection N+1 / Tx Monitor"]
     Engine -->|Blocked: SO001–SO003| Reject["SqlGuardViolationException\n(Before DB)"]
     Engine -->|Allowed| PG[("PostgreSQL 15–17")]
-    Proxy -.->|Async Non-Blocking| Meta["JdbcMetadataExtractor\n(pg_catalog + @sqloptz:* tags)"]
+    Proxy -.->|Async Non-Blocking| Meta["JdbcMetadataExtractor\n(pg_catalog + @dboptz:* tags)"]
     Proxy -.->|Async 5-Gate Backpressure| Explain["AsyncExplainAnalyzer\n(Planner-only EXPLAIN JSON)"]
 ```
 
@@ -51,20 +51,20 @@ Available on **Maven Central** (no extra `<repositories>` required):
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-spring-boot-starter</artifactId>
+  <artifactId>db-optz-spring-boot-starter</artifactId>
   <version>0.4.0</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:sql-optz-spring-boot-starter:0.4.0")
+implementation("io.github.wadiobao:db-optz-spring-boot-starter:0.4.0")
 ```
 
 ### 2. Enable in `application.yml`
 
 ```yaml
-sql-optz:
+db-optz:
   default-mode: SUGGEST          # OFF | OBSERVE | SUGGEST | ENFORCE
   rules:
     GUARD_MULTI_STATEMENT: ENFORCE
@@ -80,7 +80,7 @@ Every Spring-managed `DataSource` (HikariCP, etc.) is wrapped automatically, whi
 <summary><strong>View full Spring Boot configuration reference (all options)</strong></summary>
 
 ```yaml
-sql-optz:
+db-optz:
   enabled: true
   default-mode: SUGGEST          # OFF | OBSERVE | SUGGEST | ENFORCE
   dry-run: false                 # Log would-be blocks as ENGINE_DRY_RUN without throwing
@@ -97,7 +97,7 @@ sql-optz:
   metadata:
     enabled: true
     cache-ttl: 5m
-    warmup-tagged-tables: true   # Bulk pre-load & pin @sqloptz:* tables after Flyway/Liquibase migrations
+    warmup-tagged-tables: true   # Bulk pre-load & pin @dboptz:* tables after Flyway/Liquibase migrations
   explain:
     enabled: true
     max-concurrency: 2
@@ -111,7 +111,7 @@ sql-optz:
     n-plus-one-threshold: 10
     max-duration: 5s
     max-statements: 100
-  packs:                         # Auto-discovered RulePack modules (add sql-optz-pack-* dependency)
+  packs:                         # Auto-discovered RulePack modules (add db-optz-pack-* dependency)
     fintech:
       ledger-tables: [ledger_entries]
       pii-enabled: true
@@ -146,46 +146,49 @@ sql-optz:
 
 ## Pluggable Domain Packs
 
-Domain rules live in standalone zero-bloat modules (depending **only** on `sql-optz-core`) that self-register via `java.util.ServiceLoader` and bind automatically under `sql-optz.packs.<id>.*` (with fail-fast validation on duplicate pack IDs, invalid boolean flags, and a startup `WARN` if any registered `GUARD` pack rule is not in `ENFORCE` mode):
+Domain rules live in standalone zero-bloat modules (depending **only** on `db-optz-sql-core`) that self-register via `java.util.ServiceLoader` and bind automatically under `db-optz.packs.<id>.*` (with fail-fast validation on duplicate pack IDs, invalid boolean flags, and a startup `WARN` if any registered `GUARD` pack rule is not in `ENFORCE` mode):
 
 | Pack | Artifact | Key Rules | Guide |
 |---|---|---|---|
-| **Multi-Tenant SaaS** | `sql-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (per-instance CTE/subquery/self-join/join enforcement), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
-| **AI / Text-to-SQL Sandbox** | `sql-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (read-only + outer `LIMIT <= maxRows` + DoS function & catalog block), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
-| **Fintech & Banking** | `sql-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (incl. `TABLE`, `RETURNING *`, whole-row) | [packs/fintech/README.md](packs/fintech/README.md) |
+| **Multi-Tenant SaaS** | `db-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (per-instance CTE/subquery/self-join/join enforcement), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
+| **AI / Text-to-SQL Sandbox** | `db-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (read-only + outer `LIMIT <= maxRows` + DoS function & catalog block), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
+| **Fintech & Banking** | `db-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (incl. `TABLE`, `RETURNING *`, whole-row) | [packs/fintech/README.md](packs/fintech/README.md) |
 
 ### PostgreSQL Semantic Tagging (`COMMENT ON TABLE / COLUMN`)
 
 Annotate PostgreSQL once so every microservice automatically enforces the right policy without duplicating table lists in YAML (read via `pg_description` with **zero extra catalog round-trips**):
 
 ```sql
-COMMENT ON TABLE ledger_entries IS 'Immutable ledger @sqloptz:append-only';
-COMMENT ON TABLE invoices       IS 'Customer invoices @sqloptz:tenant-scoped(tenant_id)';
-COMMENT ON TABLE plans          IS 'Shared lookup @sqloptz:global';
-COMMENT ON COLUMN users.ssn     IS 'Tax ID @sqloptz:pii';
+COMMENT ON TABLE ledger_entries IS 'Immutable ledger @dboptz:append-only';
+COMMENT ON TABLE invoices       IS 'Customer invoices @dboptz:tenant-scoped(tenant_id)';
+COMMENT ON TABLE plans          IS 'Shared lookup @dboptz:global';
+COMMENT ON COLUMN users.ssn     IS 'Tax ID @dboptz:pii';
 ```
 
-Enable `sql-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables automatically **after Flyway/Liquibase migrations** using **1 connection + 4 bulk catalog queries** (respecting PostgreSQL `search_path`). Tagged tables are **pinned in memory** so security policies never expire or get evicted under cache pressure.
+Enable `db-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables automatically **after Flyway/Liquibase migrations** using **1 connection + 4 bulk catalog queries** (respecting PostgreSQL `search_path`). Tagged tables are **pinned in memory** so security policies never expire or get evicted under cache pressure.
 
 ---
 
 ## Architecture & SPI Independence
 
-`sql-optz` follows a **Microkernel (Ports & Adapters)** architecture. All third-party libraries (`JSqlParser`, `Caffeine`, `Micrometer`, `Spring`) are sealed behind pure-JDK SPIs and enforced in CI via `PublicApiBoundaryTest` & `JdbcProxyBoundaryTest`:
+`db-optz` follows a **Two-Tier Polyglot Microkernel (Ports & Adapters)** architecture. All third-party libraries (`JSqlParser`, `Caffeine`, `Micrometer`, `Spring`, vendor JDBC drivers) are sealed behind pure-JDK SPIs and enforced in CI via `KernelBoundaryTest`, `PublicApiBoundaryTest`, and `JdbcProxyBoundaryTest`:
 
 | Module | Role |
 |---|---|
-| `sql-optz-core` | Pure-JDK API & SPIs (`SqlStatementParser`, `SqlParserBackend`, `SqlOptzCache`, `RulePack`, `SchemaMetadata`), fail-closed `RuleEngine`, universal guard/lint rules, `SafeSqlRewriter`, `AuditLogListener` (3 runtime deps: `jsqlparser`, `caffeine`, `slf4j-api`) |
-| `sql-optz-micrometer` | Standalone Micrometer metrics adapter (`MicrometerSqlOptzMetrics`) decoupled from `core` |
-| `sql-optz-jdbc-proxy` | `SmartDataSourceProxy`, non-blocking `JdbcMetadataExtractor` (`pg_catalog` + `pg_description`), `ConnectionTransactionTracker`, `AsyncExplainAnalyzer` |
-| `sql-optz-pack-*` | Domain packs (`fintech`, `saas`, `ai-sandbox`) depending solely on `sql-optz-core` |
-| `sql-optz-spring-boot-starter` | Spring Boot 3 auto-configuration, `RulePack` discovery, `/actuator/sqloptz`, AOP `@SqlOptzBypass`, Flyway/Liquibase unwrapping |
-| `sql-optz-junit` | Shift-left JUnit 5 extension (`@AssertSqlOptzClean`) |
+| `db-optz-kernel` | Database-agnostic pure-JDK governance kernel (`Mode`, `Severity`, `Finding`, `GuardViolation`, `RuntimeControl`, `OptzBypass`, `Fingerprints`, `FindingPublisher`, `AuditLogListener`, `SemanticTagParser`, `OptzCache` SPI — zero `java.sql.*`, zero `jsqlparser`, zero Spring/Micrometer) |
+| `db-optz-sql-core` | Dialect-aware SQL AST parser port (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), fail-closed `RuleEngine`, universal guard/lint rules, and `SafeSqlRewriter` |
+| `db-optz-jdbc-proxy` | Dialect-agnostic `SmartDataSourceProxy`, non-blocking SWR `JdbcMetadataExtractor` (`MetadataDialect` SPI), `ConnectionTransactionTracker`, and 5-gate `AsyncExplainAnalyzer` (`ExplainDialect` SPI) |
+| `db-optz-dialect-postgres` | PostgreSQL provider for `SqlDialect`, `MetadataDialect` (`pg_catalog` + `@dboptz:*` / `@sqloptz:*` bulk warmup), and `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), registered via `META-INF/services/` |
+| `db-optz-micrometer` | Engine-agnostic Micrometer metrics adapter (`MicrometerOptzMetrics`) depending solely on `db-optz-kernel` |
+| `db-optz-pack-*` | Domain rule packs (`fintech`, `saas`, `ai-sandbox`) depending solely on `db-optz-sql-core` |
+| `db-optz-spring-boot-starter` | Modular Spring Boot 3 auto-configuration (`DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration`), `RulePack` discovery, `/actuator/dboptz`, AOP `@DbOptzBypass`, Flyway/Liquibase unwrapping |
+| `db-optz-junit` | Engine-agnostic shift-left JUnit 5 extension (`@AssertDbOptzClean`) depending solely on `db-optz-kernel` |
 
 **Built-in Extension Points (zero core modifications):**
+- **Custom SQL Dialect (`SqlDialect`, `MetadataDialect`, `ExplainDialect`):** Drop in a dialect JAR via `META-INF/services` or select via `db-optz.dialect`.
 - **Custom SQL Parser (`SqlParserBackend`):** Provide a `@Bean SqlParserBackend` or `META-INF/services` entry to plug in `libpg_query` (JNI/FFM).
-- **Custom Cache (`SqlOptzCacheFactory`):** Provide a `@Bean SqlOptzCacheFactory` to replace the default Caffeine adapter.
-- **Custom Telemetry (`EvaluationMetrics`, `ExplainMetrics`, `SqlGuardListener`):** Implement directly for OpenTelemetry or custom SIEM pipelines.
+- **Custom Cache (`OptzCacheFactory`):** Provide a `@Bean OptzCacheFactory` to replace the default Caffeine adapter.
+- **Custom Telemetry (`EvaluationMetrics`, `ExplainMetrics`, `GuardListener`):** Implement directly for OpenTelemetry or custom SIEM pipelines.
 
 ---
 
@@ -214,18 +217,18 @@ public class SqlGuardExceptionHandler {
 
 ### Audited Escape Hatch & Live Kill-Switch
 
-`sql-optz` intentionally **never** supports SQL comment hints (`/* sql-optz:ignore */`) so untrusted input cannot disable guards. Use audited Java/Spring scopes or Actuator instead:
+`db-optz` intentionally **never** supports SQL comment hints (`/* db-optz:ignore */`) so untrusted input cannot disable guards. Use audited Java/Spring scopes or Actuator instead:
 
 ```java
 // Programmatic thread-scoped bypass (emits ENGINE_BYPASS to SIEM)
-SqlOptzBypass.suppressRules(
+OptzBypass.suppressRules(
         Set.of("GUARD_WRITE_WITHOUT_WHERE"),
         "JIRA-1420: nightly staging buffer cleanup",
         () -> jdbcTemplate.update("DELETE FROM staging_import_buffer")
 );
 
 // Or Spring AOP annotation (requires spring-boot-starter-aop)
-@SqlOptzBypass(rules = {"GUARD_WRITE_WITHOUT_WHERE"}, reason = "JIRA-1420: staging cleanup")
+@DbOptzBypass(rules = {"GUARD_WRITE_WITHOUT_WHERE"}, reason = "JIRA-1420: staging cleanup")
 public void purgeStagingBuffer() {
     jdbcTemplate.update("DELETE FROM staging_import_buffer");
 }
@@ -233,24 +236,24 @@ public void purgeStagingBuffer() {
 
 ```bash
 # Inspect live status & parser cache stats
-curl -s http://localhost:8080/actuator/sqloptz
+curl -s http://localhost:8080/actuator/dboptz
 
 # Emergency kill-switch or single-rule downgrade (zero restart, SIEM-audited)
-curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"enabled": false}'
-curl -X POST http://localhost:8080/actuator/sqloptz -H "Content-Type: application/json" -d '{"ruleId": "GUARD_WRITE_WITHOUT_WHERE", "mode": "OBSERVE"}'
+curl -X POST http://localhost:8080/actuator/dboptz -H "Content-Type: application/json" -d '{"enabled": false}'
+curl -X POST http://localhost:8080/actuator/dboptz -H "Content-Type: application/json" -d '{"ruleId": "GUARD_WRITE_WITHOUT_WHERE", "mode": "OBSERVE"}'
 ```
 
 > [!WARNING]
-> **Security — Lock down `/actuator/sqloptz` in production:** Anyone who can invoke `POST /actuator/sqloptz` can disable SQL guards globally (`{"enabled": false}`) or downgrade rules to `OBSERVE`. Never expose this endpoint on public ingress: restrict it with **Spring Security** (admin/SRE role only, e.g. `EndpointRequest.to("sqloptz")`) and/or isolate Actuator on an internal management port (`management.server.port=8081`, `management.server.address=127.0.0.1`).
+> **Security — Lock down `/actuator/dboptz` in production:** Anyone who can invoke `POST /actuator/dboptz` can disable database guards globally (`{"enabled": false}`) or downgrade rules to `OBSERVE`. Never expose this endpoint on public ingress: restrict it with **Spring Security** (admin/SRE role only, e.g. `EndpointRequest.to("dboptz")`) and/or isolate Actuator on an internal management port (`management.server.port=8081`, `management.server.address=127.0.0.1`).
 
-### Shift-Left CI Gate (`sql-optz-junit`)
+### Shift-Left CI Gate (`db-optz-junit`)
 
 ```java
-@SpringBootTest(properties = "sql-optz.testing.record-findings=true")
+@SpringBootTest(properties = "db-optz.testing.record-findings=true")
 class OrderServiceIT {
 
     @Test
-    @AssertSqlOptzClean(failOnRules = {"LINT_SELECT_STAR"})
+    @AssertDbOptzClean(failOnRules = {"LINT_SELECT_STAR"})
     void listOrdersHasNoNPlusOneOrImplicitCasts() {
         orderService.listRecentOrders(42L);
     }

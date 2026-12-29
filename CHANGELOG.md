@@ -1,11 +1,30 @@
 # Changelog
 
-All notable changes to `sql-optz` are documented in this file.
+All notable changes to `db-optz` (formerly `sql-optz`) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] / [0.4.0]
+## [Unreleased] / [0.5.0-SNAPSHOT] — Phase 0: Umbrella Rebrand & Multi-Database Kernel Pre-Separation
+
+### Changed (Breaking — Pre-1.0 Architectural Foundation)
+- **Umbrella Rebrand (`sql-optz` → `db-optz`)**:
+  - Artifacts: `db-optz-parent`, `db-optz-kernel`, `db-optz-sql-core`, `db-optz-jdbc-proxy`, `db-optz-dialect-postgres`, `db-optz-micrometer`, `db-optz-junit`, `db-optz-pack-{fintech,saas,ai-sandbox}`, `db-optz-spring-boot-starter`.
+  - Non-overlapping Java package roots across every module (zero JPMS split packages): `io.github.wadiobao.dboptz.{kernel,sql,jdbc,dialect.postgres,metrics,junit,pack.*,spring,testkit,bench,demo}.*`.
+  - Spring Boot YAML prefix: `db-optz.*` (with new `db-optz.dialect: auto|postgresql|generic`), Actuator endpoint `/actuator/dboptz`, AOP bypass `@DbOptzBypass`, JUnit 5 `@AssertDbOptzClean`, Micrometer metrics `dboptz.*`, SIEM JSON `"event":"DB_GUARD_AUDIT"` with `"engine"` field.
+  - Semantic tag parser supports `@dboptz:*` as primary syntax while maintaining full backward compatibility with `@sqloptz:*` comments.
+- **Two-Tier Polyglot Kernel Extraction**:
+  - Extracted **`db-optz-kernel`** — a pure-JDK database-agnostic governance core (zero `java.sql.*`, zero `jsqlparser`, zero Spring/Micrometer), verified in CI by `KernelBoundaryTest`.
+  - Re-wired **`db-optz-micrometer`** and **`db-optz-junit`** to depend exclusively on `db-optz-kernel` (zero SQL dependency).
+  - Split Spring Boot auto-configuration into `DbOptzKernelAutoConfiguration` (always active) and `DbOptzSqlAutoConfiguration` (`@ConditionalOnClass(DataSource.class)`).
+- **SQL Dialect SPI Separation (`sql-core`, `jdbc-proxy`, `dialects/postgres`)**:
+  - Renamed `core/` → `sql-core/` (`db-optz-sql-core`) and introduced `SqlDialect` + `SqlDialectLoader` + `GenericSqlDialect` SPI.
+  - Introduced `MetadataDialect` + `ExplainDialect` SPIs in `db-optz-jdbc-proxy`, making `JdbcMetadataExtractor` (SWR cache + pinned tag store) and `AsyncExplainAnalyzer` (5-gate backpressure funnel + 5 plan analyzers) 100% vendor-agnostic.
+  - Extracted PostgreSQL implementation (`PostgresDialect`, `PostgresMetadataDialect`, `PostgresExplainDialect`, `PostgresExplainJsonParser`) into **`dialects/postgres/` (`db-optz-dialect-postgres`)** registered via `META-INF/services/`.
+- **Removed v0.4.0 Deprecated Items**:
+  - Removed deprecated `internal.parse.SqlParser`, `internal.parse.ParserConfig`, and legacy `sql-optz.fintech.*` property bridge.
+
+## [0.4.0]
 
 ### Added
 - **Architectural Independence & Pure-JDK SPIs (`core`, `jdbc-proxy`, `spring-boot-starter`)**:

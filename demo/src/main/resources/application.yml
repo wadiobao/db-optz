@@ -18,10 +18,11 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,metrics,sqloptz
+        include: health,metrics,dboptz
 
-sql-optz:
+db-optz:
   enabled: true
+  dialect: auto                  # auto | postgresql | generic
   default-mode: SUGGEST          # Global fallback: OFF | OBSERVE | SUGGEST | ENFORCE
   dry-run: false
   strict-semicolon: true
@@ -47,7 +48,7 @@ sql-optz:
   metadata:
     enabled: true
     cache-ttl: 5m
-    warmup-tagged-tables: true   # Bulk pre-load & pin @sqloptz:* tags after startup
+    warmup-tagged-tables: true   # Bulk pre-load & pin @dboptz:* / @sqloptz:* tags after startup
   transaction:
     enabled: true
     n-plus-one-threshold: 8      # Triggers LINT_N_PLUS_ONE when same query repeats >= 8x in 1 tx
@@ -65,7 +66,7 @@ sql-optz:
     fintech:
       ledger-tables:
         - ledger_entries
-      use-schema-tags: true      # Honors @sqloptz:append-only on pg_description
+      use-schema-tags: true      # Honors @dboptz:append-only on pg_description
       pii-enabled: true
       pii-blocking: false        # Advisory LINT_PII_COLUMN_ACCESS (flip to ENFORCE to block)
     saas:

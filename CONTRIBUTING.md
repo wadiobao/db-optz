@@ -1,4 +1,4 @@
-# Contributing to `sql-optz`
+# Contributing to `db-optz`
 
 Contributions are welcome — especially new PostgreSQL lint/guard rules, parser edge-case regression tests, Spring Boot ecosystem compatibility improvements, and documentation.
 
@@ -28,7 +28,7 @@ java -jar benchmarks/target/benchmarks.jar
 
 1. **Fail-closed security invariants**: Any new `RuleCategory.GUARD` rule must treat ambiguous or unparseable syntax as unsafe. Never log raw SQL text or parameter literals in findings, exceptions, or metrics.
 2. **Literal-free telemetry**: All messages, exceptions, and `AuditLogListener` JSON outputs must identify statements strictly via `Fingerprints.hash(...)` (`statementId`), never raw SQL strings.
-3. **Zero heavy transitive dependencies in `core`**: Keep `sql-optz-core` minimal (JSqlParser + Caffeine + SLF4J). Optional integrations (`micrometer-core`, `spring-boot-actuator`, `spring-boot-starter-aop`, `flyway-core`) must stay `<optional>true</optional>`.
+3. **Zero heavy transitive dependencies in `core`**: Keep `db-optz-sql-core` minimal (JSqlParser + Caffeine + SLF4J). Optional integrations (`micrometer-core`, `spring-boot-actuator`, `spring-boot-starter-aop`, `flyway-core`) must stay `<optional>true</optional>`.
 4. **Javadoc on public APIs**: Document exported classes, methods, and `@since` versions clearly; explain *why* non-obvious parser/security decisions exist.
 
 ## Pull Request Checklist

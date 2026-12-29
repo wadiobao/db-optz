@@ -19,7 +19,7 @@ import type {
 type WorkbenchTab = "lab" | "schema" | "yaml" | "playground";
 
 /**
- * Bilingual (VI / EN) architectural engineering workbench demonstrating sql-optz across
+ * Bilingual (VI / EN) architectural engineering workbench demonstrating db-optz across
  * Hibernate, Spring Data JPA, Native SQL, and Raw JDBC with live PostgreSQL schema and YAML views.
  */
 export default function DemoWorkbenchPage() {
@@ -156,7 +156,7 @@ export default function DemoWorkbenchPage() {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
           <div className="flex max-w-full items-center gap-4 overflow-x-auto sm:gap-6">
             <span className="shrink-0 whitespace-nowrap font-mono text-lg font-bold tracking-[-0.03em] text-[#0F172A]">
-              sql-optz
+              db-optz
             </span>
 
             <nav aria-label="Workbench sections" className="flex items-center gap-1">

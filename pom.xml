@@ -5,12 +5,12 @@
   <modelVersion>4.0.0</modelVersion>
 
   <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-parent</artifactId>
-  <version>0.4.1-SNAPSHOT</version>
+  <artifactId>db-optz-parent</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
   <packaging>pom</packaging>
 
-  <name>sql-optz</name>
-  <description>Fail-closed SQL security guard, PostgreSQL performance linter, provably-safe SQL rewriter, and async EXPLAIN (FORMAT JSON) analyzer for Java 17+ and Spring Boot 3.</description>
+  <name>db-optz</name>
+  <description>Fail-closed database security guard, performance linter, provably-safe SQL rewriter, and async EXPLAIN analyzer for Java 17+ and Spring Boot 3.</description>
   <url>https://github.com/wadiobao/sql-optz</url>
 
   <licenses>
@@ -38,9 +38,11 @@
 
   <modules>
     <module>testkit</module>
-    <module>core</module>
+    <module>kernel</module>
+    <module>sql-core</module>
     <module>micrometer</module>
     <module>jdbc-proxy</module>
+    <module>dialects/postgres</module>
     <module>packs/fintech</module>
     <module>packs/saas</module>
     <module>packs/ai-sandbox</module>
@@ -52,7 +54,6 @@
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
-    <!-- Phiên bản ví dụ: nâng lên bản ổn định mới nhất -->
     <jsqlparser.version>5.4.245</jsqlparser.version>
     <caffeine.version>3.1.8</caffeine.version>
     <slf4j.version>2.0.13</slf4j.version>
@@ -67,49 +68,59 @@
 
   <dependencyManagement>
     <dependencies>
-      <!-- Module nội bộ -->
+      <!-- Internal modules -->
       <dependency>
         <groupId>${project.groupId}</groupId>
-        <artifactId>sql-optz-core</artifactId>
+        <artifactId>db-optz-kernel</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>${project.groupId}</groupId>
-        <artifactId>sql-optz-micrometer</artifactId>
+        <artifactId>db-optz-sql-core</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>${project.groupId}</groupId>
-        <artifactId>sql-optz-jdbc-proxy</artifactId>
+        <artifactId>db-optz-micrometer</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>${project.groupId}</groupId>
-        <artifactId>sql-optz-pack-fintech</artifactId>
+        <artifactId>db-optz-jdbc-proxy</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>${project.groupId}</groupId>
-        <artifactId>sql-optz-pack-saas</artifactId>
+        <artifactId>db-optz-dialect-postgres</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>${project.groupId}</groupId>
-        <artifactId>sql-optz-pack-ai-sandbox</artifactId>
+        <artifactId>db-optz-pack-fintech</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>${project.groupId}</groupId>
-        <artifactId>sql-optz-testkit</artifactId>
+        <artifactId>db-optz-pack-saas</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>${project.groupId}</groupId>
-        <artifactId>sql-optz-junit</artifactId>
+        <artifactId>db-optz-pack-ai-sandbox</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
+        <artifactId>db-optz-testkit</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
+        <artifactId>db-optz-junit</artifactId>
         <version>${project.version}</version>
       </dependency>
 
-      <!-- Bên thứ ba -->
+      <!-- Third-party dependencies -->
       <dependency>
         <groupId>com.manticore-projects.jsqlformatter</groupId>
         <artifactId>jsqlparser</artifactId>
@@ -247,7 +258,7 @@
         </executions>
       </plugin>
 
-      <!-- *Test chạy ở "mvn test" (surefire); *IT chạy ở "mvn verify" (failsafe) -->
+      <!-- *Test runs in "mvn test" (surefire); *IT runs in "mvn verify" (failsafe) -->
       <plugin>
         <artifactId>maven-failsafe-plugin</artifactId>
         <executions>
@@ -287,12 +298,13 @@
             </dependencies>
             <configuration>
               <targetClasses>
-                <param>io.github.wadiobao.sqloptz.rule.*</param>
-                <param>io.github.wadiobao.sqloptz.engine.*</param>
-                <param>io.github.wadiobao.sqloptz.rewrite.*</param>
+                <param>io.github.wadiobao.dboptz.kernel.*</param>
+                <param>io.github.wadiobao.dboptz.sql.rule.*</param>
+                <param>io.github.wadiobao.dboptz.sql.engine.*</param>
+                <param>io.github.wadiobao.dboptz.sql.rewrite.*</param>
               </targetClasses>
               <targetTests>
-                <param>io.github.wadiobao.sqloptz.*</param>
+                <param>io.github.wadiobao.dboptz.*</param>
               </targetTests>
               <threads>4</threads>
             </configuration>

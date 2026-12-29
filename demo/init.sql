@@ -1,4 +1,4 @@
--- PostgreSQL 16 schema showcasing sql-optz semantic tags, B-Tree indexes, FKs, and multi-tenant isolation
+-- PostgreSQL 16 schema showcasing db-optz semantic tags, B-Tree indexes, FKs, and multi-tenant isolation
 
 CREATE TABLE plans (
     code VARCHAR(32) PRIMARY KEY,
@@ -6,7 +6,7 @@ CREATE TABLE plans (
     monthly_cents BIGINT NOT NULL
 );
 
-COMMENT ON TABLE plans IS 'Shared SaaS subscription plans @sqloptz:global';
+COMMENT ON TABLE plans IS 'Shared SaaS subscription plans @dboptz:global';
 
 CREATE TABLE customers (
     id BIGSERIAL PRIMARY KEY,
@@ -19,8 +19,8 @@ CREATE TABLE customers (
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-COMMENT ON TABLE customers IS 'Multi-tenant customer directory @sqloptz:tenant-scoped(tenant_id)';
-COMMENT ON COLUMN customers.cccd IS 'National ID / sensitive PII @sqloptz:pii';
+COMMENT ON TABLE customers IS 'Multi-tenant customer directory @dboptz:tenant-scoped(tenant_id)';
+COMMENT ON COLUMN customers.cccd IS 'National ID / sensitive PII @dboptz:pii';
 COMMENT ON COLUMN customers.phone IS 'Phone number stored as VARCHAR to demonstrate JDBC implicit cast checks';
 
 CREATE INDEX idx_customers_email ON customers (email);
@@ -38,7 +38,7 @@ CREATE TABLE orders (
 );
 
 -- Intentionally NO index on orders(customer_id) so LINT_UNINDEXED_FOREIGN_KEY fires on JOIN / parent DELETE
-COMMENT ON TABLE orders IS 'Multi-tenant customer orders @sqloptz:tenant-scoped(tenant_id)';
+COMMENT ON TABLE orders IS 'Multi-tenant customer orders @dboptz:tenant-scoped(tenant_id)';
 COMMENT ON COLUMN orders.ref_customer_id IS 'Nullable reference column used to demonstrate SafeSqlRewriter 3VL NOT IN guard';
 
 CREATE INDEX idx_orders_tenant_status_created ON orders (tenant_id, status, created_at DESC);
@@ -51,7 +51,7 @@ CREATE TABLE ledger_entries (
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-COMMENT ON TABLE ledger_entries IS 'Immutable double-entry financial ledger @sqloptz:append-only @sqloptz:global';
+COMMENT ON TABLE ledger_entries IS 'Immutable double-entry financial ledger @dboptz:append-only @dboptz:global';
 
 CREATE TABLE big_events (
     id BIGSERIAL PRIMARY KEY,
@@ -60,7 +60,7 @@ CREATE TABLE big_events (
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
-COMMENT ON TABLE big_events IS 'High-volume telemetry events @sqloptz:global';
+COMMENT ON TABLE big_events IS 'High-volume telemetry events @dboptz:global';
 
 -- Composite index (category, created_at) so querying only created_at triggers LINT_INDEX_LEFTMOST_PREFIX
 CREATE INDEX idx_big_events_cat_created ON big_events (category, created_at DESC);

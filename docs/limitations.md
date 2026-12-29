@@ -1,6 +1,6 @@
 # Limitations & Security Boundaries
 
-`sql-optz` is a **defence-in-depth** layer operating on SQL text before execution. It is **not** a replacement for database-level access control.
+`db-optz` is a **defence-in-depth** layer operating on SQL text before execution. It is **not** a replacement for database-level access control.
 
 > **Primary defence:** Any read-only connection **must** authenticate with a PostgreSQL role that only has `SELECT` privileges on approved tables/views and enforce `Connection.setReadOnly(true)` (and/or `default_transaction_read_only = on` on the role).
 

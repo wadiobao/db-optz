@@ -1,8 +1,8 @@
-# `sql-optz-pack-saas`
+# `db-optz-pack-saas`
 
 **Fail-closed multi-tenant SQL isolation guard for PostgreSQL & Spring Boot 3 — prevents cross-tenant data leaks without the operational complexity of RLS.**
 
-> Part of [`sql-optz`](../../README.md) • Zero extra runtime dependencies beyond `sql-optz-core` • Auto-discovered via `java.util.ServiceLoader`
+> Part of [`db-optz`](../../README.md) • Zero extra runtime dependencies beyond `db-optz-sql-core` • Auto-discovered via `java.util.ServiceLoader`
 
 ---
 
@@ -10,26 +10,26 @@
 
 In a shared-database multi-tenant SaaS application, a single forgotten `WHERE tenant_id = ?` in a repository query, report, CTE, or subquery exposes every customer's data.
 
-`sql-optz-pack-saas` inspects **every individual query block (`QueryScopeInfo`) and every table instance** inside each SQL statement—outer queries, CTEs, subqueries, self-joins, and multi-table joins—and blocks execution **before PostgreSQL** unless every tenant-scoped table instance is bound via a top-level conjunctive (`AND`) equality predicate (or propagated from a bound literal/parameter across `INNER JOIN`s) on its tenant column.
+`db-optz-pack-saas` inspects **every individual query block (`QueryScopeInfo`) and every table instance** inside each SQL statement—outer queries, CTEs, subqueries, self-joins, and multi-table joins—and blocks execution **before PostgreSQL** unless every tenant-scoped table instance is bound via a top-level conjunctive (`AND`) equality predicate (or propagated from a bound literal/parameter across `INNER JOIN`s) on its tenant column.
 
 ---
 
 ## Installation
 
-Add alongside `sql-optz-spring-boot-starter` (or `sql-optz-core` for plain Java):
+Add alongside `db-optz-spring-boot-starter` (or `db-optz-sql-core` for plain Java):
 
 **Maven**
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
-  <artifactId>sql-optz-pack-saas</artifactId>
-  <version>${sql-optz.version}</version>
+  <artifactId>db-optz-pack-saas</artifactId>
+  <version>${db-optz.version}</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:sql-optz-pack-saas:${sqlOptzVersion}")
+implementation("io.github.wadiobao:db-optz-pack-saas:${sqlOptzVersion}")
 ```
 
 ---
@@ -39,12 +39,12 @@ implementation("io.github.wadiobao:sql-optz-pack-saas:${sqlOptzVersion}")
 ### Option 1: Spring Boot (`application.yml`)
 
 ```yaml
-sql-optz:
+db-optz:
   rules:
     GUARD_TENANT_ISOLATION: ENFORCE
     GUARD_TENANT_INSERT_REQUIRED: ENFORCE
   metadata:
-    warmup-tagged-tables: true         # Pre-load @sqloptz:tenant-scoped tables before serving traffic
+    warmup-tagged-tables: true         # Pre-load @dboptz:tenant-scoped tables before serving traffic
   packs:
     saas:
       enabled: true
@@ -60,12 +60,12 @@ sql-optz:
 Let DBAs declare tenant boundaries once in migrations (including per-table column overrides like `org_id`):
 
 ```sql
-COMMENT ON TABLE orders     IS 'Customer orders @sqloptz:tenant-scoped';
-COMMENT ON TABLE documents  IS 'Org workspace docs @sqloptz:tenant-scoped(org_id)';
-COMMENT ON TABLE currencies IS 'Global lookup @sqloptz:global';
+COMMENT ON TABLE orders     IS 'Customer orders @dboptz:tenant-scoped';
+COMMENT ON TABLE documents  IS 'Org workspace docs @dboptz:tenant-scoped(org_id)';
+COMMENT ON TABLE currencies IS 'Global lookup @dboptz:global';
 ```
 
-> **Precedence & Schema Matching:** If a table carries both `@sqloptz:tenant-scoped` and `@sqloptz:global`, **`@sqloptz:tenant-scoped` wins (fail-closed)**. Configuring `public.orders` also protects unqualified `orders`. With `sql-optz.metadata.warmup-tagged-tables: true`, tagged tables are bulk-loaded after Flyway/Liquibase migrations and pinned in memory so they never expire or get evicted.
+> **Precedence & Schema Matching:** If a table carries both `@dboptz:tenant-scoped` and `@dboptz:global`, **`@dboptz:tenant-scoped` wins (fail-closed)**. Configuring `public.orders` also protects unqualified `orders`. With `db-optz.metadata.warmup-tagged-tables: true`, tagged tables are bulk-loaded after Flyway/Liquibase migrations and pinned in memory so they never expire or get evicted.
 
 ### Option 3: Plain Java / JDBC
 
@@ -94,15 +94,15 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 ---
 
-## Configuration Reference (`sql-optz.packs.saas.*`)
+## Configuration Reference (`db-optz.packs.saas.*`)
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `boolean` | auto (`true` whenever any property under `sql-optz.packs.saas.*` is configured) | Enables the SaaS pack (boolean values are strictly validated — typos like `"yes"`/`"ture"` fail fast at startup) |
-| `tenant-column` | `String` | `tenant_id` | Default tenant discriminator column (overridable per table via `@sqloptz:tenant-scoped(<col>)`) |
-| `tenant-tables` | `List<String>` | `[]` | Explicit list of tenant-scoped tables (merged with `@sqloptz:tenant-scoped` DB tags) |
-| `exempt-tables` | `List<String>` | `[]` | Global/shared tables exempt from isolation (merged with `@sqloptz:global` DB tags) |
-| `enforce-all-tables` | `boolean` | `false` | Require tenant isolation on every table not in `exempt-tables` / `@sqloptz:global` |
+| `enabled` | `boolean` | auto (`true` whenever any property under `db-optz.packs.saas.*` is configured) | Enables the SaaS pack (boolean values are strictly validated — typos like `"yes"`/`"ture"` fail fast at startup) |
+| `tenant-column` | `String` | `tenant_id` | Default tenant discriminator column (overridable per table via `@dboptz:tenant-scoped(<col>)`) |
+| `tenant-tables` | `List<String>` | `[]` | Explicit list of tenant-scoped tables (merged with `@dboptz:tenant-scoped` DB tags) |
+| `exempt-tables` | `List<String>` | `[]` | Global/shared tables exempt from isolation (merged with `@dboptz:global` DB tags) |
+| `enforce-all-tables` | `boolean` | `false` | Require tenant isolation on every table not in `exempt-tables` / `@dboptz:global` |
 | `fail-closed-on-unknown-table` | `boolean` | `false` | Block queries against tables whose metadata is not cached yet (pair with `warmup-tagged-tables: true`) |
 | `require-insert-column` | `boolean` | `true` | Register `GUARD_TENANT_INSERT_REQUIRED` alongside `GUARD_TENANT_ISOLATION` |
 
