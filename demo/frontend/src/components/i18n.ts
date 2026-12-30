@@ -5,7 +5,10 @@ export type Locale = "vi" | "en";
 export interface ScenarioCopy {
   title: string;
   summary: string;
+  withoutOptz: string;
 }
+
+export type IntentFilter = "layer" | "security" | "performance" | "nosql-ai";
 
 export interface Dictionary {
   nav: {
@@ -13,6 +16,33 @@ export interface Dictionary {
     schema: string;
     yaml: string;
     playground: string;
+  };
+  intro: {
+    headline: string;
+    subline: string;
+    dismiss: string;
+    tryLabel: string;
+    tourIdor: string;
+    tourNPlusOne: string;
+    tourMongo: string;
+  };
+  intents: {
+    byLayer: string;
+    security: string;
+    performance: string;
+    nosqlAi: string;
+  };
+  inlineControl: {
+    title: string;
+    ruleModeLabel: string;
+    rerunAfterChange: string;
+    switchTenant2Cta: string;
+    switchTenant1Cta: string;
+    withoutLabel: string;
+    withLabel: string;
+    withBlockedSummary: (ms: number, rule: string, dbLabel: string) => string;
+    withWarnSummary: (ms: number, count: number) => string;
+    withCleanSummary: (ms: number, rows: number, isMongo: boolean) => string;
   };
   metrics: {
     allowed: string;
@@ -161,6 +191,36 @@ const VI: Dictionary = {
     yaml: "Cấu hình YAML & Luật",
     playground: "SQL Playground",
   },
+  intro: {
+    headline: "Thử nhanh:",
+    subline: "",
+    dismiss: "Ẩn",
+    tryLabel: "Thử nhanh:",
+    tourIdor: "Anti-IDOR (PG)",
+    tourNPlusOne: "N+1 (Hibernate)",
+    tourMongo: "Anti-IDOR (Mongo)",
+  },
+  intents: {
+    byLayer: "Theo tầng",
+    security: "Bảo mật",
+    performance: "Hiệu năng",
+    nosqlAi: "NoSQL / AI",
+  },
+  inlineControl: {
+    title: "Luật:",
+    ruleModeLabel: "Luật:",
+    rerunAfterChange: "Chạy lại",
+    switchTenant2Cta: "Thử Tenant 2 →",
+    switchTenant1Cta: "Về Tenant 1 →",
+    withoutLabel: "Không có db-optz",
+    withLabel: "Có db-optz",
+    withBlockedSummary: (ms, rule, dbLabel) =>
+      `Chặn trong ${ms} ms trước ${dbLabel} · 0 DB I/O (${rule})`,
+    withWarnSummary: (ms, count) =>
+      `Cho qua (${ms} ms) · ${count} cảnh báo + log SIEM`,
+    withCleanSummary: (ms, rows, isMongo) =>
+      `Hợp lệ (${ms} ms) · ${rows} ${isMongo ? "doc" : "dòng"}`,
+  },
   metrics: {
     allowed: "Cho qua",
     blocked: "Đã chặn",
@@ -189,58 +249,51 @@ const VI: Dictionary = {
     mongodb: { label: "MongoDB 7", detail: "SmartMongoClientProxy / BSON / ESR" },
   },
   lab: {
-    heading: "Chặn và phân tích truy vấn đa mô hình (PostgreSQL 16 + MongoDB 7)",
-    subheadingPrefix:
-      "Chọn tầng truy cập SQL hoặc NoSQL, đổi ngữ cảnh Anti-IDOR và quan sát từng thao tác đi qua ",
-    subheadingSuffix: ".",
-    scenariosTitle: (layerLabel) => `Kịch bản ${layerLabel}`,
-    executedJava: "Mã Java được thực thi",
-    runScenario: "Chạy kịch bản",
+    heading: "Phòng thực thi Polyglot",
+    subheadingPrefix: "Chặn trực tiếp tại ",
+    subheadingSuffix: " trước khi chạm DB.",
+    scenariosTitle: (layerLabel) => `${layerLabel}`,
+    executedJava: "Mã thực thi",
+    runScenario: "Chạy",
     executing: "Đang chạy...",
-    activeYaml: "Cấu hình YAML áp dụng",
-    openYaml: "Mở YAML",
-    pgSchema: "Đối tượng PostgreSQL",
-    mongoSchema: "Collection MongoDB",
-    inspectDb: "Soi bảng PG",
-    inspectMongo: "Soi Collection",
-    readyHeading: "Sẵn sàng ghi nhận luồng thực thi Polyglot trực tiếp",
+    activeYaml: "YAML",
+    openYaml: "Xem YAML",
+    pgSchema: "Bảng PG",
+    mongoSchema: "Collection",
+    inspectDb: "Soi bảng",
+    inspectMongo: "Soi collection",
+    readyHeading: "Chọn kịch bản để chạy",
     readyBodyPrefix: "Nhấn ",
-    readyBodyMid: " để chạy kịch bản ",
-    readyBodyEnd:
-      " trên cơ sở dữ liệu thật. Màn hình sẽ hiển thị chính xác truy vấn SQL hoặc MQL bị bắt, siêu dữ liệu an toàn (không lộ literal), quyết định chặn Fail-Closed và bản ghi kiểm toán SIEM.",
-    blockedBeforeDb: (code, rule, dbLabel) => `Đã chặn trước khi tới ${dbLabel} (${code} / ${rule})`,
-    allowedWithFindings: (count) => `Cho qua kèm ${count} phát hiện cảnh báo`,
-    allowedCleanly: "Cho qua sạch, không có vi phạm",
-    opsIntercepted: (count, isMongo) =>
-      isMongo ? `${count} lệnh MongoDB bị bắt` : `${count} câu SQL bị bắt`,
-    dryRunActive: "Chế độ Dry-run đang bật",
-    killSwitchOff: "Kill-switch đang TẮT",
-    stageEmitJdbc: "Phát lời gọi JDBC",
-    stageEmitMongo: "Phát lệnh Driver 5.x",
-    stageCaptureJdbc: "Bắt SQL & ParamTypes",
-    stageCaptureMongo: "Chặn tại Terminal Gate",
-    stagePassedAll: "Vượt qua toàn bộ luật",
-    stageAdvisory: (count) => `${count} cảnh báo tư vấn`,
-    stageNeverReached: "Chưa chạm DB (0 I/O)",
+    readyBodyMid: " để chạy ",
+    readyBodyEnd: ".",
+    blockedBeforeDb: (code, rule, dbLabel) => `CHẶN trước ${dbLabel} (${code} · ${rule})`,
+    allowedWithFindings: (count) => `Cho qua · ${count} cảnh báo`,
+    allowedCleanly: "Cho qua sạch",
+    opsIntercepted: (count, isMongo) => (isMongo ? `${count} lệnh` : `${count} SQL`),
+    dryRunActive: "Dry-run",
+    killSwitchOff: "OFF",
+    stageEmitJdbc: "Gọi JDBC",
+    stageEmitMongo: "Gọi Driver",
+    stageCaptureJdbc: "Bắt SQL",
+    stageCaptureMongo: "Terminal Gate",
+    stagePassedAll: "Đạt chuẩn",
+    stageAdvisory: (count) => `${count} cảnh báo`,
+    stageNeverReached: "0 DB I/O",
     stageRowsReturned: (count, isMongo) =>
-      isMongo ? `Trả về ${count} tài liệu` : `Trả về ${count} dòng`,
+      isMongo ? `${count} doc` : `${count} dòng`,
     actualSqlTitle: (count, isMongo) =>
-      isMongo
-        ? `Thao tác MQL bị bắt tại SmartMongoClientProxy (${count})`
-        : `Câu SQL thực tế bị bắt tại JDBC Proxy (${count})`,
-    paramTypesOnly: "Chỉ ghi nhận kiểu tham số (tuyệt đối không lộ dữ liệu thật)",
-    bsonSafeMetadata: "Chỉ ghi nhận siêu dữ liệu cấu trúc (zero-literal fingerprinting)",
-    paramsLabel: "Kiểu tham số:",
-    metaLabel: "Ngữ cảnh BSON:",
-    tabFindings: (count) => `Phát hiện (${count})`,
-    tabAudit: (count) => `SIEM Audit JSON không lộ dữ liệu (${count})`,
-    tabRows: (count, isMongo) =>
-      isMongo ? `Tài liệu trả về (${count})` : `Dữ liệu trả về (${count})`,
-    noFindings:
-      "Không phát sinh cảnh báo nào ở lần chạy này. Hãy thử đổi chế độ luật ở tab Cấu hình YAML & Luật hoặc đổi Tenant Context rồi chạy lại.",
-    noAudit: "Chưa có bản ghi kiểm toán SIEM cho lần chạy này.",
-    blockedNoRows: "Truy vấn đã bị chặn Fail-Closed trước khi chạm cơ sở dữ liệu.",
-    noPreviewRows: "Không có dữ liệu xem trước.",
+      isMongo ? `Lệnh MongoDB bị bắt (${count})` : `SQL bị bắt tại Proxy (${count})`,
+    paramTypesOnly: "Chỉ kiểu tham số · 0 PII",
+    bsonSafeMetadata: "Zero-literal BSON",
+    paramsLabel: "Params:",
+    metaLabel: "Meta:",
+    tabFindings: (count) => `Cảnh báo (${count})`,
+    tabAudit: (count) => `SIEM JSON (${count})`,
+    tabRows: (count, isMongo) => (isMongo ? `Docs (${count})` : `Rows (${count})`),
+    noFindings: "Không có cảnh báo.",
+    noAudit: "Chưa có log SIEM.",
+    blockedNoRows: "Đã chặn trước DB.",
+    noPreviewRows: "Không có dữ liệu.",
   },
   schema: {
     loading: "Đang đọc siêu dữ liệu trực tiếp từ PostgreSQL pg_catalog và MongoDB 7...",
@@ -354,104 +407,104 @@ const VI: Dictionary = {
   },
   scenarios: {
     "hibernate-n-plus-one": {
-      title: "Vòng lặp N+1 bằng HQL trong 1 Transaction",
-      summary:
-        "Nạp 12 khách hàng của tenant 1 rồi lặp 12 câu HQL lấy đơn hàng trên cùng 1 phiên @Transactional. Phát sinh 13 câu SQL và kích hoạt LINT_N_PLUS_ONE.",
+      title: "HQL vòng lặp N+1",
+      summary: "1 + 12 SELECT trong 1 transaction.",
+      withoutOptz: "Bắn 1 + N query rời rạc → nghẽn Connection Pool.",
     },
     "hibernate-entity-pii": {
-      title: "HQL tải nguyên Entity làm lộ cột PII (cccd)",
-      summary:
-        "Lập trình viên chỉ viết HQL trên CustomerEntity mà không gõ SQL. Hibernate tự SELECT cả cột cccd (@dboptz:pii) và bị bắt tự động.",
+      title: "HQL đọc ngầm cột PII (cccd)",
+      summary: "Hibernate tự SELECT cột cccd (@dboptz:pii).",
+      withoutOptz: "Lộ cột số CCCD vào RAM/DTO không kiểm soát.",
     },
     "hibernate-ledger-tamper": {
-      title: "HQL UPDATE sửa đổi sổ cái bất biến",
-      summary:
-        "Lệnh HQL UPDATE sinh ra UPDATE ledger_entries SET amount_cents = 0. Bị chặn fail-closed (SQLState SO001) trước khi chạm PostgreSQL.",
+      title: "HQL UPDATE sửa sổ cái",
+      summary: "Ghi đè bảng @dboptz:append-only.",
+      withoutOptz: "Ghi đè số dư ledger_entries = 0.",
     },
     "jpa-ignore-case-index": {
-      title: "Method IgnoreCase tự sinh hàm làm hỏng B-Tree Index",
-      summary:
-        "findByTenantIdAndEmailIgnoreCase sinh ra upper(email) = upper(?), vô tình vô hiệu hóa chỉ mục idx_customers_email(email).",
+      title: "IgnoreCase phá B-Tree Index",
+      summary: "Sinh upper(email) làm mất index.",
+      withoutOptz: "Bỏ qua idx_customers_email → Seq Scan toàn bảng.",
     },
     "jpa-missing-tenant": {
-      title: "Method JpaRepository quên lọc tenant_id",
-      summary:
-        "Lập trình viên gọi orderRepository.findByStatus(\"PAID\") mà quên TenantId. Gói SaaS chặn đứng rò rỉ dữ liệu chéo tenant trước khi tới DB.",
+      title: "JpaRepository thiếu tenant_id",
+      summary: "findByStatus() không lọc tenant.",
+      withoutOptz: "Rò rỉ đơn hàng của mọi tenant khác.",
     },
     "jpa-deep-pageable": {
-      title: "Phân trang sâu bằng Pageable (OFFSET lớn)",
-      summary:
-        "bigEventRepository.findAll(PageRequest.of(120, 10)) sinh OFFSET 1200 (> large-offset: 1000) và gợi ý chuyển sang Keyset Pagination O(log N).",
+      title: "Pageable OFFSET sâu (1200)",
+      summary: "OFFSET 1200 vượt ngưỡng 1000.",
+      withoutOptz: "Đọc bỏ 1.200 dòng mỗi trang (O(N)).",
     },
     "native-leftmost-prefix": {
-      title: "Bỏ qua cột dẫn đầu Composite Index + Async EXPLAIN",
-      summary:
-        "Native @Query chỉ lọc created_at trong khi chỉ mục ghép là (category, created_at). Kích hoạt LINT_INDEX_LEFTMOST_PREFIX và đẩy EXPLAIN_SEQ_SCAN nền.",
+      title: "Lệch cột đầu Composite Index",
+      summary: "Lọc created_at bỏ qua cột category.",
+      withoutOptz: "Vô hiệu index (category, created_at) → Seq Scan.",
     },
     "native-self-join-leak": {
-      title: "Vượt rào Multi-Tenant qua Self-Join (o1 / o2)",
-      summary:
-        "Câu Native lọc o1.tenant_id = :tid nhưng nối o2 không có ràng buộc tenant. Đồ thị BFS theo từng thực thể phát hiện o2 hở và chặn ngay.",
+      title: "Self-Join rò rỉ tenant (o2)",
+      summary: "Chỉ lọc o1.tenant_id, bỏ hở o2.",
+      withoutOptz: "Bản sao o2 kéo dữ liệu của tenant khác.",
     },
     "native-global-join-fk": {
-      title: "Nối bảng Tenant với @dboptz:global & Khóa ngoại thiếu Index",
-      summary:
-        "Nối orders + customers (tenant-scoped) với plans (@dboptz:global). Vượt qua kiểm tra tenant, đồng thời cảnh báo orders.customer_id thiếu FK index.",
+      title: "Join @dboptz:global + FK thiếu Index",
+      summary: "orders.customer_id chưa đánh index.",
+      withoutOptz: "JOIN/DELETE cha quét toàn bảng orders.",
     },
     "native-ai-cartesian-dos": {
-      title: "AI Text-to-SQL: Chặn tích Đề-các CROSS JOIN & hàm repeat() DoS",
-      summary:
-        "Mô phỏng truy vấn do LLM tự sinh dùng CROSS JOIN (2.500 × 2.500 dòng) kèm repeat() phình RAM. Bị chặn ngay bởi GUARD_COMPLEXITY_BUDGET và cảnh báo GUARD_AI_SANDBOX.",
+      title: "AI CROSS JOIN + repeat() DoS",
+      summary: "Tích Đề-các + hàm khuếch đại RAM.",
+      withoutOptz: "6,25 triệu tổ hợp + 5 MB/dòng gây sập DB.",
     },
     "jdbc-anti-idor": {
-      title: "Runtime Anti-IDOR (OptzTenantContext): Chặn vượt quyền Tenant 2",
-      summary:
-        "Câu SQL có cấu trúc WHERE tenant_id = ? hợp lệ, nhưng truyền tham số 2L trong khi luồng đang mang ngữ cảnh Tenant 1. Thử đổi Tenant Context sang Tenant 2 rồi chạy lại!",
+      title: "Anti-IDOR đọc chéo Tenant 2",
+      summary: "Truyền tenant_id=2 khi đang ở Tenant 1.",
+      withoutOptz: "Tenant 1 đọc trộm hồ sơ Tenant 2 (IDOR).",
     },
     "jdbc-implicit-cast": {
-      title: "PreparedStatement ép kiểu ngầm (Long vào cột VARCHAR)",
-      summary:
-        "JDBC gắn ps.setLong(2, ...) vào cột customers.phone (VARCHAR). Bắt ngay nhờ đối chiếu ParamType của JDBC với pg_attribute.",
+      title: "Ép kiểu ngầm Long → VARCHAR",
+      summary: "setLong() vào cột phone VARCHAR.",
+      withoutOptz: "Lỗi toán tử hoặc vô hiệu idx_customers_phone.",
     },
     "jdbc-tautology-delete": {
-      title: "Xóa toàn bảng ngụy trang hằng đúng (OR 1 < 2 AND NOT false)",
-      summary:
-        "Raw Statement gửi câu DELETE có mệnh đề WHERE luôn đúng. Thuật toán rút gọn hằng đưa biểu thức về TRUE và chặn cứng trước DB.",
+      title: "DELETE hằng đúng (1<2 AND NOT false)",
+      summary: "WHERE luôn TRUE xóa toàn bảng.",
+      withoutOptz: "Xóa sạch 2.500 dòng bảng big_events.",
     },
     "jdbc-multi-statement": {
-      title: "Tấn công đa câu lệnh (SELECT 1; DROP TABLE)",
-      summary:
-        "Raw Statement gửi 2 câu lệnh nối tiếp bằng dấu chấm phẩy. Bị chặn tức thì bởi GUARD_MULTI_STATEMENT.",
+      title: "Đa câu lệnh (SELECT 1; DROP TABLE)",
+      summary: "Ghép 2 lệnh bằng dấu chấm phẩy.",
+      withoutOptz: "Chạy DROP TABLE ledger_entries nối tiếp.",
     },
     "mongo-tautology-delete": {
-      title: "Xóa toàn collection ngụy trang hằng đúng ($or + $nor: [])",
-      summary:
-        "Gửi deleteMany với nhánh $nor: [] luôn đúng bên trong $or. Bộ phân tích BSON rút gọn thành hằng đúng và chặn Fail-Closed trước khi gửi wire protocol.",
+      title: "deleteMany hằng đúng ($nor: [])",
+      summary: "$or chứa $nor:[] luôn đúng.",
+      withoutOptz: "Xóa trắng 2.000 doc trong audit_events.",
     },
     "mongo-server-js": {
-      title: "Chặn thực thi JavaScript phía server ($where Injection)",
-      summary:
-        "Gọi find({ $where: \"this.status === 'ERROR'\" }) trên audit_events. Bị chặn tức thì bởi MONGO_GUARD_NO_SERVER_JS tại Terminal Gate.",
+      title: "Chặn JS phía server ($where)",
+      summary: "find({ $where: ... }) trên MongoDB.",
+      withoutOptz: "Mở NoSQL JS Injection & bỏ qua mọi index.",
     },
     "mongo-anti-idor": {
-      title: "NoSQL Anti-IDOR (OptzTenantContext): Đọc chéo tenantId = '2'",
-      summary:
-        "Cùng 1 OptzTenantContext bảo vệ cả PostgreSQL lẫn MongoDB! Khi đang ở Tenant 1 → CHẶN tại chỗ (0 byte PII ra log). Đổi lên Tenant 2 → CHO QUA!",
+      title: "NoSQL Anti-IDOR (tenantId='2')",
+      summary: "Đọc tenantId='2' khi đang ở Tenant 1.",
+      withoutOptz: "Tenant 1 đọc trộm hồ sơ Tenant 2 trên MongoDB.",
     },
     "mongo-ai-sandbox-exfil": {
-      title: "AI Sandbox chặn Exclusion Projection ({ passwordHash: 0 }) lộ apiSecret",
-      summary:
-        "Truy vấn AI dùng exclusion projection vừa chạm trường cấm passwordHash vừa âm thầm lộ trường nhạy cảm apiSecret. Bị chặn cứng bởi MONGO_GUARD_AI_SANDBOX.",
+      title: "AI Exclusion Projection lộ apiSecret",
+      summary: "{ passwordHash: 0 } làm lọt apiSecret.",
+      withoutOptz: "LLM nhận trực tiếp khóa bí mật apiSecret.",
     },
     "mongo-regex-explain": {
-      title: "$regex không neo /i + .skip(1200) + Async QUERY_PLANNER COLLSCAN",
-      summary:
-        "Lọc payload theo /error_42/i kèm skip(1200) trên trường chưa đánh index. Bắt đồng thời MONGO_LINT_UNANCHORED_REGEX, MONGO_LINT_LARGE_SKIP và đẩy async EXPLAIN phát hiện COLLSCAN.",
+      title: "$regex /i + skip(1200) + COLLSCAN",
+      summary: "Regex không neo + skip sâu + Explain nền.",
+      withoutOptz: "COLLSCAN toàn collection & vứt 1.200 doc đầu.",
     },
     "mongo-n-plus-one": {
-      title: "Phát hiện vòng lặp N+1 MongoDB qua MongoOperationTracker",
-      summary:
-        "Lặp 10 truy vấn find({ tenantId, customerCode }) cùng dấu vân tay hình dạng BSON trong 1 scope (ngưỡng = 8). Kích hoạt MONGO_LINT_N_PLUS_ONE.",
+      title: "Vòng lặp N+1 MongoDB (10x)",
+      summary: "10 find().first() lặp cùng BSON shape.",
+      withoutOptz: "10 round-trip thay vì 1 truy vấn $in.",
     },
   },
 };
@@ -462,6 +515,36 @@ const EN: Dictionary = {
     schema: "PG & Mongo Schema",
     yaml: "YAML & Live Rules",
     playground: "SQL Playground",
+  },
+  intro: {
+    headline: "Quick try:",
+    subline: "",
+    dismiss: "Hide",
+    tryLabel: "Quick try:",
+    tourIdor: "Anti-IDOR (PG)",
+    tourNPlusOne: "N+1 (Hibernate)",
+    tourMongo: "Anti-IDOR (Mongo)",
+  },
+  intents: {
+    byLayer: "By Layer",
+    security: "Security",
+    performance: "Performance",
+    nosqlAi: "NoSQL / AI",
+  },
+  inlineControl: {
+    title: "Rule:",
+    ruleModeLabel: "Rule:",
+    rerunAfterChange: "Re-run",
+    switchTenant2Cta: "Try Tenant 2 →",
+    switchTenant1Cta: "Back to Tenant 1 →",
+    withoutLabel: "Without db-optz",
+    withLabel: "With db-optz",
+    withBlockedSummary: (ms, rule, dbLabel) =>
+      `Blocked in ${ms} ms before ${dbLabel} · 0 DB I/O (${rule})`,
+    withWarnSummary: (ms, count) =>
+      `Allowed (${ms} ms) · ${count} finding(s) + SIEM log`,
+    withCleanSummary: (ms, rows, isMongo) =>
+      `Verified (${ms} ms) · ${rows} ${isMongo ? "doc(s)" : "row(s)"}`,
   },
   metrics: {
     allowed: "Allowed",
@@ -654,7 +737,108 @@ const EN: Dictionary = {
       },
     ],
   },
-  scenarios: {},
+  scenarios: {
+    "hibernate-n-plus-one": {
+      title: "HQL per-customer N+1 query loop",
+      summary: "Loads 12 customers for tenant 1, then runs 12 per-customer HQL order queries inside one @Transactional.",
+      withoutOptz: "Silently fires 1 + N sequential SELECTs inside one transaction; at 500 rows this causes 501 DB round-trips and pool exhaustion.",
+    },
+    "hibernate-entity-pii": {
+      title: "Full Entity HQL reads hidden PII column",
+      summary: "Hibernate selects every mapped column including sensitive cccd (@dboptz:pii) without explicit SQL.",
+      withoutOptz: "Sensitive national ID (cccd) is fetched into JVM memory and serialized unknowingly, violating PCI-DSS / GDPR.",
+    },
+    "hibernate-ledger-tamper": {
+      title: "HQL UPDATE on append-only ledger",
+      summary: "HQL bulk UPDATE compiles to UPDATE ledger_entries SET amount_cents = 0.",
+      withoutOptz: "PostgreSQL overwrites financial ledger_entries directly, breaking append-only accounting integrity.",
+    },
+    "jpa-ignore-case-index": {
+      title: "Derived IgnoreCase breaks B-Tree index",
+      summary: "findByTenantIdAndEmailIgnoreCase compiles to upper(email) = upper(?), defeating idx_customers_email.",
+      withoutOptz: "Wrapping email in upper() destroys B-Tree SARGability, turning an index lookup into a full table Seq Scan.",
+    },
+    "jpa-missing-tenant": {
+      title: "Derived method omits tenant_id",
+      summary: "orderRepository.findByStatus(\"PAID\") forgets TenantId on a tenant-scoped table.",
+      withoutOptz: "PostgreSQL returns PAID orders across ALL tenants (including Tenant 2) — a severe multi-tenant data breach.",
+    },
+    "jpa-deep-pageable": {
+      title: "Pageable deep OFFSET pagination",
+      summary: "PageRequest.of(120, 10) emits OFFSET 1200 LIMIT 10 (> large-offset: 1000).",
+      withoutOptz: "PostgreSQL reads and discards 1,200 rows per page request — O(N) CPU and I/O degradation as pages deepen.",
+    },
+    "native-leftmost-prefix": {
+      title: "Composite index leftmost-prefix skip + EXPLAIN",
+      summary: "Filters only created_at against composite index (category, created_at).",
+      withoutOptz: "Skipping leading column 'category' prevents B-Tree prefix search, forcing a full Sequential Scan.",
+    },
+    "native-self-join-leak": {
+      title: "Self-join cross-tenant bypass attempt",
+      summary: "Filters o1.tenant_id = :tid but joins o2 without tenant equality.",
+      withoutOptz: "Naive regex checks see 'tenant_id = ?' and pass the query, allowing alias o2 to leak cross-tenant rows.",
+    },
+    "native-global-join-fk": {
+      title: "Tenant + @dboptz:global join with unindexed FK",
+      summary: "Joins tenant-scoped orders/customers with @dboptz:global plans while flagging unindexed orders.customer_id FK.",
+      withoutOptz: "PostgreSQL does not auto-index foreign keys — parent deletes or joins scan the entire child orders table.",
+    },
+    "native-ai-cartesian-dos": {
+      title: "AI Text-to-SQL Cartesian CROSS JOIN + repeat() DoS",
+      summary: "Untrusted LLM query executes CROSS JOIN + memory-amplifying repeat().",
+      withoutOptz: "Even with SELECT-only DB permissions, a 2,500 × 2,500 Cartesian product with 5 MB repeat() strings exhausts DB CPU/RAM.",
+    },
+    "jdbc-anti-idor": {
+      title: "Runtime Anti-IDOR (OptzTenantContext) cross-tenant read",
+      summary: "Valid WHERE tenant_id = ? structure, but binds 2L while authenticated as Tenant 1.",
+      withoutOptz: "Static checks pass because WHERE tenant_id = ? is present — allowing Tenant 1 to read Tenant 2's private customer records (horizontal IDOR).",
+    },
+    "jdbc-implicit-cast": {
+      title: "PreparedStatement implicit type cast (Long -> VARCHAR)",
+      summary: "Binds BIGINT parameter to VARCHAR column customers.phone.",
+      withoutOptz: "Type mismatch causes runtime operator failure or implicit coercion that disables idx_customers_phone in production.",
+    },
+    "jdbc-tautology-delete": {
+      title: "Tautology DELETE WHERE id = -1 OR (1 < 2 AND NOT false)",
+      summary: "Disguised full-table DELETE reduced to TRUE by constant-folding.",
+      withoutOptz: "Bypasses naive missing-WHERE checks and permanently wipes all 2,500 rows in big_events.",
+    },
+    "jdbc-multi-statement": {
+      title: "Multi-statement injection (SELECT 1; DROP TABLE)",
+      summary: "Stacked statements separated by semicolon on raw Statement.",
+      withoutOptz: "The trailing DROP TABLE ledger_entries executes inside the same JDBC call, destroying financial data.",
+    },
+    "mongo-tautology-delete": {
+      title: "Tautological deleteMany ({ $or: [{status:'OLD'}, {$nor:[]}] })",
+      summary: "Disguised full-collection wipe using $nor:[] inside $or.",
+      withoutOptz: "MongoDB evaluates $nor:[] as TRUE, matching 100% of documents and wiping all 2,000 audit_events.",
+    },
+    "mongo-server-js": {
+      title: "Server-side JS injection via $where",
+      summary: "Executes $where JavaScript predicate on audit_events.",
+      withoutOptz: "MongoDB runs JS per document, opening NoSQL code injection while bypassing every B-Tree index.",
+    },
+    "mongo-anti-idor": {
+      title: "NoSQL Runtime Anti-IDOR (OptzTenantContext) cross-tenant find",
+      summary: "Same OptzTenantContext guards both PostgreSQL and MongoDB against reading tenantId='2'.",
+      withoutOptz: "Structural filter check passes because tenantId is present — leaking Tenant 2's External Tenant Corp profile.",
+    },
+    "mongo-ai-sandbox-exfil": {
+      title: "AI Sandbox blocks exclusion projection ({ passwordHash: 0 })",
+      summary: "Exclusion projection references denied field passwordHash and silently returns apiSecret.",
+      withoutOptz: "MongoDB returns all unexcluded fields including sensitive apiSecret directly to the LLM/Agent.",
+    },
+    "mongo-regex-explain": {
+      title: "Unanchored $regex + .skip(1200) + Async QUERY_PLANNER COLLSCAN",
+      summary: "Case-insensitive /error_42/i regex + skip(1200) on unindexed payload.",
+      withoutOptz: "Forces a full COLLSCAN evaluating regex on every doc and discarding the first 1,200 matches.",
+    },
+    "mongo-n-plus-one": {
+      title: "MongoDB N+1 loop via MongoOperationTracker",
+      summary: "10 repeated point lookups inside MongoOperationTracker.openScope() (threshold = 8).",
+      withoutOptz: "10 sequential network round-trips instead of one batched { customerCode: { $in: [...] } } query.",
+    },
+  },
 };
 
 /** Returns the UI dictionary for the requested locale. */

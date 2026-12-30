@@ -191,8 +191,8 @@ export function YamlRulesExplorer({
               <tbody className="divide-y divide-[#E2E8F0]">
                 {visibleRules.map((r) => (
                   <tr key={r.ruleId} className={r.overridden ? "bg-[#EFF6FF]/50" : "bg-white"}>
-                    <td className="px-3 py-2 font-mono font-medium text-[#0F172A]">{r.ruleId}</td>
-                    <td className="px-3 py-2 font-mono text-[12px]">
+                    <td className="px-3 py-1.5 font-mono font-medium text-[#0F172A]">{r.ruleId}</td>
+                    <td className="px-3 py-1.5 font-mono text-[12px]">
                       <span
                         className={
                           r.engine === "mongodb"
@@ -203,8 +203,8 @@ export function YamlRulesExplorer({
                         {r.engine === "mongodb" ? "MONGO" : "PG"}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-[#475569]">{r.source}</td>
-                    <td className="px-3 py-2 font-mono">
+                    <td className="px-3 py-1.5 text-[#475569]">{r.source}</td>
+                    <td className="px-3 py-1.5 font-mono">
                       <span
                         className={
                           r.category === "GUARD" ? "font-semibold text-[#B91C1C]" : "text-[#B45309]"
@@ -213,8 +213,8 @@ export function YamlRulesExplorer({
                         {r.category}
                       </span>
                     </td>
-                    <td className="px-3 py-2 font-mono text-[#64748B]">{r.configuredMode}</td>
-                    <td className="px-3 py-2">
+                    <td className="px-3 py-1.5 font-mono text-[#64748B]">{r.configuredMode}</td>
+                    <td className="px-3 py-1.5">
                       <select
                         aria-label={`Live mode for ${r.ruleId}`}
                         disabled={updating}

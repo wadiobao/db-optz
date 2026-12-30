@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, AlertTriangle } from "lucide-react";
 import { ExecutionLab } from "@/components/ExecutionLab";
 import { SchemaExplorer } from "@/components/SchemaExplorer";
@@ -46,6 +46,7 @@ export default function DemoWorkbenchPage() {
 
   const [metrics, setMetrics] = useState<MetricsPayload | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const autoRanRef = useRef<boolean>(false);
 
   const dict = getDictionary(locale);
 
@@ -119,22 +120,47 @@ export default function DemoWorkbenchPage() {
     }
   };
 
-  const handleRunScenario = async (id: string) => {
-    setRunning(true);
-    try {
-      const params = new URLSearchParams();
-      params.set("activeTenant", activeTenant);
-      const res = await fetch(`/api/demo/scenarios/${id}?${params.toString()}`, { method: "POST" });
-      const data = (await res.json()) as ScenarioExecutionResult;
-      setLastResult(data);
-      setErrorBanner(null);
-      await refreshMetrics();
-      setTimeout(() => void refreshMetrics(), 700);
-    } catch {
-      setErrorBanner(dict.metrics.runFailed(id));
-    } finally {
-      setRunning(false);
+  const handleRunScenario = useCallback(
+    async (id: string, tenantOverride?: TenantContextChoice) => {
+      setRunning(true);
+      try {
+        const effectiveTenant = tenantOverride ?? activeTenant;
+        const params = new URLSearchParams();
+        params.set("activeTenant", effectiveTenant);
+        const res = await fetch(`/api/demo/scenarios/${id}?${params.toString()}`, {
+          method: "POST",
+        });
+        const data = (await res.json()) as ScenarioExecutionResult;
+        setLastResult(data);
+        setErrorBanner(null);
+        await refreshMetrics();
+        setTimeout(() => void refreshMetrics(), 700);
+      } catch {
+        setErrorBanner(dict.metrics.runFailed(id));
+      } finally {
+        setRunning(false);
+      }
+    },
+    [activeTenant, dict.metrics, refreshMetrics]
+  );
+
+  // P0: Auto-run the default non-mutating scenario on first load so the right stage is immediately alive
+  useEffect(() => {
+    if (!autoRanRef.current && scenarios.length > 0) {
+      autoRanRef.current = true;
+      void handleRunScenario("hibernate-n-plus-one", "1");
     }
+  }, [scenarios, handleRunScenario]);
+
+  const handleQuickTour = (
+    layer: AccessLayer,
+    scenarioId: string,
+    tenant: TenantContextChoice
+  ) => {
+    setActiveLayer(layer);
+    setSelectedScenarioId(scenarioId);
+    setActiveTenant(tenant);
+    void handleRunScenario(scenarioId, tenant);
   };
 
   const handleUpdateControl = async (patch: Record<string, unknown>) => {
@@ -262,15 +288,19 @@ export default function DemoWorkbenchPage() {
           <ExecutionLab
             dict={dict}
             scenarios={scenarios}
+            config={config}
             activeLayer={activeLayer}
             selectedScenarioId={selectedScenarioId}
             activeTenant={activeTenant}
             result={lastResult}
             running={running}
+            updatingConfig={updatingConfig}
             onLayerChange={handleLayerChange}
             onSelectScenario={setSelectedScenarioId}
             onTenantChange={setActiveTenant}
-            onRunScenario={(id) => void handleRunScenario(id)}
+            onRunScenario={(id, tenantOverride) => void handleRunScenario(id, tenantOverride)}
+            onQuickTour={handleQuickTour}
+            onUpdateControl={handleUpdateControl}
             onInspectDb={(target, engine) => {
               setSchemaEngine(engine);
               if (engine === "mongodb") {
