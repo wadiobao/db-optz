@@ -43,6 +43,12 @@ public final class MongoEmptyFilterWriteRule implements MongoRule {
                             + (op.collection().isEmpty() ? "" : " on collection '" + op.collection() + "'"),
                     "Use an explicit migration workflow or audited @DbOptzBypass if dropping is intentional");
         }
+        if (op.hasOutStage()) {
+            return RuleResult.block(
+                    "Destructive aggregation $out stage blocked by " + RULE_ID
+                            + " (replaces entire target collection)",
+                    "Use scoped updates or audited @DbOptzBypass for full-collection replacement");
+        }
         if (isGuardedWrite(op) && op.effectivelyEmptyFilter()) {
             return RuleResult.block(
                     "MongoDB " + kind.name() + " with empty or tautological filter blocked on collection '"
@@ -55,7 +61,7 @@ public final class MongoEmptyFilterWriteRule implements MongoRule {
     private static boolean isGuardedWrite(MongoOperationInfo op) {
         return switch (op.kind()) {
             case DELETE_MANY, DELETE_ONE, UPDATE_MANY, UPDATE_ONE, REPLACE_ONE,
-                    FIND_ONE_AND_DELETE, FIND_ONE_AND_UPDATE, FIND_ONE_AND_REPLACE -> true;
+                    FIND_ONE_AND_DELETE, FIND_ONE_AND_UPDATE, FIND_ONE_AND_REPLACE, DDL_WRITE -> true;
             case RUN_COMMAND -> op.rawCommandWrite();
             default -> false;
         };

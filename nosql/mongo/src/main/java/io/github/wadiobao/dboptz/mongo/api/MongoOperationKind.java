@@ -12,6 +12,7 @@ public enum MongoOperationKind {
     COUNT(false),
     ESTIMATED_COUNT(false),
     DISTINCT(false),
+    WATCH(false),
     INSERT_ONE(true),
     INSERT_MANY(true),
     UPDATE_ONE(true),
@@ -25,6 +26,7 @@ public enum MongoOperationKind {
     BULK_WRITE(true),
     DROP_COLLECTION(true),
     DROP_DATABASE(true),
+    DDL_WRITE(true),
     MAP_REDUCE(true),
     RUN_COMMAND(false);
 

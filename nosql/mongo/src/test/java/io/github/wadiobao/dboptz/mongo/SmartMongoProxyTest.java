@@ -91,8 +91,10 @@ class SmartMongoProxyTest {
                 (p, m, a) -> defaultReturn(m));
 
         try (OptzTenantContext.Scope ignored = OptzTenantContext.open("t1")) {
-            // Lazy FindIterable captures .limit(5) chained AFTER find(filter) -> passes!
-            FindIterable<Document> okFind = orders.find(Filters.eq("tenantId", "t1")).limit(5);
+            // Lazy FindIterable captures .projection(...) and .limit(5) chained AFTER find(filter) -> passes!
+            FindIterable<Document> okFind = orders.find(Filters.eq("tenantId", "t1"))
+                    .projection(new Document("sku", 1))
+                    .limit(5);
             okFind.first();
 
             // Lazy FindIterable with limit(999) > maxRows(10) -> blocked on terminal .first()!

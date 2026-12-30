@@ -85,6 +85,20 @@ public final class MongoTenantIsolationRule implements MongoRule {
                 break;
             }
         }
+        for (String target : op.writeTargetCollections()) {
+            if (isProtectedCollection(target)) {
+                touchesProtectedRef = true;
+                break;
+            }
+        }
+        // Fail closed on whole-cluster/whole-database change streams when any tenant isolation is configured.
+        if (op.kind() == MongoOperationKind.WATCH
+                && op.collection().isEmpty()
+                && (config.enforceAllCollections() || !config.tenantCollections().isEmpty())) {
+            return RuleResult.block(
+                    "Unscoped database/cluster Change Stream watch() is forbidden when multi-tenant isolation is enabled",
+                    "Watch a specific collection with a tenant-scoped $match pipeline or use audited @DbOptzBypass");
+        }
         if (!primaryProtected && !touchesProtectedRef) {
             return RuleResult.PASS;
         }
@@ -98,7 +112,25 @@ public final class MongoTenantIsolationRule implements MongoRule {
                     "Bind the authenticated tenant via OptzTenantContext.open(tenantId) before executing MongoDB queries");
         }
 
-        // 2. estimatedDocumentCount() always returns global cross-tenant totals.
+        // 2. Block destructive/cross-tenant writes targeting any protected collection ($out, $merge, renameCollection, createView).
+        for (String target : op.writeTargetCollections()) {
+            if (isProtectedCollection(target)) {
+                return RuleResult.block(
+                        "Cross-tenant write/DDL operation (" + op.kind().name()
+                                + ") targeting protected collection '" + target + "' is forbidden",
+                        "Use tenant-scoped CRUD operations instead of $out/$merge/renameCollection/createView");
+            }
+        }
+
+        // 3. Block collection-level Change Streams on protected collections unless explicitly tenant-scoped.
+        if (op.kind() == MongoOperationKind.WATCH && primaryProtected) {
+            return RuleResult.block(
+                    "Change Stream watch() on tenant-protected collection '" + op.collection()
+                            + "' requires explicit audited @DbOptzBypass",
+                    "Ensure change stream consumers isolate events strictly by '" + field + "'");
+        }
+
+        // 4. estimatedDocumentCount() always returns global cross-tenant totals.
         if (op.kind() == MongoOperationKind.ESTIMATED_COUNT && primaryProtected) {
             return RuleResult.block(
                     "Unscoped estimatedDocumentCount() is forbidden on tenant-protected collection '" + op.collection() + "'",

@@ -24,6 +24,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import org.bson.BsonDocument;
 import org.bson.BsonInt64;
 import org.bson.BsonString;
@@ -98,6 +99,11 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
                 : null;
     }
 
+    /** Returns {@code true} when background {@code QUERY_PLANNER} explain analysis is enabled. */
+    public boolean isEnabled() {
+        return config.enabled() && executor != null;
+    }
+
     /**
      * Submits a {@code find} or read-only {@code aggregate} command for asynchronous
      * {@code QUERY_PLANNER} inspection if all 5 backpressure gates pass.
@@ -114,7 +120,24 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
             String collection,
             BsonDocument innerCmd,
             String fingerprint) {
-        if (!config.enabled() || executor == null || rawDatabase == null || innerCmd == null || fingerprint == null) {
+        if (innerCmd == null) {
+            return false;
+        }
+        return submitIfEligible(rawDatabase, collection, () -> innerCmd, fingerprint);
+    }
+
+    /**
+     * Zero-allocation-when-dropped overload accepting a lazy {@code innerCmdSupplier} that is only
+     * invoked after the analyzer is confirmed enabled and all backpressure gates have passed.
+     *
+     * @since 0.5.0
+     */
+    public boolean submitIfEligible(
+            MongoDatabase rawDatabase,
+            String collection,
+            Supplier<BsonDocument> innerCmdSupplier,
+            String fingerprint) {
+        if (!isEnabled() || rawDatabase == null || innerCmdSupplier == null || fingerprint == null) {
             return false;
         }
         // Gate 1: Dedupe cache by literal-free shape fingerprint
@@ -135,6 +158,17 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
         // Gate 4: Concurrency semaphore
         if (!concurrencyGuard.tryAcquire()) {
             metrics.record(Result.DROPPED_BUSY);
+            return false;
+        }
+        BsonDocument innerCmd;
+        try {
+            innerCmd = innerCmdSupplier.get();
+        } catch (RuntimeException e) {
+            concurrencyGuard.release();
+            return false;
+        }
+        if (innerCmd == null) {
+            concurrencyGuard.release();
             return false;
         }
         dedupeCache.put(fingerprint, Boolean.TRUE);

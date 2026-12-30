@@ -48,14 +48,14 @@ public final class MongoAiSandboxRule implements MongoRule {
     @Override
     public RuleResult evaluate(MongoRuleContext context) {
         MongoOperationInfo op = context.operation();
+        if (op.rawCommandExecutionExplain()) {
+            return RuleResult.block(
+                    "AI sandbox blocked execution-level explain (DoS / data-oracle risk)",
+                    "Use QUERY_PLANNER verbosity only");
+        }
         if (op.kind() == MongoOperationKind.RUN_COMMAND) {
             if (op.rawCommandInfraSafe()) {
                 return RuleResult.PASS;
-            }
-            if (op.rawCommandExecutionExplain()) {
-                return RuleResult.block(
-                        "AI sandbox blocked execution-level explain command (DoS risk)",
-                        "Use QUERY_PLANNER verbosity only");
             }
             return RuleResult.block(
                     "AI sandbox blocked raw runCommand('" + op.rawCommandName() + "')",
@@ -135,18 +135,52 @@ public final class MongoAiSandboxRule implements MongoRule {
             }
         }
 
-        // Denied fields projection check.
+        // Denied fields check: covers filters, aggregation $field references, distinct fieldName,
+        // projections, AND fails closed when FIND/AGGREGATE omits an explicit inclusion projection.
         if (!config.deniedFields().isEmpty()) {
             for (String projected : op.projectedFields()) {
-                if (GlobMatcher.matchesAny(projected, config.deniedFields())) {
+                if (matchesDeniedField(projected, config.deniedFields())) {
                     return RuleResult.block(
                             "AI sandbox blocked projection of sensitive field '" + projected + "'",
                             "Remove sensitive fields from projection/$project");
                 }
             }
+            for (String refField : op.referencedFields()) {
+                if (matchesDeniedField(refField, config.deniedFields())) {
+                    return RuleResult.block(
+                            "AI sandbox blocked access/reference to sensitive field '" + refField + "'",
+                            "Remove sensitive fields from filters, expressions, $project, $group, or distinct");
+                }
+            }
+            if ((op.kind() == MongoOperationKind.FIND || op.kind() == MongoOperationKind.AGGREGATE)
+                    && !op.isInclusionProjection()) {
+                return RuleResult.block(
+                        "AI sandbox requires an explicit inclusion projection on " + op.kind().name()
+                                + "('" + op.collection() + "') when deniedFields are configured",
+                        "Specify an explicit inclusion projection (e.g. {name: 1}) to prevent exposing denied fields");
+            }
         }
 
         return RuleResult.PASS;
+    }
+
+    private static boolean matchesDeniedField(String fieldPath, java.util.List<String> patterns) {
+        if (fieldPath == null || fieldPath.isEmpty()) {
+            return false;
+        }
+        if (GlobMatcher.matchesAny(fieldPath, patterns)) {
+            return true;
+        }
+        // Check every dot-separated segment (e.g. "auth.passwordHash" matches "passwordHash").
+        int start = 0;
+        int dot;
+        while ((dot = fieldPath.indexOf('.', start)) >= 0) {
+            if (GlobMatcher.matchesAny(fieldPath.substring(start, dot), patterns)) {
+                return true;
+            }
+            start = dot + 1;
+        }
+        return start > 0 && GlobMatcher.matchesAny(fieldPath.substring(start), patterns);
     }
 
     private static boolean isAllowedReadKind(MongoOperationKind kind) {

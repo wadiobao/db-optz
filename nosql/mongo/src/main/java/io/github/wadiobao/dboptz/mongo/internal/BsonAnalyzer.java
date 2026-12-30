@@ -28,12 +28,6 @@ import org.bson.conversions.Bson;
 /**
  * Bounded-depth, zero-literal BSON AST analyzer for MongoDB operations.
  *
- * <p>Enforces strict recursion depth and node budgets to prevent BSON DoS attacks, detects empty
- * and tautological filters, proves conjunctive tenant predicates while matching active
- * {@link OptzTenantContext} in-place (never retaining raw values), detects server-side JS and
- * index-breaking {@code $regex} patterns, and analyzes aggregation pipelines, bulk write models,
- * and raw {@code runCommand} payloads.
- *
  * @since 0.5.0
  */
 public final class BsonAnalyzer {
@@ -48,7 +42,6 @@ public final class BsonAnalyzer {
             "$currentOp", "$listSessions", "$listLocalSessions",
             "$collStats", "$indexStats", "$planCacheStats", "$listSampledQueries");
 
-    /** Driver heartbeat, topology, and transaction lifecycle commands that must never be blocked. */
     private static final Set<String> INFRA_SAFE_COMMANDS = Set.of(
             "ping", "hello", "ismaster", "buildinfo", "serverstatus", "replsetgetstatus",
             "hostinfo", "whatsmyuri", "endsessions", "refreshsessions",
@@ -66,7 +59,7 @@ public final class BsonAnalyzer {
         this.config = config == null ? MongoConfig.defaults() : config;
     }
 
-    /** Analyzes a filter-based read or delete/count/distinct operation. */
+    /** Analyzes a filter-based read or delete/count operation (convenience overload). */
     public MongoOperationInfo analyzeFilterOp(
             MongoOperationKind kind,
             String database,
@@ -76,6 +69,21 @@ public final class BsonAnalyzer {
             Integer limit,
             Integer skip,
             boolean hasCollation,
+            CodecRegistry codecRegistry) {
+        return analyzeFilterOp(kind, database, collection, filter, projection, limit, skip, hasCollation, false, codecRegistry);
+    }
+
+    /** Analyzes a filter-based read, delete, count, or {@code FindIterable.explain} operation. */
+    public MongoOperationInfo analyzeFilterOp(
+            MongoOperationKind kind,
+            String database,
+            String collection,
+            Bson filter,
+            Bson projection,
+            Integer limit,
+            Integer skip,
+            boolean hasCollation,
+            boolean executionExplain,
             CodecRegistry codecRegistry) {
         CodecRegistry registry = effectiveRegistry(codecRegistry);
         String tenantField = config.tenant().tenantField();
@@ -88,10 +96,10 @@ public final class BsonAnalyzer {
 
             ScanState scan = new ScanState(config.maxBsonDepth(), config.maxBsonNodes(), hasCollation);
             if (filterDoc != null) {
-                scanTree(filterDoc, 0, scan);
+                scanTree(filterDoc, 0, scan, true);
             }
             if (projDoc != null) {
-                scanTree(projDoc, 0, scan);
+                scanTree(projDoc, 0, scan, true);
             }
 
             boolean emptyFilter = isEffectivelyEmptyFilter(filterDoc, 0, scan);
@@ -106,15 +114,149 @@ public final class BsonAnalyzer {
                     scan.serverJsDetected, scan.serverJsReason,
                     scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
                     limit, skip, hasCollation,
-                    0, 0, false, false, false,
-                    refs, Set.of(),
+                    0, 0, false, false, false, false,
+                    refs, Set.of(), Set.of(),
                     tenantFilterState, MongoTenantMatchState.NONE, false, false,
-                    projInfo.explicit, projInfo.included, projInfo.excluded,
-                    null, false, false, false);
+                    projInfo.explicit, projInfo.inclusion && !scan.referencesWholeRoot,
+                    projInfo.included, projInfo.excluded, scan.referencedFields,
+                    null, false, false, executionExplain);
         } catch (ComplexityExceededException e) {
             return failedOp(kind, database, collection, ParseStatus.TOO_COMPLEX, e.getMessage());
         } catch (RuntimeException e) {
             return failedOp(kind, database, collection, ParseStatus.FAILED, "BSON analysis failed");
+        }
+    }
+
+    /** Analyzes a {@code distinct(fieldName, filter)} operation, recording {@code fieldName} for denied-field enforcement. */
+    public MongoOperationInfo analyzeDistinctOp(
+            String database,
+            String collection,
+            String fieldName,
+            Bson filter,
+            boolean hasCollation,
+            CodecRegistry codecRegistry) {
+        CodecRegistry registry = effectiveRegistry(codecRegistry);
+        String tenantField = config.tenant().tenantField();
+        try {
+            BsonDocument filterDoc = toBsonDoc(filter, registry);
+            String fp = BsonShapeFingerprinter.fingerprint(
+                    MongoOperationKind.DISTINCT, database, collection, filterDoc,
+                    fieldName == null ? null : new Document("distinct", fieldName),
+                    config.maxBsonDepth(), config.maxBsonNodes());
+
+            ScanState scan = new ScanState(config.maxBsonDepth(), config.maxBsonNodes(), hasCollation);
+            if (filterDoc != null) {
+                scanTree(filterDoc, 0, scan, true);
+            }
+            Set<String> projected = new LinkedHashSet<>();
+            if (fieldName != null && !fieldName.isBlank()) {
+                scan.referencedFields.add(fieldName);
+                projected.add(fieldName);
+            }
+
+            boolean emptyFilter = isEffectivelyEmptyFilter(filterDoc, 0, scan);
+            MongoTenantMatchState tenantFilterState = analyzeTenantFilter(filterDoc, tenantField, 0, scan);
+            Set<String> refs = collection == null || collection.isEmpty() ? Set.of() : Set.of(collection);
+
+            return new MongoOperationInfo(
+                    MongoOperationKind.DISTINCT, database, collection, fp, ParseStatus.OK, null,
+                    emptyFilter,
+                    scan.serverJsDetected, scan.serverJsReason,
+                    scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
+                    null, null, hasCollation,
+                    0, 0, false, false, false, false,
+                    refs, Set.of(), Set.of(),
+                    tenantFilterState, MongoTenantMatchState.NONE, false, false,
+                    !projected.isEmpty(), !projected.isEmpty(), projected, Set.of(), scan.referencedFields,
+                    null, false, false, false);
+        } catch (ComplexityExceededException e) {
+            return failedOp(MongoOperationKind.DISTINCT, database, collection, ParseStatus.TOO_COMPLEX, e.getMessage());
+        } catch (RuntimeException e) {
+            return failedOp(MongoOperationKind.DISTINCT, database, collection, ParseStatus.FAILED, "BSON distinct analysis failed");
+        }
+    }
+
+    /** Analyzes a Change Stream {@code watch(pipeline)} call on client, database, or collection. */
+    public MongoOperationInfo analyzeWatchOp(
+            String database,
+            String collection,
+            List<? extends Bson> pipeline,
+            CodecRegistry codecRegistry) {
+        CodecRegistry registry = effectiveRegistry(codecRegistry);
+        try {
+            List<BsonDocument> stages = toBsonDocList(pipeline, registry);
+            String fp = BsonShapeFingerprinter.fingerprint(
+                    MongoOperationKind.WATCH, database, collection, stages, null,
+                    config.maxBsonDepth(), config.maxBsonNodes());
+            ScanState scan = new ScanState(config.maxBsonDepth(), config.maxBsonNodes(), false);
+            for (BsonDocument stage : stages) {
+                scanTree(stage, 0, scan, true);
+            }
+            Set<String> refs = collection == null || collection.isEmpty() ? Set.of() : Set.of(collection);
+            return new MongoOperationInfo(
+                    MongoOperationKind.WATCH, database, collection, fp, ParseStatus.OK, null,
+                    false,
+                    scan.serverJsDetected, scan.serverJsReason,
+                    scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
+                    null, null, false,
+                    stages.size(), 0, false, false, false, false,
+                    refs, Set.of(), Set.of(),
+                    MongoTenantMatchState.NONE, MongoTenantMatchState.NONE, false, false,
+                    false, false, Set.of(), Set.of(), scan.referencedFields,
+                    null, false, false, false);
+        } catch (ComplexityExceededException e) {
+            return failedOp(MongoOperationKind.WATCH, database, collection, ParseStatus.TOO_COMPLEX, e.getMessage());
+        } catch (RuntimeException e) {
+            return failedOp(MongoOperationKind.WATCH, database, collection, ParseStatus.FAILED, "BSON watch analysis failed");
+        }
+    }
+
+    /** Analyzes a DDL / schema / index / view / rename operation. */
+    public MongoOperationInfo analyzeDdlOp(
+            String database,
+            String collection,
+            Set<String> extraReferencedCollections,
+            Set<String> writeTargets,
+            boolean destructiveEmptyFilter,
+            List<? extends Bson> optionalPipeline,
+            CodecRegistry codecRegistry) {
+        CodecRegistry registry = effectiveRegistry(codecRegistry);
+        try {
+            List<BsonDocument> stages = toBsonDocList(optionalPipeline, registry);
+            String fp = BsonShapeFingerprinter.fingerprint(
+                    MongoOperationKind.DDL_WRITE, database, collection, stages, null,
+                    config.maxBsonDepth(), config.maxBsonNodes());
+            ScanState scan = new ScanState(config.maxBsonDepth(), config.maxBsonNodes(), false);
+            for (BsonDocument stage : stages) {
+                scanTree(stage, 0, scan, true);
+            }
+            Set<String> refs = new LinkedHashSet<>();
+            if (collection != null && !collection.isEmpty()) {
+                refs.add(collection);
+            }
+            if (extraReferencedCollections != null) {
+                for (String c : extraReferencedCollections) {
+                    if (c != null && !c.isEmpty()) {
+                        refs.add(c);
+                    }
+                }
+            }
+            Set<String> targets = writeTargets == null ? Set.of() : writeTargets;
+            return new MongoOperationInfo(
+                    MongoOperationKind.DDL_WRITE, database, collection, fp, ParseStatus.OK, null,
+                    destructiveEmptyFilter,
+                    scan.serverJsDetected, scan.serverJsReason,
+                    scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
+                    null, null, false,
+                    stages.size(), 0, false, false, false, false,
+                    refs, Set.of(), targets,
+                    MongoTenantMatchState.NONE, MongoTenantMatchState.NONE, false, false,
+                    false, false, Set.of(), Set.of(), scan.referencedFields,
+                    null, true, false, false);
+        } catch (ComplexityExceededException e) {
+            return failedOp(MongoOperationKind.DDL_WRITE, database, collection, ParseStatus.TOO_COMPLEX, e.getMessage());
+        } catch (RuntimeException e) {
+            return failedOp(MongoOperationKind.DDL_WRITE, database, collection, ParseStatus.FAILED, "DDL analysis failed");
         }
     }
 
@@ -145,16 +287,16 @@ public final class BsonAnalyzer {
 
             ScanState scan = new ScanState(config.maxBsonDepth(), config.maxBsonNodes(), hasCollation);
             if (filterDoc != null) {
-                scanTree(filterDoc, 0, scan);
+                scanTree(filterDoc, 0, scan, false);
             }
             if (updateDoc != null) {
-                scanTree(updateDoc, 0, scan);
+                scanTree(updateDoc, 0, scan, false);
             }
             for (BsonDocument stage : pipelineDocs) {
-                scanTree(stage, 0, scan);
+                scanTree(stage, 0, scan, false);
             }
             for (BsonDocument af : arrayFilterDocs) {
-                scanTree(af, 0, scan);
+                scanTree(af, 0, scan, false);
             }
 
             boolean emptyFilter = isEffectivelyEmptyFilter(filterDoc, 0, scan);
@@ -168,10 +310,10 @@ public final class BsonAnalyzer {
                     scan.serverJsDetected, scan.serverJsReason,
                     scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
                     null, null, hasCollation,
-                    pipelineDocs.size(), 0, false, false, false,
-                    refs, Set.of(),
+                    pipelineDocs.size(), 0, false, false, false, false,
+                    refs, Set.of(), Set.of(),
                     tenantFilterState, MongoTenantMatchState.NONE, tampered, upsert,
-                    false, Set.of(), Set.of(),
+                    false, false, Set.of(), Set.of(), Set.of(),
                     null, false, false, false);
         } catch (ComplexityExceededException e) {
             return failedOp(kind, database, collection, ParseStatus.TOO_COMPLEX, e.getMessage());
@@ -201,10 +343,10 @@ public final class BsonAnalyzer {
 
             ScanState scan = new ScanState(config.maxBsonDepth(), config.maxBsonNodes(), hasCollation);
             if (filterDoc != null) {
-                scanTree(filterDoc, 0, scan);
+                scanTree(filterDoc, 0, scan, false);
             }
             if (replDoc != null) {
-                scanTree(replDoc, 0, scan);
+                scanTree(replDoc, 0, scan, false);
             }
 
             boolean emptyFilter = isEffectivelyEmptyFilter(filterDoc, 0, scan);
@@ -223,10 +365,10 @@ public final class BsonAnalyzer {
                     scan.serverJsDetected, scan.serverJsReason,
                     scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
                     null, null, hasCollation,
-                    0, 0, false, false, false,
-                    refs, Set.of(),
+                    0, 0, false, false, false, false,
+                    refs, Set.of(), Set.of(),
                     tenantFilterState, tenantInsertState, tampered, upsert,
-                    false, Set.of(), Set.of(),
+                    false, false, Set.of(), Set.of(), Set.of(),
                     null, false, false, false);
         } catch (ComplexityExceededException e) {
             return failedOp(kind, database, collection, ParseStatus.TOO_COMPLEX, e.getMessage());
@@ -256,7 +398,7 @@ public final class BsonAnalyzer {
                         inspected.add(bdoc);
                     }
                     if (bdoc != null) {
-                        scanTree(bdoc, 0, scan);
+                        scanTree(bdoc, 0, scan, false);
                     }
                     MongoTenantMatchState docState = bdoc == null
                             ? MongoTenantMatchState.UNVERIFIABLE
@@ -279,10 +421,10 @@ public final class BsonAnalyzer {
                     scan.serverJsDetected, scan.serverJsReason,
                     scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
                     null, null, false,
-                    0, 0, false, false, false,
-                    refs, Set.of(),
+                    0, 0, false, false, false, false,
+                    refs, Set.of(), Set.of(),
                     MongoTenantMatchState.NONE, aggregateTenant, false, false,
-                    false, Set.of(), Set.of(),
+                    false, false, Set.of(), Set.of(), Set.of(),
                     null, false, false, false);
         } catch (ComplexityExceededException e) {
             return failedOp(kind, database, collection, ParseStatus.TOO_COMPLEX, e.getMessage());
@@ -291,12 +433,23 @@ public final class BsonAnalyzer {
         }
     }
 
-    /** Analyzes an aggregation pipeline ({@code collection.aggregate} or {@code db.aggregate}). */
+    /** Analyzes an aggregation pipeline (convenience overload). */
     public MongoOperationInfo analyzeAggregateOp(
             String database,
             String collection,
             List<? extends Bson> pipeline,
             boolean hasCollation,
+            CodecRegistry codecRegistry) {
+        return analyzeAggregateOp(database, collection, pipeline, hasCollation, false, codecRegistry);
+    }
+
+    /** Analyzes an aggregation pipeline ({@code collection.aggregate}, {@code db.aggregate}, or {@code AggregateIterable.explain}). */
+    public MongoOperationInfo analyzeAggregateOp(
+            String database,
+            String collection,
+            List<? extends Bson> pipeline,
+            boolean hasCollation,
+            boolean executionExplain,
             CodecRegistry codecRegistry) {
         CodecRegistry registry = effectiveRegistry(codecRegistry);
         String tenantField = config.tenant().tenantField();
@@ -308,7 +461,7 @@ public final class BsonAnalyzer {
 
             ScanState scan = new ScanState(config.maxBsonDepth(), config.maxBsonNodes(), hasCollation);
             for (BsonDocument stage : stages) {
-                scanTree(stage, 0, scan);
+                scanTree(stage, 0, scan, true);
             }
 
             PipelineSummary summary = new PipelineSummary();
@@ -324,11 +477,12 @@ public final class BsonAnalyzer {
                     scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
                     summary.limit, summary.skip, hasCollation,
                     stages.size(), summary.lookupCount,
-                    summary.hasWriteStage, summary.hasAdminStage, summary.hasDocumentsStage,
-                    summary.referencedCollections, summary.unscopedReferencedCollections,
+                    summary.hasWriteStage, summary.hasOutStage, summary.hasAdminStage, summary.hasDocumentsStage,
+                    summary.referencedCollections, summary.unscopedReferencedCollections, summary.writeTargetCollections,
                     summary.leadingTenantState, MongoTenantMatchState.NONE, false, false,
-                    summary.hasExplicitProjection, summary.projectedFields, summary.excludedFields,
-                    null, false, false, false);
+                    summary.hasExplicitProjection, summary.finalInclusionProjection && !scan.referencesWholeRoot,
+                    summary.projectedFields, summary.excludedFields, scan.referencedFields,
+                    null, false, false, executionExplain);
         } catch (ComplexityExceededException e) {
             return failedOp(MongoOperationKind.AGGREGATE, database, collection, ParseStatus.TOO_COMPLEX, e.getMessage());
         } catch (RuntimeException e) {
@@ -352,10 +506,10 @@ public final class BsonAnalyzer {
                 serverJs, serverJs ? "mapReduce executes server-side JavaScript" : null,
                 false, null,
                 null, null, false,
-                0, 0, false, false, false,
-                refs, Set.of(),
+                0, 0, false, false, false, false,
+                refs, Set.of(), Set.of(),
                 MongoTenantMatchState.NONE, MongoTenantMatchState.NONE, false, false,
-                false, Set.of(), Set.of(),
+                false, false, Set.of(), Set.of(), Set.of(),
                 null, false, false, false);
     }
 
@@ -375,7 +529,7 @@ public final class BsonAnalyzer {
                 return failedOp(MongoOperationKind.RUN_COMMAND, database, "", ParseStatus.FAILED, "empty runCommand");
             }
             ScanState scan = new ScanState(config.maxBsonDepth(), config.maxBsonNodes(), false);
-            scanTree(cmd, 0, scan);
+            scanTree(cmd, 0, scan, true);
 
             String rawName = cmd.getFirstKey();
             String lower = rawName == null ? "" : rawName.toLowerCase(Locale.ROOT);
@@ -396,6 +550,7 @@ public final class BsonAnalyzer {
                             : null);
             boolean executionExplain = false;
             boolean hasWriteStage = false;
+            boolean hasOutStage = false;
             boolean hasAdminStage = false;
             boolean hasDocumentsStage = false;
             MongoTenantMatchState tenantFilterState = MongoTenantMatchState.NONE;
@@ -403,26 +558,36 @@ public final class BsonAnalyzer {
             boolean tenantTampered = false;
             Set<String> refs = new LinkedHashSet<>();
             Set<String> unscopedRefs = new LinkedHashSet<>();
+            Set<String> writeTargets = new LinkedHashSet<>();
             if (!targetColl.isEmpty()) {
                 refs.add(targetColl);
             }
 
             if ("drop".equals(lower) || "dropdatabase".equals(lower)) {
                 emptyFilter = true;
+                if (!targetColl.isEmpty()) {
+                    writeTargets.add(targetColl);
+                }
             } else if ("delete".equals(lower)) {
                 BsonArray deletes = getArrayOrNull(cmd, "deletes");
                 if (deletes == null || deletes.isEmpty()) {
                     emptyFilter = true;
                 } else {
+                    boolean first = true;
                     for (BsonValue item : deletes) {
+                        MongoTenantMatchState entryState;
                         if (item.isDocument()) {
                             BsonDocument q = getDocOrNull(item.asDocument(), "q");
                             if (isEffectivelyEmptyFilter(q, 0, scan)) {
                                 emptyFilter = true;
                             }
-                            tenantFilterState = combineFilterStates(
-                                    tenantFilterState, analyzeTenantFilter(q, tenantField, 0, scan));
+                            entryState = analyzeTenantFilter(q, tenantField, 0, scan);
+                        } else {
+                            emptyFilter = true;
+                            entryState = MongoTenantMatchState.UNVERIFIABLE;
                         }
+                        tenantFilterState = first ? entryState : combineBatchFilterStates(tenantFilterState, entryState);
+                        first = false;
                     }
                 }
             } else if ("update".equals(lower)) {
@@ -430,15 +595,16 @@ public final class BsonAnalyzer {
                 if (updates == null || updates.isEmpty()) {
                     emptyFilter = true;
                 } else {
+                    boolean first = true;
                     for (BsonValue item : updates) {
+                        MongoTenantMatchState entryState;
                         if (item.isDocument()) {
                             BsonDocument updItem = item.asDocument();
                             BsonDocument q = getDocOrNull(updItem, "q");
                             if (isEffectivelyEmptyFilter(q, 0, scan)) {
                                 emptyFilter = true;
                             }
-                            tenantFilterState = combineFilterStates(
-                                    tenantFilterState, analyzeTenantFilter(q, tenantField, 0, scan));
+                            entryState = analyzeTenantFilter(q, tenantField, 0, scan);
                             boolean upsert = updItem.containsKey("upsert") && updItem.get("upsert").isBoolean()
                                     && updItem.getBoolean("upsert").getValue();
                             BsonValue u = updItem.get("u");
@@ -448,7 +614,12 @@ public final class BsonAnalyzer {
                                 List<BsonDocument> pipe = extractDocList(u.asArray());
                                 tenantTampered |= detectUpdateTenantTampering(null, pipe, tenantField, upsert);
                             }
+                        } else {
+                            emptyFilter = true;
+                            entryState = MongoTenantMatchState.UNVERIFIABLE;
                         }
+                        tenantFilterState = first ? entryState : combineBatchFilterStates(tenantFilterState, entryState);
+                        first = false;
                     }
                 }
             } else if ("insert".equals(lower)) {
@@ -474,6 +645,8 @@ public final class BsonAnalyzer {
                         && cmd.getBoolean("upsert").getValue();
                 if (u != null && u.isDocument()) {
                     tenantTampered |= detectUpdateTenantTampering(u.asDocument(), List.of(), tenantField, upsert);
+                } else if (u != null && u.isArray()) {
+                    tenantTampered |= detectUpdateTenantTampering(null, extractDocList(u.asArray()), tenantField, upsert);
                 }
             } else if ("find".equals(lower) || "count".equals(lower) || "distinct".equals(lower)) {
                 BsonDocument q = getDocOrNull(cmd, "filter");
@@ -491,11 +664,13 @@ public final class BsonAnalyzer {
                     }
                     inspectPipeline(extractDocList(pipeArr), tenantField, ps, 0, scan);
                     hasWriteStage = ps.hasWriteStage;
+                    hasOutStage = ps.hasOutStage;
                     hasAdminStage = ps.hasAdminStage;
                     hasDocumentsStage = ps.hasDocumentsStage;
                     tenantFilterState = ps.leadingTenantState;
                     refs.addAll(ps.referencedCollections);
                     unscopedRefs.addAll(ps.unscopedReferencedCollections);
+                    writeTargets.addAll(ps.writeTargetCollections);
                     isWrite |= ps.hasWriteStage;
                 }
             } else if ("explain".equals(lower)) {
@@ -507,7 +682,6 @@ public final class BsonAnalyzer {
                     }
                 }
             } else if (!infraSafe) {
-                // Unknown custom runCommand: fail-closed for read-only / AI sandbox.
                 isWrite = true;
             }
 
@@ -517,10 +691,10 @@ public final class BsonAnalyzer {
                     serverJs, serverJsReason,
                     scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
                     null, null, false,
-                    0, 0, hasWriteStage, hasAdminStage, hasDocumentsStage,
-                    refs, unscopedRefs,
+                    0, 0, hasWriteStage, hasOutStage, hasAdminStage, hasDocumentsStage,
+                    refs, unscopedRefs, writeTargets,
                     tenantFilterState, tenantInsertState, tenantTampered, false,
-                    false, Set.of(), Set.of(),
+                    false, false, Set.of(), Set.of(), scan.referencedFields,
                     rawName, isWrite, infraSafe, executionExplain);
         } catch (ComplexityExceededException e) {
             return failedOp(MongoOperationKind.RUN_COMMAND, database, "", ParseStatus.TOO_COMPLEX, e.getMessage());
@@ -652,7 +826,6 @@ public final class BsonAnalyzer {
             return false;
         }
         if (v.isString()) {
-            // In aggregation $expr, strings starting with '$' reference document fields, not literals.
             return !v.asString().getValue().startsWith("$");
         }
         return v.isNumber() || v.isBoolean() || v.isNull() || v.isObjectId();
@@ -697,7 +870,6 @@ public final class BsonAnalyzer {
             if (ops.isEmpty()) {
                 return MongoTenantMatchState.NONE;
             }
-            // Reject any operator except pure $eq or $in (reject $ne, $nin, $gt, $exists, $regex, $not, etc.).
             if (ops.size() == 1 && ops.containsKey("$eq")) {
                 return matchSingleTenantScalar(ops.get("$eq"));
             }
@@ -722,7 +894,6 @@ public final class BsonAnalyzer {
                     }
                     return sawUnverifiable ? MongoTenantMatchState.UNVERIFIABLE : MongoTenantMatchState.MULTI_VALUE;
                 }
-                // Without active context, ensure every element is a non-null concrete scalar.
                 for (BsonValue elem : arr) {
                     if (elem == null || elem.isNull() || elem.isRegularExpression() || elem.isDocument()) {
                         return MongoTenantMatchState.UNVERIFIABLE;
@@ -762,11 +933,6 @@ public final class BsonAnalyzer {
         return MongoTenantMatchState.PRESENT_UNVERIFIED;
     }
 
-    /**
-     * Converts deterministic BSON scalar types to canonical string for in-place comparison with
-     * {@link OptzTenantContext}. Floating-point {@code BsonDouble} returns {@code null} (fail-closed)
-     * to avoid precision/format ambiguity.
-     */
     private static String canonicalizeTenantScalar(BsonValue v) {
         return switch (v.getBsonType()) {
             case STRING -> {
@@ -781,6 +947,7 @@ public final class BsonAnalyzer {
         };
     }
 
+    /** Conjunctive combiner for branches inside a single filter's {@code $and}. */
     private static MongoTenantMatchState combineFilterStates(MongoTenantMatchState a, MongoTenantMatchState b) {
         if (a == MongoTenantMatchState.MISMATCHED || b == MongoTenantMatchState.MISMATCHED) {
             return MongoTenantMatchState.MISMATCHED;
@@ -800,6 +967,30 @@ public final class BsonAnalyzer {
         return MongoTenantMatchState.NONE;
     }
 
+    /**
+     * All-must-satisfy combiner for independent entries inside {@code runCommand({delete/update})}
+     * batch arrays: if ANY entry lacks a valid tenant predicate ({@code NONE}), the whole batch
+     * fails closed rather than letting entry #1 mask entry #2.
+     */
+    private static MongoTenantMatchState combineBatchFilterStates(MongoTenantMatchState a, MongoTenantMatchState b) {
+        if (a == MongoTenantMatchState.MISMATCHED || b == MongoTenantMatchState.MISMATCHED) {
+            return MongoTenantMatchState.MISMATCHED;
+        }
+        if (a == MongoTenantMatchState.NONE || b == MongoTenantMatchState.NONE) {
+            return MongoTenantMatchState.NONE;
+        }
+        if (a == MongoTenantMatchState.UNVERIFIABLE || b == MongoTenantMatchState.UNVERIFIABLE) {
+            return MongoTenantMatchState.UNVERIFIABLE;
+        }
+        if (a == MongoTenantMatchState.MULTI_VALUE || b == MongoTenantMatchState.MULTI_VALUE) {
+            return MongoTenantMatchState.MULTI_VALUE;
+        }
+        if (a == MongoTenantMatchState.MATCHED && b == MongoTenantMatchState.MATCHED) {
+            return MongoTenantMatchState.MATCHED;
+        }
+        return MongoTenantMatchState.PRESENT_UNVERIFIED;
+    }
+
     private static MongoTenantMatchState combineInsertStates(MongoTenantMatchState a, MongoTenantMatchState b) {
         if (a == MongoTenantMatchState.MISMATCHED || b == MongoTenantMatchState.MISMATCHED) {
             return MongoTenantMatchState.MISMATCHED;
@@ -817,7 +1008,7 @@ public final class BsonAnalyzer {
     }
 
     // -------------------------------------------------------------------------
-    // Update & Pipeline Update Tenant Tampering Detection
+    // Update, Replacement & Pipeline Update Tenant Tampering Detection
     // -------------------------------------------------------------------------
 
     private boolean detectUpdateTenantTampering(
@@ -825,7 +1016,22 @@ public final class BsonAnalyzer {
             List<BsonDocument> updatePipeline,
             String tenantField,
             boolean upsert) {
-        if (updateDoc != null) {
+        if (updateDoc != null && !updateDoc.isEmpty()) {
+            // In MongoDB runCommand({update/findAndModify}), a document whose keys do not start with '$'
+            // is a full replacement document, which must carry a verified tenantField.
+            boolean isReplacementDoc = false;
+            for (String k : updateDoc.keySet()) {
+                if (k == null || !k.startsWith("$")) {
+                    isReplacementDoc = true;
+                    break;
+                }
+            }
+            if (isReplacementDoc) {
+                MongoTenantMatchState state = analyzeInsertedDocTenant(updateDoc, tenantField);
+                return state == MongoTenantMatchState.NONE
+                        || state == MongoTenantMatchState.MISMATCHED
+                        || state == MongoTenantMatchState.UNVERIFIABLE;
+            }
             for (Map.Entry<String, BsonValue> entry : updateDoc.entrySet()) {
                 String op = entry.getKey();
                 BsonValue val = entry.getValue();
@@ -879,13 +1085,50 @@ public final class BsonAnalyzer {
                             }
                         }
                     }
+                } else if ("$project".equals(stageOp) && stageVal.isDocument()) {
+                    if (projectStageTampersTenant(stageVal.asDocument(), tenantField)) {
+                        return true;
+                    }
                 } else if ("$replaceRoot".equals(stageOp) || "$replaceWith".equals(stageOp)) {
-                    // Arbitrary root replacement can strip or swap tenantField.
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    /**
+     * Checks whether a {@code $project} stage inside an update pipeline drops, excludes, or
+     * reassigns {@code tenantField}.
+     */
+    private static boolean projectStageTampersTenant(BsonDocument proj, String tenantField) {
+        if (proj.isEmpty()) {
+            return true;
+        }
+        boolean hasNonIdInclusion = false;
+        boolean preservesTenantVerbatim = false;
+        for (Map.Entry<String, BsonValue> e : proj.entrySet()) {
+            String key = e.getKey();
+            BsonValue v = e.getValue();
+            boolean isZero = (v.isNumber() && v.asNumber().intValue() == 0)
+                    || (v.isBoolean() && !v.asBoolean().getValue());
+            boolean isOne = (v.isNumber() && v.asNumber().intValue() == 1)
+                    || (v.isBoolean() && v.asBoolean().getValue());
+            if (matchesFieldPath(key, tenantField)) {
+                if (isZero || !isOne) {
+                    // Explicitly excluded or reassigned to a new expression/literal.
+                    return true;
+                }
+                if (key.equals(tenantField)) {
+                    preservesTenantVerbatim = true;
+                }
+            }
+            if (!"_id".equals(key) && !isZero) {
+                hasNonIdInclusion = true;
+            }
+        }
+        // Inclusion $project without preserving tenantField verbatim strips tenantField from the document.
+        return hasNonIdInclusion && !preservesTenantVerbatim;
     }
 
     private static boolean matchesFieldPath(String path, String tenantField) {
@@ -926,28 +1169,35 @@ public final class BsonAnalyzer {
 
                 if ("$out".equals(op)) {
                     summary.hasWriteStage = true;
+                    summary.hasOutStage = true;
+                    String target = null;
                     if (val.isString()) {
-                        summary.referencedCollections.add(val.asString().getValue());
+                        target = val.asString().getValue();
                     } else if (val.isDocument()) {
-                        String c = getStringOrNull(val.asDocument(), "coll");
-                        if (c != null) {
-                            summary.referencedCollections.add(c);
-                        }
+                        target = getStringOrNull(val.asDocument(), "coll");
+                    }
+                    if (target != null && !target.isEmpty()) {
+                        summary.referencedCollections.add(target);
+                        summary.unscopedReferencedCollections.add(target);
+                        summary.writeTargetCollections.add(target);
                     }
                 } else if ("$merge".equals(op)) {
                     summary.hasWriteStage = true;
+                    String target = null;
                     if (val.isString()) {
-                        summary.referencedCollections.add(val.asString().getValue());
+                        target = val.asString().getValue();
                     } else if (val.isDocument()) {
                         BsonValue into = val.asDocument().get("into");
                         if (into != null && into.isString()) {
-                            summary.referencedCollections.add(into.asString().getValue());
+                            target = into.asString().getValue();
                         } else if (into != null && into.isDocument()) {
-                            String c = getStringOrNull(into.asDocument(), "coll");
-                            if (c != null) {
-                                summary.referencedCollections.add(c);
-                            }
+                            target = getStringOrNull(into.asDocument(), "coll");
                         }
+                    }
+                    if (target != null && !target.isEmpty()) {
+                        summary.referencedCollections.add(target);
+                        summary.unscopedReferencedCollections.add(target);
+                        summary.writeTargetCollections.add(target);
                     }
                 } else if ("$lookup".equals(op) && val.isDocument()) {
                     summary.lookupCount++;
@@ -962,6 +1212,9 @@ public final class BsonAnalyzer {
                         if (innerPipe != null) {
                             inspectPipeline(extractDocList(innerPipe), tenantField, summary, depth + 1, scan);
                         }
+                    }
+                    if (depth == 0) {
+                        summary.finalInclusionProjection = false;
                     }
                 } else if ("$unionWith".equals(op)) {
                     if (val.isString()) {
@@ -982,6 +1235,9 @@ public final class BsonAnalyzer {
                             }
                         }
                     }
+                    if (depth == 0) {
+                        summary.finalInclusionProjection = false;
+                    }
                 } else if ("$graphLookup".equals(op) && val.isDocument()) {
                     summary.lookupCount++;
                     BsonDocument gl = val.asDocument();
@@ -994,11 +1250,17 @@ public final class BsonAnalyzer {
                             summary.unscopedReferencedCollections.add(from);
                         }
                     }
+                    if (depth == 0) {
+                        summary.finalInclusionProjection = false;
+                    }
                 } else if ("$facet".equals(op) && val.isDocument()) {
                     for (BsonValue facetVal : val.asDocument().values()) {
                         if (facetVal.isArray()) {
                             inspectPipeline(extractDocList(facetVal.asArray()), tenantField, summary, depth + 1, scan);
                         }
+                    }
+                    if (depth == 0) {
+                        summary.finalInclusionProjection = false;
                     }
                 } else if ("$documents".equals(op)) {
                     summary.hasDocumentsStage = true;
@@ -1016,7 +1278,14 @@ public final class BsonAnalyzer {
                         summary.hasExplicitProjection = true;
                         summary.projectedFields.addAll(p.included);
                         summary.excludedFields.addAll(p.excluded);
+                        summary.finalInclusionProjection = p.inclusion;
                     }
+                } else if ("$group".equals(op) && depth == 0) {
+                    // $group outputs only explicitly computed keys (no raw source document pass-through).
+                    summary.hasExplicitProjection = true;
+                    summary.finalInclusionProjection = true;
+                } else if (("$replaceRoot".equals(op) || "$replaceWith".equals(op)) && depth == 0) {
+                    summary.finalInclusionProjection = false;
                 }
             }
         }
@@ -1048,10 +1317,10 @@ public final class BsonAnalyzer {
     }
 
     // -------------------------------------------------------------------------
-    // Recursive Tree Scanner (Server-Side JS, Regex, Complexity DoS Budget)
+    // Recursive Tree Scanner (Server-Side JS, Regex, Field References, Complexity)
     // -------------------------------------------------------------------------
 
-    private void scanTree(BsonValue node, int depth, ScanState scan) {
+    private void scanTree(BsonValue node, int depth, ScanState scan, boolean collectFieldRefs) {
         if (node == null) {
             return;
         }
@@ -1066,6 +1335,15 @@ public final class BsonAnalyzer {
         if (node.isRegularExpression()) {
             BsonRegularExpression re = node.asRegularExpression();
             checkRegex(re.getPattern(), re.getOptions(), scan);
+            return;
+        }
+        if (collectFieldRefs && node.isString()) {
+            String s = node.asString().getValue();
+            if ("$$ROOT".equals(s) || "$$CURRENT".equals(s)) {
+                scan.referencesWholeRoot = true;
+            } else if (s.startsWith("$") && s.length() > 1 && !s.startsWith("$$")) {
+                scan.referencedFields.add(s.substring(1));
+            }
             return;
         }
         if (node.isDocument()) {
@@ -1086,11 +1364,14 @@ public final class BsonAnalyzer {
                 if (SERVER_JS_KEYS.contains(key)) {
                     scan.flagServerJs("server-side JavaScript operator " + key + " is forbidden");
                 }
-                scanTree(entry.getValue(), depth + 1, scan);
+                if (collectFieldRefs && key != null && !key.isEmpty() && !key.startsWith("$")) {
+                    scan.referencedFields.add(key);
+                }
+                scanTree(entry.getValue(), depth + 1, scan, collectFieldRefs);
             }
         } else if (node.isArray()) {
             for (BsonValue item : node.asArray()) {
-                scanTree(item, depth + 1, scan);
+                scanTree(item, depth + 1, scan, collectFieldRefs);
             }
         }
     }
@@ -1117,10 +1398,12 @@ public final class BsonAnalyzer {
 
     private static ProjectionInfo extractProjection(BsonDocument proj) {
         if (proj == null || proj.isEmpty()) {
-            return new ProjectionInfo(false, Set.of(), Set.of());
+            return new ProjectionInfo(false, false, Set.of(), Set.of());
         }
         Set<String> included = new LinkedHashSet<>();
         Set<String> excluded = new LinkedHashSet<>();
+        boolean hasNonIdInclusion = false;
+        boolean hasNonIdExclusion = false;
         for (Map.Entry<String, BsonValue> e : proj.entrySet()) {
             String field = e.getKey();
             BsonValue v = e.getValue();
@@ -1128,18 +1411,24 @@ public final class BsonAnalyzer {
                     || (v.isBoolean() && !v.asBoolean().getValue());
             if (isZero) {
                 excluded.add(field);
+                if (!"_id".equals(field)) {
+                    hasNonIdExclusion = true;
+                }
             } else {
                 included.add(field);
+                if (!"_id".equals(field)) {
+                    hasNonIdInclusion = true;
+                }
             }
         }
-        return new ProjectionInfo(true, included, excluded);
+        boolean inclusion = hasNonIdInclusion && !hasNonIdExclusion;
+        return new ProjectionInfo(true, inclusion, included, excluded);
     }
 
     private static CodecRegistry effectiveRegistry(CodecRegistry registry) {
         return registry != null ? registry : MongoClientSettings.getDefaultCodecRegistry();
     }
 
-    /** Zero-re-encoding fast path when {@code bson} is already a {@link BsonDocument}. */
     BsonDocument toBsonDoc(Bson bson, CodecRegistry registry) {
         if (bson == null) {
             return null;
@@ -1185,7 +1474,6 @@ public final class BsonAnalyzer {
             }
             return doc.toBsonDocument(BsonDocument.class, registry);
         }
-        // Safe POJO inspection via CodecRegistry without mutating the caller's object.
         try {
             Codec codec = registry.get(obj.getClass());
             return new BsonDocumentWrapper<>(obj, codec);
@@ -1194,7 +1482,6 @@ public final class BsonAnalyzer {
         }
     }
 
-    /** Pre-guards nested Java Maps/Documents/Lists before DocumentCodec recursion to prevent StackOverflowError. */
     private static void checkRawDepth(Object value, int depth, int maxDepth) {
         if (value == null) {
             return;
@@ -1255,27 +1542,30 @@ public final class BsonAnalyzer {
         return new MongoOperationInfo(
                 kind, database, collection, fp, status, error,
                 false, false, null, false, null,
-                null, null, false, 0, 0, false, false, false,
-                refs, Set.of(),
+                null, null, false, 0, 0, false, false, false, false,
+                refs, Set.of(), Set.of(),
                 MongoTenantMatchState.NONE, MongoTenantMatchState.NONE, false, false,
-                false, Set.of(), Set.of(),
+                false, false, Set.of(), Set.of(), Set.of(),
                 null, false, false, false);
     }
 
-    private record ProjectionInfo(boolean explicit, Set<String> included, Set<String> excluded) {
+    private record ProjectionInfo(boolean explicit, boolean inclusion, Set<String> included, Set<String> excluded) {
     }
 
     private static final class PipelineSummary {
         MongoTenantMatchState leadingTenantState = MongoTenantMatchState.NONE;
         boolean hasWriteStage;
+        boolean hasOutStage;
         boolean hasAdminStage;
         boolean hasDocumentsStage;
         int lookupCount;
         Integer limit;
         Integer skip;
         boolean hasExplicitProjection;
+        boolean finalInclusionProjection;
         final Set<String> referencedCollections = new LinkedHashSet<>();
         final Set<String> unscopedReferencedCollections = new LinkedHashSet<>();
+        final Set<String> writeTargetCollections = new LinkedHashSet<>();
         final Set<String> projectedFields = new LinkedHashSet<>();
         final Set<String> excludedFields = new LinkedHashSet<>();
     }
@@ -1289,6 +1579,8 @@ public final class BsonAnalyzer {
         String serverJsReason;
         boolean unanchoredRegexDetected;
         String unanchoredRegexReason;
+        boolean referencesWholeRoot;
+        final Set<String> referencedFields = new LinkedHashSet<>();
 
         ScanState(int maxDepth, int maxNodes, boolean hasCollation) {
             this.maxDepth = maxDepth;

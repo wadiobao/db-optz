@@ -1,14 +1,16 @@
 package io.github.wadiobao.dboptz.mongo.proxy;
 
+import com.mongodb.ExplainVerbosity;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoNamespace;
 import com.mongodb.client.AggregateIterable;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.DistinctIterable;
 import com.mongodb.client.FindIterable;
-import com.mongodb.client.MapReduceIterable;
-import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCluster;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.MongoIterable;
 import com.mongodb.client.model.CountOptions;
 import com.mongodb.client.model.DeleteManyModel;
 import com.mongodb.client.model.DeleteOneModel;
@@ -32,6 +34,7 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import org.bson.BsonArray;
@@ -42,16 +45,25 @@ import org.bson.conversions.Bson;
 
 /**
  * Package-private JDK dynamic proxy handlers enforcing fail-closed evaluation across
- * {@link MongoClient}, {@link MongoDatabase}, {@link MongoCollection}, and lazy MongoDB iterables
- * ({@link FindIterable}, {@link AggregateIterable}, {@link DistinctIterable},
- * {@link MapReduceIterable}).
+ * {@code MongoClient}/{@link MongoCluster}, {@link MongoDatabase}, {@link MongoCollection}, and
+ * lazy MongoDB iterables ({@link FindIterable}, {@link AggregateIterable},
+ * {@link DistinctIterable}, and mapped {@link MongoIterable}).
  */
 final class SmartMongoProxyHandlers {
 
     private static final Set<String> TERMINAL_ITERABLE_METHODS = Set.of(
-            "iterator", "cursor", "first", "into", "forEach", "spliterator", "map", "toCollection");
+            "iterator", "cursor", "first", "into", "forEach", "spliterator", "toCollection");
+
+    private static final Set<String> COLLECTION_INDEX_DDL_METHODS = Set.of(
+            "createIndex", "createIndexes", "dropIndex", "dropIndexes",
+            "createSearchIndex", "createSearchIndexes", "updateSearchIndex", "dropSearchIndex");
 
     private SmartMongoProxyHandlers() {
+    }
+
+    /** Package-private delegate accessor used solely for {@code equals} identity without public unwrap. */
+    private interface InternalDelegateHolder {
+        Object internalDelegate();
     }
 
     private static Object invokeDelegate(Object delegate, Method method, Object[] args) throws Throwable {
@@ -62,52 +74,65 @@ final class SmartMongoProxyHandlers {
         }
     }
 
-    private static boolean handleObjectMethod(Object proxy, Object delegate, Method method, Object[] args, Object[] resultHolder) {
-        if (method.getDeclaringClass() == Object.class) {
-            String name = method.getName();
-            if ("equals".equals(name)) {
-                Object other = args != null && args.length == 1 ? args[0] : null;
-                resultHolder[0] = proxy == other || (other instanceof DbOptzMongoProxy p && delegate.equals(p.dbOptzUnwrap()));
-                return true;
+    private static Object invokeObjectMethod(Object proxy, Object delegate, Method method, Object[] args) {
+        String name = method.getName();
+        if ("equals".equals(name)) {
+            Object other = args != null && args.length == 1 ? args[0] : null;
+            if (proxy == other) {
+                return Boolean.TRUE;
             }
-            if ("hashCode".equals(name)) {
-                resultHolder[0] = delegate.hashCode();
-                return true;
+            if (other != null && Proxy.isProxyClass(other.getClass())
+                    && Proxy.getInvocationHandler(other) instanceof InternalDelegateHolder holder) {
+                return delegate.equals(holder.internalDelegate());
             }
-            if ("toString".equals(name)) {
-                resultHolder[0] = "DbOptzMongoProxy(" + delegate + ")";
-                return true;
-            }
+            return Boolean.FALSE;
         }
-        return false;
+        if ("hashCode".equals(name)) {
+            return delegate.hashCode();
+        }
+        return "DbOptzMongoProxy(" + delegate + ")";
     }
 
     // -------------------------------------------------------------------------
-    // MongoClientHandler
+    // MongoClientHandler (handles both MongoClient and MongoCluster.with*())
     // -------------------------------------------------------------------------
 
-    static final class MongoClientHandler implements InvocationHandler {
+    static final class MongoClientHandler implements InvocationHandler, InternalDelegateHolder {
 
-        private final MongoClient delegate;
+        private final MongoCluster delegate;
         private final MongoRuleEngine engine;
+        private final BsonAnalyzer analyzer;
 
-        MongoClientHandler(MongoClient delegate, MongoRuleEngine engine) {
+        MongoClientHandler(MongoCluster delegate, MongoRuleEngine engine) {
             this.delegate = delegate;
             this.engine = engine;
+            this.analyzer = new BsonAnalyzer(engine.config());
+        }
+
+        @Override
+        public Object internalDelegate() {
+            return delegate;
         }
 
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-            if ("dbOptzUnwrap".equals(method.getName()) && method.getParameterCount() == 0) {
-                return delegate;
+            if (method.getDeclaringClass() == Object.class) {
+                return invokeObjectMethod(proxy, delegate, method, args);
             }
-            Object[] holder = new Object[1];
-            if (handleObjectMethod(proxy, delegate, method, args, holder)) {
-                return holder[0];
+            String name = method.getName();
+            if ("watch".equals(name)) {
+                ClientSession session = extractSession(args);
+                List<? extends Bson> pipeline = extractBsonList(args);
+                MongoOperationInfo op = analyzer.analyzeWatchOp("", "", pipeline, delegate.getCodecRegistry());
+                engine.evaluate(op, session);
+                return invokeDelegate(delegate, method, args);
             }
             Object result = invokeDelegate(delegate, method, args);
-            if ("getDatabase".equals(method.getName()) && result instanceof MongoDatabase db) {
+            if ("getDatabase".equals(name) && result instanceof MongoDatabase db) {
                 return SmartMongoClientProxy.wrap(db, engine);
+            }
+            if (name.startsWith("with") && result instanceof MongoCluster nextCluster) {
+                return SmartMongoClientProxy.wrapCluster(nextCluster, engine);
             }
             return result;
         }
@@ -117,7 +142,7 @@ final class SmartMongoProxyHandlers {
     // MongoDatabaseHandler
     // -------------------------------------------------------------------------
 
-    static final class MongoDatabaseHandler implements InvocationHandler {
+    static final class MongoDatabaseHandler implements InvocationHandler, InternalDelegateHolder {
 
         private final MongoDatabase delegate;
         private final MongoRuleEngine engine;
@@ -130,20 +155,58 @@ final class SmartMongoProxyHandlers {
         }
 
         @Override
+        public Object internalDelegate() {
+            return delegate;
+        }
+
+        @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getDeclaringClass() == Object.class) {
+                return invokeObjectMethod(proxy, delegate, method, args);
+            }
             String name = method.getName();
-            if ("dbOptzUnwrap".equals(name) && method.getParameterCount() == 0) {
-                return delegate;
-            }
-            Object[] holder = new Object[1];
-            if (handleObjectMethod(proxy, delegate, method, args, holder)) {
-                return holder[0];
-            }
 
             if ("drop".equals(name)) {
                 ClientSession session = extractSession(args);
                 MongoOperationInfo op = analyzer.analyzeSimpleOp(
                         MongoOperationKind.DROP_DATABASE, safeDbName(delegate), "");
+                engine.evaluate(op, session);
+                return invokeDelegate(delegate, method, args);
+            }
+
+            if ("watch".equals(name)) {
+                ClientSession session = extractSession(args);
+                List<? extends Bson> pipeline = extractBsonList(args);
+                MongoOperationInfo op = analyzer.analyzeWatchOp(
+                        safeDbName(delegate), "", pipeline, safeCodecRegistry(delegate));
+                engine.evaluate(op, session);
+                return invokeDelegate(delegate, method, args);
+            }
+
+            if ("createCollection".equals(name)) {
+                ClientSession session = extractSession(args);
+                String collName = extractStringArg(args, session != null ? 1 : 0);
+                MongoOperationInfo op = analyzer.analyzeDdlOp(
+                        safeDbName(delegate), collName, Set.of(), Set.of(), false, null, safeCodecRegistry(delegate));
+                engine.evaluate(op, session);
+                return invokeDelegate(delegate, method, args);
+            }
+
+            if ("createView".equals(name)) {
+                ClientSession session = extractSession(args);
+                int base = session != null ? 1 : 0;
+                String viewName = extractStringArg(args, base);
+                String viewOn = extractStringArg(args, base + 1);
+                List<? extends Bson> pipeline = extractBsonList(args);
+                Set<String> targets = new LinkedHashSet<>();
+                if (viewName != null && !viewName.isEmpty()) {
+                    targets.add(viewName);
+                }
+                if (viewOn != null && !viewOn.isEmpty()) {
+                    targets.add(viewOn);
+                }
+                MongoOperationInfo op = analyzer.analyzeDdlOp(
+                        safeDbName(delegate), viewOn, targets, targets, false, pipeline, safeCodecRegistry(delegate));
                 engine.evaluate(op, session);
                 return invokeDelegate(delegate, method, args);
             }
@@ -183,7 +246,7 @@ final class SmartMongoProxyHandlers {
     // MongoCollectionHandler
     // -------------------------------------------------------------------------
 
-    static final class MongoCollectionHandler<T> implements InvocationHandler {
+    static final class MongoCollectionHandler<T> implements InvocationHandler, InternalDelegateHolder {
 
         private final MongoCollection<T> delegate;
         private final MongoDatabase rawDatabase;
@@ -198,23 +261,24 @@ final class SmartMongoProxyHandlers {
         }
 
         @Override
+        public Object internalDelegate() {
+            return delegate;
+        }
+
+        @Override
         @SuppressWarnings("unchecked")
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getDeclaringClass() == Object.class) {
+                return invokeObjectMethod(proxy, delegate, method, args);
+            }
             String name = method.getName();
-            if ("dbOptzUnwrap".equals(name) && method.getParameterCount() == 0) {
-                return delegate;
-            }
-            Object[] holder = new Object[1];
-            if (handleObjectMethod(proxy, delegate, method, args, holder)) {
-                return holder[0];
-            }
 
             String dbName = safeNamespaceDb(delegate);
             String collName = safeNamespaceColl(delegate);
             CodecRegistry codecs = safeCodecRegistry(delegate);
             ClientSession session = extractSession(args);
 
-            // Lazy iterables: capture full fluent chain before evaluating at terminal execution.
+            // Lazy iterables: capture full fluent chain and evaluate on EVERY terminal call.
             if ("find".equals(name)) {
                 Bson filter = extractFirstBson(args);
                 Object result = invokeDelegate(delegate, method, args);
@@ -232,15 +296,46 @@ final class SmartMongoProxyHandlers {
                 return result;
             }
             if ("distinct".equals(name)) {
+                int base = session != null ? 1 : 0;
+                String fieldName = extractStringArg(args, base);
                 Bson filter = extractFirstBson(args);
                 Object result = invokeDelegate(delegate, method, args);
                 if (result instanceof DistinctIterable<?> di) {
-                    return wrapDistinctIterable(di, dbName, collName, filter, session, codecs, engine, analyzer);
+                    return wrapDistinctIterable(di, dbName, collName, fieldName, filter, session, codecs, engine, analyzer);
                 }
                 return result;
             }
+            if ("watch".equals(name)) {
+                List<? extends Bson> pipeline = extractBsonList(args);
+                MongoOperationInfo op = analyzer.analyzeWatchOp(dbName, collName, pipeline, codecs);
+                engine.evaluate(op, session);
+                return invokeDelegate(delegate, method, args);
+            }
             if ("mapReduce".equals(name)) {
                 MongoOperationInfo op = analyzer.analyzeSimpleOp(MongoOperationKind.MAP_REDUCE, dbName, collName);
+                engine.evaluate(op, session);
+                return invokeDelegate(delegate, method, args);
+            }
+
+            // DDL / Rename / Index mutations
+            if ("renameCollection".equals(name)) {
+                MongoNamespace targetNs = extractOfType(args, MongoNamespace.class);
+                Set<String> targets = new LinkedHashSet<>();
+                if (!collName.isEmpty()) {
+                    targets.add(collName);
+                }
+                if (targetNs != null && targetNs.getCollectionName() != null) {
+                    targets.add(targetNs.getCollectionName());
+                }
+                MongoOperationInfo op = analyzer.analyzeDdlOp(
+                        dbName, collName, targets, targets, true, null, codecs);
+                engine.evaluate(op, session);
+                return invokeDelegate(delegate, method, args);
+            }
+            if (COLLECTION_INDEX_DDL_METHODS.contains(name)) {
+                boolean destructive = "dropIndexes".equals(name);
+                MongoOperationInfo op = analyzer.analyzeDdlOp(
+                        dbName, collName, Set.of(), Set.of(), destructive, null, codecs);
                 engine.evaluate(op, session);
                 return invokeDelegate(delegate, method, args);
             }
@@ -434,11 +529,55 @@ final class SmartMongoProxyHandlers {
                             rep.getReplacement(), upsert, hasCollation, codecs);
                     engine.evaluate(op, session);
                 } else {
-                    // Fail closed on unknown WriteModel subtypes.
                     MongoOperationInfo op = analyzer.analyzeSimpleOp(MongoOperationKind.BULK_WRITE, dbName, collName);
                     engine.evaluate(op, session);
                 }
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Mapped MongoIterable Wrapper (prevents map() + mutate() bypass)
+    // -------------------------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    private static <U> MongoIterable<U> wrapMappedIterable(MongoIterable<U> delegate, Runnable beforeTerminal) {
+        return (MongoIterable<U>) Proxy.newProxyInstance(
+                MongoIterable.class.getClassLoader(),
+                new Class<?>[] {MongoIterable.class, DbOptzMongoProxy.class},
+                new MappedIterableHandler<>(delegate, beforeTerminal));
+    }
+
+    private static final class MappedIterableHandler<U> implements InvocationHandler, InternalDelegateHolder {
+        private final MongoIterable<U> delegate;
+        private final Runnable beforeTerminal;
+
+        MappedIterableHandler(MongoIterable<U> delegate, Runnable beforeTerminal) {
+            this.delegate = delegate;
+            this.beforeTerminal = beforeTerminal;
+        }
+
+        @Override
+        public Object internalDelegate() {
+            return delegate;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getDeclaringClass() == Object.class) {
+                return invokeObjectMethod(proxy, delegate, method, args);
+            }
+            String name = method.getName();
+            if ("map".equals(name)) {
+                Object mapped = invokeDelegate(delegate, method, args);
+                return mapped instanceof MongoIterable<?> next
+                        ? wrapMappedIterable(next, beforeTerminal) : mapped;
+            }
+            if (TERMINAL_ITERABLE_METHODS.contains(name)) {
+                beforeTerminal.run();
+            }
+            Object result = invokeDelegate(delegate, method, args);
+            return result == delegate ? proxy : result;
         }
     }
 
@@ -463,7 +602,7 @@ final class SmartMongoProxyHandlers {
                 new FindIterableHandler<>(delegate, rawDatabase, dbName, collName, initialFilter, session, codecs, engine, analyzer));
     }
 
-    private static final class FindIterableHandler<T> implements InvocationHandler {
+    private static final class FindIterableHandler<T> implements InvocationHandler, InternalDelegateHolder {
 
         private final FindIterable<T> delegate;
         private final MongoDatabase rawDatabase;
@@ -480,7 +619,6 @@ final class SmartMongoProxyHandlers {
         private Integer limit;
         private Integer skip;
         private boolean hasCollation;
-        private boolean evaluated;
 
         FindIterableHandler(
                 FindIterable<T> delegate,
@@ -504,61 +642,82 @@ final class SmartMongoProxyHandlers {
         }
 
         @Override
+        public Object internalDelegate() {
+            return delegate;
+        }
+
+        @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getDeclaringClass() == Object.class) {
+                return invokeObjectMethod(proxy, delegate, method, args);
+            }
             String name = method.getName();
-            if ("dbOptzUnwrap".equals(name) && method.getParameterCount() == 0) {
-                return delegate;
-            }
-            Object[] holder = new Object[1];
-            if (handleObjectMethod(proxy, delegate, method, args, holder)) {
-                return holder[0];
+
+            // Capture fluent builder mutations (including explicit null resets!).
+            if (args != null && args.length == 1) {
+                if ("filter".equals(name)) {
+                    this.filter = (Bson) args[0];
+                } else if ("projection".equals(name)) {
+                    this.projection = (Bson) args[0];
+                } else if ("sort".equals(name)) {
+                    this.sort = (Bson) args[0];
+                } else if ("limit".equals(name) && args[0] instanceof Integer i) {
+                    this.limit = i;
+                } else if ("skip".equals(name) && args[0] instanceof Integer i) {
+                    this.skip = i;
+                } else if ("collation".equals(name)) {
+                    this.hasCollation = args[0] != null;
+                }
             }
 
-            // Capture fluent builder mutations
-            if ("filter".equals(name) && args != null && args.length == 1 && args[0] instanceof Bson b) {
-                this.filter = b;
-            } else if ("projection".equals(name) && args != null && args.length == 1 && args[0] instanceof Bson b) {
-                this.projection = b;
-            } else if ("sort".equals(name) && args != null && args.length == 1 && args[0] instanceof Bson b) {
-                this.sort = b;
-            } else if ("limit".equals(name) && args != null && args.length == 1 && args[0] instanceof Integer i) {
-                this.limit = i;
-            } else if ("skip".equals(name) && args != null && args.length == 1 && args[0] instanceof Integer i) {
-                this.skip = i;
-            } else if ("collation".equals(name) && args != null && args.length == 1 && args[0] != null) {
-                this.hasCollation = true;
+            if ("map".equals(name)) {
+                Object mapped = invokeDelegate(delegate, method, args);
+                return mapped instanceof MongoIterable<?> mi
+                        ? wrapMappedIterable(mi, () -> evaluateCurrent(false, true)) : mapped;
             }
 
-            if (TERMINAL_ITERABLE_METHODS.contains(name) && !evaluated) {
-                evaluated = true;
-                MongoOperationInfo op = analyzer.analyzeFilterOp(
-                        MongoOperationKind.FIND, dbName, collName,
-                        filter, projection, limit, skip, hasCollation, codecs);
-                engine.evaluate(op, session);
-                maybeSubmitFindExplain(op);
+            if ("explain".equals(name)) {
+                ExplainVerbosity verbosity = extractOfType(args, ExplainVerbosity.class);
+                boolean executionExplain = verbosity == null || verbosity != ExplainVerbosity.QUERY_PLANNER;
+                evaluateCurrent(executionExplain, false);
+                return invokeDelegate(delegate, method, args);
+            }
+
+            if (TERMINAL_ITERABLE_METHODS.contains(name)) {
+                evaluateCurrent(false, true);
             }
 
             Object result = invokeDelegate(delegate, method, args);
             return result == delegate ? proxy : result;
         }
 
+        private void evaluateCurrent(boolean executionExplain, boolean submitAsyncExplain) {
+            MongoOperationInfo op = analyzer.analyzeFilterOp(
+                    MongoOperationKind.FIND, dbName, collName,
+                    filter, projection, limit, skip, hasCollation, executionExplain, codecs);
+            engine.evaluate(op, session);
+            if (submitAsyncExplain) {
+                maybeSubmitFindExplain(op);
+            }
+        }
+
         private void maybeSubmitFindExplain(MongoOperationInfo op) {
             MongoAsyncExplainAnalyzer explain = engine.explainAnalyzer();
-            if (explain == null || rawDatabase == null || session != null || collName.isEmpty()) {
+            if (explain == null || !explain.isEnabled() || rawDatabase == null || session != null || collName.isEmpty()) {
                 return;
             }
-            try {
+            Bson capturedFilter = this.filter;
+            Bson capturedSort = this.sort;
+            explain.submitIfEligible(rawDatabase, collName, () -> {
                 BsonDocument cmd = new BsonDocument("find", new BsonString(collName));
-                if (filter != null) {
-                    cmd.append("filter", filter.toBsonDocument(BsonDocument.class, codecs));
+                if (capturedFilter != null) {
+                    cmd.append("filter", capturedFilter.toBsonDocument(BsonDocument.class, codecs));
                 }
-                if (sort != null) {
-                    cmd.append("sort", sort.toBsonDocument(BsonDocument.class, codecs));
+                if (capturedSort != null) {
+                    cmd.append("sort", capturedSort.toBsonDocument(BsonDocument.class, codecs));
                 }
-                explain.submitIfEligible(rawDatabase, collName, cmd, op.shapeFingerprint());
-            } catch (RuntimeException ignored) {
-                // Async explain is strictly fail-open.
-            }
+                return cmd;
+            }, op.shapeFingerprint());
         }
     }
 
@@ -583,7 +742,7 @@ final class SmartMongoProxyHandlers {
                 new AggregateIterableHandler<>(delegate, rawDatabase, dbName, collName, pipeline, session, codecs, engine, analyzer));
     }
 
-    private static final class AggregateIterableHandler<T> implements InvocationHandler {
+    private static final class AggregateIterableHandler<T> implements InvocationHandler, InternalDelegateHolder {
 
         private final AggregateIterable<T> delegate;
         private final MongoDatabase rawDatabase;
@@ -596,7 +755,6 @@ final class SmartMongoProxyHandlers {
         private final BsonAnalyzer analyzer;
 
         private boolean hasCollation;
-        private boolean evaluated;
 
         AggregateIterableHandler(
                 AggregateIterable<T> delegate,
@@ -620,48 +778,63 @@ final class SmartMongoProxyHandlers {
         }
 
         @Override
+        public Object internalDelegate() {
+            return delegate;
+        }
+
+        @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getDeclaringClass() == Object.class) {
+                return invokeObjectMethod(proxy, delegate, method, args);
+            }
             String name = method.getName();
-            if ("dbOptzUnwrap".equals(name) && method.getParameterCount() == 0) {
-                return delegate;
+            if ("collation".equals(name) && args != null && args.length == 1) {
+                this.hasCollation = args[0] != null;
             }
-            Object[] holder = new Object[1];
-            if (handleObjectMethod(proxy, delegate, method, args, holder)) {
-                return holder[0];
+            if ("map".equals(name)) {
+                Object mapped = invokeDelegate(delegate, method, args);
+                return mapped instanceof MongoIterable<?> mi
+                        ? wrapMappedIterable(mi, () -> evaluateCurrent(false, true)) : mapped;
             }
-            if ("collation".equals(name) && args != null && args.length == 1 && args[0] != null) {
-                this.hasCollation = true;
+            if ("explain".equals(name)) {
+                ExplainVerbosity verbosity = extractOfType(args, ExplainVerbosity.class);
+                boolean executionExplain = verbosity == null || verbosity != ExplainVerbosity.QUERY_PLANNER;
+                evaluateCurrent(executionExplain, false);
+                return invokeDelegate(delegate, method, args);
             }
-            if (TERMINAL_ITERABLE_METHODS.contains(name) && !evaluated) {
-                evaluated = true;
-                MongoOperationInfo op = analyzer.analyzeAggregateOp(dbName, collName, pipeline, hasCollation, codecs);
-                engine.evaluate(op, session);
-                maybeSubmitAggregateExplain(op);
+            if (TERMINAL_ITERABLE_METHODS.contains(name)) {
+                evaluateCurrent(false, true);
             }
             Object result = invokeDelegate(delegate, method, args);
             return result == delegate ? proxy : result;
         }
 
+        private void evaluateCurrent(boolean executionExplain, boolean submitAsyncExplain) {
+            MongoOperationInfo op = analyzer.analyzeAggregateOp(
+                    dbName, collName, pipeline, hasCollation, executionExplain, codecs);
+            engine.evaluate(op, session);
+            if (submitAsyncExplain) {
+                maybeSubmitAggregateExplain(op);
+            }
+        }
+
         private void maybeSubmitAggregateExplain(MongoOperationInfo op) {
             MongoAsyncExplainAnalyzer explain = engine.explainAnalyzer();
-            if (explain == null || rawDatabase == null || session != null
+            if (explain == null || !explain.isEnabled() || rawDatabase == null || session != null
                     || collName.isEmpty() || op.hasWritePipelineStage() || pipeline == null) {
                 return;
             }
-            try {
+            explain.submitIfEligible(rawDatabase, collName, () -> {
                 BsonArray arr = new BsonArray();
                 for (Bson stage : pipeline) {
                     if (stage != null) {
                         arr.add(stage.toBsonDocument(BsonDocument.class, codecs));
                     }
                 }
-                BsonDocument cmd = new BsonDocument("aggregate", new BsonString(collName))
+                return new BsonDocument("aggregate", new BsonString(collName))
                         .append("pipeline", arr)
                         .append("cursor", new BsonDocument());
-                explain.submitIfEligible(rawDatabase, collName, cmd, op.shapeFingerprint());
-            } catch (RuntimeException ignored) {
-                // Async explain is strictly fail-open.
-            }
+            }, op.shapeFingerprint());
         }
     }
 
@@ -674,6 +847,7 @@ final class SmartMongoProxyHandlers {
             DistinctIterable<T> delegate,
             String dbName,
             String collName,
+            String fieldName,
             Bson initialFilter,
             ClientSession session,
             CodecRegistry codecs,
@@ -682,14 +856,15 @@ final class SmartMongoProxyHandlers {
         return (DistinctIterable<T>) Proxy.newProxyInstance(
                 DistinctIterable.class.getClassLoader(),
                 new Class<?>[] {DistinctIterable.class, DbOptzMongoProxy.class},
-                new DistinctIterableHandler<>(delegate, dbName, collName, initialFilter, session, codecs, engine, analyzer));
+                new DistinctIterableHandler<>(delegate, dbName, collName, fieldName, initialFilter, session, codecs, engine, analyzer));
     }
 
-    private static final class DistinctIterableHandler<T> implements InvocationHandler {
+    private static final class DistinctIterableHandler<T> implements InvocationHandler, InternalDelegateHolder {
 
         private final DistinctIterable<T> delegate;
         private final String dbName;
         private final String collName;
+        private final String fieldName;
         private final ClientSession session;
         private final CodecRegistry codecs;
         private final MongoRuleEngine engine;
@@ -697,12 +872,12 @@ final class SmartMongoProxyHandlers {
 
         private Bson filter;
         private boolean hasCollation;
-        private boolean evaluated;
 
         DistinctIterableHandler(
                 DistinctIterable<T> delegate,
                 String dbName,
                 String collName,
+                String fieldName,
                 Bson initialFilter,
                 ClientSession session,
                 CodecRegistry codecs,
@@ -711,6 +886,7 @@ final class SmartMongoProxyHandlers {
             this.delegate = delegate;
             this.dbName = dbName;
             this.collName = collName;
+            this.fieldName = fieldName;
             this.filter = initialFilter;
             this.session = session;
             this.codecs = codecs;
@@ -719,28 +895,39 @@ final class SmartMongoProxyHandlers {
         }
 
         @Override
+        public Object internalDelegate() {
+            return delegate;
+        }
+
+        @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getDeclaringClass() == Object.class) {
+                return invokeObjectMethod(proxy, delegate, method, args);
+            }
             String name = method.getName();
-            if ("dbOptzUnwrap".equals(name) && method.getParameterCount() == 0) {
-                return delegate;
+            if (args != null && args.length == 1) {
+                if ("filter".equals(name)) {
+                    this.filter = (Bson) args[0];
+                } else if ("collation".equals(name)) {
+                    this.hasCollation = args[0] != null;
+                }
             }
-            Object[] holder = new Object[1];
-            if (handleObjectMethod(proxy, delegate, method, args, holder)) {
-                return holder[0];
+            if ("map".equals(name)) {
+                Object mapped = invokeDelegate(delegate, method, args);
+                return mapped instanceof MongoIterable<?> mi
+                        ? wrapMappedIterable(mi, this::evaluateCurrent) : mapped;
             }
-            if ("filter".equals(name) && args != null && args.length == 1 && args[0] instanceof Bson b) {
-                this.filter = b;
-            } else if ("collation".equals(name) && args != null && args.length == 1 && args[0] != null) {
-                this.hasCollation = true;
-            }
-            if (TERMINAL_ITERABLE_METHODS.contains(name) && !evaluated) {
-                evaluated = true;
-                MongoOperationInfo op = analyzer.analyzeFilterOp(
-                        MongoOperationKind.DISTINCT, dbName, collName, filter, null, null, null, hasCollation, codecs);
-                engine.evaluate(op, session);
+            if (TERMINAL_ITERABLE_METHODS.contains(name)) {
+                evaluateCurrent();
             }
             Object result = invokeDelegate(delegate, method, args);
             return result == delegate ? proxy : result;
+        }
+
+        private void evaluateCurrent() {
+            MongoOperationInfo op = analyzer.analyzeDistinctOp(
+                    dbName, collName, fieldName, filter, hasCollation, codecs);
+            engine.evaluate(op, session);
         }
     }
 
@@ -753,6 +940,13 @@ final class SmartMongoProxyHandlers {
             return cs;
         }
         return null;
+    }
+
+    private static String extractStringArg(Object[] args, int index) {
+        if (args != null && args.length > index && args[index] instanceof String s) {
+            return s;
+        }
+        return "";
     }
 
     private static Bson extractFirstBson(Object[] args) {

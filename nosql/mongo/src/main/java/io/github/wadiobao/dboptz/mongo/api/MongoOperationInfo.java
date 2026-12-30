@@ -31,17 +31,21 @@ public record MongoOperationInfo(
         int pipelineStageCount,
         int lookupStageCount,
         boolean hasWritePipelineStage,
+        boolean hasOutStage,
         boolean hasAdminPipelineStage,
         boolean hasDocumentsStage,
         Set<String> referencedCollections,
         Set<String> unscopedReferencedCollections,
+        Set<String> writeTargetCollections,
         MongoTenantMatchState tenantFilterState,
         MongoTenantMatchState tenantInsertState,
         boolean tenantFieldTampered,
         boolean upsert,
         boolean hasExplicitProjection,
+        boolean isInclusionProjection,
         Set<String> projectedFields,
         Set<String> excludedFields,
+        Set<String> referencedFields,
         String rawCommandName,
         boolean rawCommandWrite,
         boolean rawCommandInfraSafe,
@@ -56,10 +60,12 @@ public record MongoOperationInfo(
         referencedCollections = referencedCollections == null ? Set.of() : Set.copyOf(referencedCollections);
         unscopedReferencedCollections = unscopedReferencedCollections == null
                 ? Set.of() : Set.copyOf(unscopedReferencedCollections);
+        writeTargetCollections = writeTargetCollections == null ? Set.of() : Set.copyOf(writeTargetCollections);
         tenantFilterState = tenantFilterState == null ? MongoTenantMatchState.NONE : tenantFilterState;
         tenantInsertState = tenantInsertState == null ? MongoTenantMatchState.NONE : tenantInsertState;
         projectedFields = projectedFields == null ? Set.of() : Set.copyOf(projectedFields);
         excludedFields = excludedFields == null ? Set.of() : Set.copyOf(excludedFields);
+        referencedFields = referencedFields == null ? Set.of() : Set.copyOf(referencedFields);
     }
 
     /** Returns {@code true} when BSON analysis completed within complexity limits. */

@@ -1,6 +1,7 @@
 package io.github.wadiobao.dboptz.mongo.proxy;
 
 import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCluster;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import io.github.wadiobao.dboptz.mongo.engine.MongoRuleEngine;
@@ -23,7 +24,7 @@ public final class SmartMongoClientProxy {
     private SmartMongoClientProxy() {
     }
 
-    /** Wraps {@code delegate} so every database and collection acquired from it is guarded. */
+    /** Wraps {@code delegate} so every database, cluster variant, and collection acquired from it is guarded. */
     public static MongoClient wrap(MongoClient delegate, MongoRuleEngine engine) {
         Objects.requireNonNull(delegate, "delegate");
         Objects.requireNonNull(engine, "engine");
@@ -36,7 +37,22 @@ public final class SmartMongoClientProxy {
                 new SmartMongoProxyHandlers.MongoClientHandler(delegate, engine));
     }
 
-    /** Wraps {@code delegate} so every collection, {@code runCommand}, and {@code drop} is guarded. */
+    static MongoCluster wrapCluster(MongoCluster delegate, MongoRuleEngine engine) {
+        Objects.requireNonNull(delegate, "delegate");
+        Objects.requireNonNull(engine, "engine");
+        if (delegate instanceof DbOptzMongoProxy) {
+            return delegate;
+        }
+        if (delegate instanceof MongoClient client) {
+            return wrap(client, engine);
+        }
+        return (MongoCluster) Proxy.newProxyInstance(
+                MongoCluster.class.getClassLoader(),
+                new Class<?>[] {MongoCluster.class, DbOptzMongoProxy.class},
+                new SmartMongoProxyHandlers.MongoClientHandler(delegate, engine));
+    }
+
+    /** Wraps {@code delegate} so every collection, {@code runCommand}, {@code watch}, and DDL is guarded. */
     public static MongoDatabase wrap(MongoDatabase delegate, MongoRuleEngine engine) {
         Objects.requireNonNull(delegate, "delegate");
         Objects.requireNonNull(engine, "engine");
