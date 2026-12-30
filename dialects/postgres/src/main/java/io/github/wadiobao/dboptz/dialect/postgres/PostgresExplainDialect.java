@@ -85,6 +85,9 @@ public final class PostgresExplainDialect implements ExplainDialect {
      * ({@code $1}, {@code $2}, ...) for {@code GENERIC_PLAN}.
      */
     public static PlaceholderRewrite rewriteJdbcPlaceholders(String sql) {
+        if (sql.indexOf('?') < 0) {
+            return new PlaceholderRewrite(sql, 0);
+        }
         StringBuilder out = new StringBuilder(sql.length() + 16);
         int count = 0;
         boolean inSingleQuote = false;

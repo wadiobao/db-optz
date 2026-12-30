@@ -37,6 +37,9 @@ import java.util.Set;
  * @param hasDynamicOrUnboundedOffset {@code true} if any {@code OFFSET} uses a non-literal
  *                                    expression (arithmetic, parenthesised, cast, named parameter,
  *                                    or subquery) whose numeric value cannot be verified statically
+ * @param invokedFunctionsOverflow    {@code true} if the statement invoked more distinct functions
+ *                                    than the bounded {@code invokedFunctions} cap (fail-closed
+ *                                    signal for AI sandboxes)
  * @since 0.4.0
  */
 public record QueryComplexity(
@@ -55,7 +58,8 @@ public record QueryComplexity(
         boolean hasAmplifyingFunction,
         int setOperationCount,
         Set<String> invokedFunctions,
-        boolean hasDynamicOrUnboundedOffset) {
+        boolean hasDynamicOrUnboundedOffset,
+        boolean invokedFunctionsOverflow) {
 
     public QueryComplexity {
         invokedFunctions = invokedFunctions == null || invokedFunctions.isEmpty()
@@ -64,7 +68,32 @@ public record QueryComplexity(
 
     /** Neutral complexity summary for non-SELECT or empty statements. */
     public static final QueryComplexity EMPTY = new QueryComplexity(
-            null, false, null, false, false, 0, false, 0, 0, false, false, false, false, 0, Set.of(), false);
+            null, false, null, false, false, 0, false, 0, 0, false, false, false, false, 0, Set.of(), false, false);
+
+    /** Backward-compatible 16-arg constructor (v0.5.0). */
+    public QueryComplexity(
+            Long maxLimit,
+            boolean hasParameterizedLimit,
+            Long outerLimit,
+            boolean outerHasParameterizedLimit,
+            boolean hasUnboundedOrDynamicLimit,
+            int joinCount,
+            boolean hasCartesianJoin,
+            int maxSubqueryDepth,
+            int cteCount,
+            boolean hasRecursiveCte,
+            boolean hasRowLock,
+            boolean hasNowaitOrSkipLocked,
+            boolean hasAmplifyingFunction,
+            int setOperationCount,
+            Set<String> invokedFunctions,
+            boolean hasDynamicOrUnboundedOffset) {
+        this(maxLimit, hasParameterizedLimit, outerLimit, outerHasParameterizedLimit,
+                hasUnboundedOrDynamicLimit, joinCount, hasCartesianJoin, maxSubqueryDepth,
+                cteCount, hasRecursiveCte, hasRowLock, hasNowaitOrSkipLocked,
+                hasAmplifyingFunction, setOperationCount, invokedFunctions,
+                hasDynamicOrUnboundedOffset, false);
+    }
 
     /** Backward-compatible 15-arg constructor (v0.5.0). */
     public QueryComplexity(
@@ -86,7 +115,7 @@ public record QueryComplexity(
         this(maxLimit, hasParameterizedLimit, outerLimit, outerHasParameterizedLimit,
                 hasUnboundedOrDynamicLimit, joinCount, hasCartesianJoin, maxSubqueryDepth,
                 cteCount, hasRecursiveCte, hasRowLock, hasNowaitOrSkipLocked,
-                hasAmplifyingFunction, setOperationCount, invokedFunctions, false);
+                hasAmplifyingFunction, setOperationCount, invokedFunctions, false, false);
     }
 
     /** Backward-compatible 13-arg constructor (v0.4.0). */
@@ -107,7 +136,7 @@ public record QueryComplexity(
         this(maxLimit, hasParameterizedLimit, outerLimit, outerHasParameterizedLimit,
                 hasUnboundedOrDynamicLimit, joinCount, hasCartesianJoin, maxSubqueryDepth,
                 cteCount, hasRecursiveCte, hasRowLock, hasNowaitOrSkipLocked,
-                hasAmplifyingFunction, 0, Set.of(), false);
+                hasAmplifyingFunction, 0, Set.of(), false, false);
     }
 
     /** Backward-compatible 9-arg constructor. */
@@ -123,7 +152,7 @@ public record QueryComplexity(
             boolean hasNowaitOrSkipLocked) {
         this(maxLimit, hasParameterizedLimit, maxLimit, hasParameterizedLimit, false,
                 joinCount, hasCartesianJoin, maxSubqueryDepth, cteCount, hasRecursiveCte,
-                hasRowLock, hasNowaitOrSkipLocked, false, 0, Set.of(), false);
+                hasRowLock, hasNowaitOrSkipLocked, false, 0, Set.of(), false, false);
     }
 
     /** Returns {@code true} if every field matches {@link #EMPTY}. */
@@ -143,6 +172,7 @@ public record QueryComplexity(
                 && !hasAmplifyingFunction
                 && setOperationCount == 0
                 && invokedFunctions.isEmpty()
-                && !hasDynamicOrUnboundedOffset;
+                && !hasDynamicOrUnboundedOffset
+                && !invokedFunctionsOverflow;
     }
 }

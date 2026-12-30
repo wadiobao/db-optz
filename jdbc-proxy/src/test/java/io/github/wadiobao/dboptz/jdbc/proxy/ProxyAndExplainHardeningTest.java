@@ -253,8 +253,8 @@ class ProxyAndExplainHardeningTest {
             }
             ps.executeBatch();
         }
-        // Exactly 1 parse per addBatch() (from engine.evaluate), zero duplicate engine.parse(sql) calls!
-        assertThat(parseCalls.get()).isEqualTo(5);
+        // Perf P2 #5: param-insensitive INSERT batch evaluates only once on row 1, skipping rows 2..5!
+        assertThat(parseCalls.get()).isEqualTo(1);
 
         // 3. txConfig enabled -> regular execute() ALSO parses exactly once by reusing Outcome.statementInfo()
         parseCalls.set(0);
@@ -309,6 +309,50 @@ class ProxyAndExplainHardeningTest {
     void nestedCommentsDoNotBypassSelectPrefixDetection() {
         String nested = "/* /* inner */ */ (SELECT id FROM users)";
         assertThat(ConnectionTransactionTracker.leadingKeywordPrefix(nested)).startsWith("SELECT");
+
+        // Sec P2 #21: interleaved whitespace & comments cannot bypass START TRANSACTION or ROLLBACK TO SAVEPOINT
+        assertThat(ConnectionTransactionTracker.leadingKeywordPrefix("START   TRANSACTION"))
+                .startsWith("START TRANSACTION");
+        assertThat(ConnectionTransactionTracker.leadingKeywordPrefix("ROLLBACK /* keep */ TO SAVEPOINT sp1"))
+                .startsWith("ROLLBACK TO SAVEPOINT");
+        assertThat(ConnectionTransactionTracker.leadingKeywordPrefix("ROLLBACK -- c\n WORK /* c */ TO SAVEPOINT sp2"))
+                .startsWith("ROLLBACK WORK TO SAVEPOINT");
+    }
+
+    @Test
+    void enforcedLongTransactionEmitsErrorSeverityToDefaultSiemAuditListener() {
+        List<String> siemLines = new ArrayList<>();
+        io.github.wadiobao.dboptz.kernel.audit.AuditLogListener audit =
+                new io.github.wadiobao.dboptz.kernel.audit.AuditLogListener(
+                        io.github.wadiobao.dboptz.kernel.api.Severity.ERROR, siemLines::add);
+        io.github.wadiobao.dboptz.kernel.engine.FindingPublisher pub =
+                new io.github.wadiobao.dboptz.kernel.engine.FindingPublisher(
+                        io.github.wadiobao.dboptz.kernel.api.Severity.WARN, Duration.ZERO, List.of(audit));
+        RuleEngine eng = new RuleEngine(
+                CachingSqlParser.create(ParserConfig.defaults()),
+                new RuleRegistry(List.of()),
+                new ModeResolver(Mode.ENFORCE, Map.of("GUARD_LONG_TRANSACTION", Mode.ENFORCE)),
+                Clock.systemUTC(),
+                false);
+        TransactionMonitorConfig txCfg = new TransactionMonitorConfig(true, 100, Duration.ofMinutes(5), 2);
+        ConnectionTransactionTracker tracker = new ConnectionTransactionTracker(
+                txCfg, eng, pub, Clock.systemUTC(), true);
+
+        try {
+            tracker.onBeforeExecute("START  TRANSACTION", "tx1", false);
+            tracker.onBeforeExecute("SELECT 1", "s1", false);
+            tracker.onBeforeExecute("ROLLBACK /* keep */ TO SAVEPOINT sp1", "s2", false);
+            // Transaction must still be active (count = 3 > max 2) -> ENFORCE blocks & emits ERROR to SIEM!
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                    () -> tracker.onBeforeExecute("SELECT 2", "s3", false))
+                    .isInstanceOf(io.github.wadiobao.dboptz.sql.api.SqlGuardViolationException.class);
+        } catch (java.sql.SQLException e) {
+            throw new AssertionError(e);
+        }
+        assertThat(siemLines).hasSize(1);
+        assertThat(siemLines.get(0))
+                .contains("\"ruleId\":\"GUARD_LONG_TRANSACTION\"")
+                .contains("\"severity\":\"ERROR\"");
     }
 
     @Test

@@ -296,5 +296,33 @@ class AiSandboxPackSecurityTest {
                 .isFalse();
         assertThat(partialSchemaEng.evaluate("SELECT id FROM safe_metrics LIMIT 10 OFFSET (SELECT 50000)").allowed())
                 .isFalse();
+
+        // Security P2 #23: Regex ReDoS operators, NATURAL JOIN, expanded amplifying functions, & 64-fn overflow
+        RuleEngine aiAndBudget = engine(AiSandboxGuardRule.defaults(), ComplexityBudgetRule.defaults());
+        assertThat(aiAndBudget.evaluate("SELECT id FROM vw_sales WHERE name ~ '(a+)+$' LIMIT 10").allowed()).isFalse();
+        assertThat(aiAndBudget.evaluate("SELECT id FROM vw_sales WHERE name ~* 'foo' LIMIT 10").allowed()).isFalse();
+        assertThat(aiAndBudget.evaluate("SELECT id FROM vw_sales WHERE name SIMILAR TO '%(a|b)+%' LIMIT 10").allowed())
+                .isFalse();
+        assertThat(aiAndBudget.evaluate("SELECT substring(name FROM '(a+)+') FROM vw_sales LIMIT 10").allowed())
+                .isFalse();
+        assertThat(aiAndBudget.evaluate("SELECT substring(name, 1, 5) FROM vw_sales LIMIT 10").allowed()).isTrue();
+        assertThat(aiAndBudget.evaluate("SELECT a.id FROM t1 a NATURAL JOIN t2 b LIMIT 10").allowed()).isFalse();
+        assertThat(aiAndBudget.evaluate("SELECT jsonb_array_elements_text(payload) FROM vw_sales LIMIT 10").allowed())
+                .isFalse();
+        assertThat(aiAndBudget.evaluate("SELECT regexp_replace(name, 'a', 'b') FROM vw_sales LIMIT 10").allowed())
+                .isFalse();
+        assertThat(aiAndBudget.evaluate("SELECT array_fill(1, ARRAY[100000]) LIMIT 10").allowed()).isFalse();
+        assertThat(aiAndBudget.evaluate("SELECT string_to_table('a,b', ',') LIMIT 10").allowed()).isFalse();
+
+        // 65+ distinct functions trigger invokedFunctionsOverflow -> fail-closed in AI sandbox
+        StringBuilder manyFns = new StringBuilder("SELECT ");
+        for (int i = 0; i < 66; i++) {
+            if (i > 0) {
+                manyFns.append(", ");
+            }
+            manyFns.append("f").append(i).append("(1)");
+        }
+        manyFns.append(" FROM vw_sales LIMIT 10");
+        assertThat(aiAndBudget.evaluate(manyFns.toString()).allowed()).isFalse();
     }
 }

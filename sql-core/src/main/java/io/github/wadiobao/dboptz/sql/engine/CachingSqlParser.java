@@ -25,8 +25,18 @@ import java.util.ServiceLoader;
  */
 public final class CachingSqlParser implements SqlStatementParser {
 
-    /** Fixed per-entry object overhead (bytes) included when cacheMaxWeight >= 4096. */
-    private static final int ENTRY_OVERHEAD_WEIGHT = 512;
+    /**
+     * Fixed per-entry object overhead (bytes) included when cacheMaxWeight >= 4096, accounting
+     * for {@link SqlStatementInfo} AST summary collections alongside the raw SQL key.
+     */
+    private static final int ENTRY_OVERHEAD_WEIGHT = 2_048;
+
+    private static final class DefaultBackendHolder {
+        static final SqlParserBackend INSTANCE = ServiceLoader.load(SqlParserBackend.class).stream()
+                .map(ServiceLoader.Provider::get)
+                .max(Comparator.comparingInt(SqlParserBackend::priority))
+                .orElse(JSqlParserBackend.INSTANCE);
+    }
 
     private final ParserConfig config;
     private final SqlParserBackend backend;
@@ -86,10 +96,19 @@ public final class CachingSqlParser implements SqlStatementParser {
      * @return selected {@link SqlParserBackend}; never {@code null}
      */
     public static SqlParserBackend discoverDefaultBackend() {
-        return ServiceLoader.load(SqlParserBackend.class).stream()
-                .map(ServiceLoader.Provider::get)
-                .max(Comparator.comparingInt(SqlParserBackend::priority))
-                .orElse(JSqlParserBackend.INSTANCE);
+        return DefaultBackendHolder.INSTANCE;
+    }
+
+    /**
+     * Zero-hash fast-path lookup returning the cached SHA-256 fingerprint when {@code sql} is
+     * already present in the summary cache, or {@code null} on cache miss.
+     */
+    String cachedFingerprintIfPresent(String sql) {
+        if (sql == null || sql.isBlank() || sql.length() > config.maxSqlLength()) {
+            return null;
+        }
+        SqlStatementInfo cached = cache.getIfPresent(sql);
+        return cached != null ? cached.fingerprint() : null;
     }
 
     /**

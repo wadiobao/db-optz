@@ -265,10 +265,20 @@ class SaasPackSecurityTest {
         assertThat(unknownInsert.allowed()).isFalse();
         assertThat(unknownInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
 
-        // L-1: INSERT binding literal NULL to tenant column is blocked
+        // L-1 + Sec P2 #24: INSERT binding NULL, COALESCE(NULL, NULL), or DEFAULT to tenant column is blocked
         Outcome nullTenantInsert = eng.evaluate("INSERT INTO documents (id, org_id) VALUES (1, NULL)");
         assertThat(nullTenantInsert.allowed()).isFalse();
         assertThat(nullTenantInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
+
+        Outcome coalesceNullInsert = eng.evaluate(
+                "INSERT INTO documents (id, org_id) VALUES (1, COALESCE(NULL, NULL))");
+        assertThat(coalesceNullInsert.allowed()).isFalse();
+        assertThat(coalesceNullInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
+
+        Outcome defaultTenantInsert = eng.evaluate(
+                "INSERT INTO documents (id, org_id) VALUES (1, DEFAULT)");
+        assertThat(defaultTenantInsert.allowed()).isFalse();
+        assertThat(defaultTenantInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
     }
 
     @Test

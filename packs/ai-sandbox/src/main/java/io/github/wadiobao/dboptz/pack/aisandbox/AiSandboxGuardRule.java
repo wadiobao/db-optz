@@ -349,7 +349,7 @@ public final class AiSandboxGuardRule implements SqlRule {
     }
 
     private static boolean hasAmplifyingFunction(QueryComplexity complexity, SqlDialect dialect) {
-        if (complexity.hasAmplifyingFunction()) {
+        if (complexity.hasAmplifyingFunction() || complexity.invokedFunctionsOverflow()) {
             return true;
         }
         Set<String> dialectAmplifying = dialect.amplifyingFunctions();

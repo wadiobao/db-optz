@@ -77,21 +77,27 @@ public final class FindingPublisher {
     }
 
     private void log(Finding f) {
+        String engine = sanitize(f.engine());
+        String ruleId = sanitize(f.ruleId());
+        String fingerprint = sanitize(f.fingerprint());
         String message = sanitize(f.message());
         String suggestion = f.suggestion() == null ? "-" : sanitize(f.suggestion());
         String format = "engine={} rule={} severity={} mode={} stmt={} message={} suggestion={}";
         switch (f.severity()) {
-            case ERROR -> LOG.error(format, f.engine(), f.ruleId(), f.severity(), f.mode(), f.fingerprint(), message, suggestion);
-            case WARN -> LOG.warn(format, f.engine(), f.ruleId(), f.severity(), f.mode(), f.fingerprint(), message, suggestion);
-            case INFO -> LOG.info(format, f.engine(), f.ruleId(), f.severity(), f.mode(), f.fingerprint(), message, suggestion);
+            case ERROR -> LOG.error(format, engine, ruleId, f.severity(), f.mode(), fingerprint, message, suggestion);
+            case WARN -> LOG.warn(format, engine, ruleId, f.severity(), f.mode(), fingerprint, message, suggestion);
+            case INFO -> LOG.info(format, engine, ruleId, f.severity(), f.mode(), fingerprint, message, suggestion);
         }
     }
 
     static String sanitize(String text) {
+        if (text == null) {
+            return "";
+        }
         int len = text.length();
         int firstControl = -1;
         for (int i = 0; i < len; i++) {
-            if (Character.isISOControl(text.charAt(i))) {
+            if (isUnsafeLogChar(text.charAt(i))) {
                 firstControl = i;
                 break;
             }
@@ -103,8 +109,12 @@ public final class FindingPublisher {
         out.append(text, 0, firstControl);
         for (int i = firstControl; i < len; i++) {
             char c = text.charAt(i);
-            out.append(Character.isISOControl(c) ? ' ' : c);
+            out.append(isUnsafeLogChar(c) ? ' ' : c);
         }
         return out.toString();
+    }
+
+    private static boolean isUnsafeLogChar(char c) {
+        return Character.isISOControl(c) || c == '\u2028' || c == '\u2029';
     }
 }

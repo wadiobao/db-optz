@@ -28,6 +28,8 @@ public final class TableMetadata {
     private final Map<String, String> semanticTags;
     private final Set<String> taggedColumnNames;
     private final Map<String, Set<String>> columnsBySemanticTag;
+    private final Set<String> btreeLeadingColumns;
+    private final Set<String> indexedColumns;
 
     /**
      * Full constructor for table metadata.
@@ -88,6 +90,25 @@ public final class TableMetadata {
             }
             this.columnsBySemanticTag = Map.copyOf(frozen);
         }
+
+        Set<String> btreeLeaders = null;
+        Set<String> allIndexed = null;
+        for (IndexMetadata idx : this.indexes) {
+            if (!idx.columns().isEmpty()) {
+                if (allIndexed == null) {
+                    allIndexed = new HashSet<>();
+                }
+                allIndexed.addAll(idx.columns());
+                if ("btree".equals(idx.accessMethod())) {
+                    if (btreeLeaders == null) {
+                        btreeLeaders = new HashSet<>();
+                    }
+                    btreeLeaders.add(idx.columns().get(0));
+                }
+            }
+        }
+        this.btreeLeadingColumns = btreeLeaders == null ? Set.of() : Set.copyOf(btreeLeaders);
+        this.indexedColumns = allIndexed == null ? Set.of() : Set.copyOf(allIndexed);
     }
 
     /** Backward-compatible 8-arg constructor without semantic tags (v0.3.0). */
@@ -230,36 +251,24 @@ public final class TableMetadata {
      * @return {@code true} if a B-tree index leads with {@code column}
      */
     public boolean hasBtreeLeadingIndex(String column) {
-        if (column == null) {
+        if (column == null || btreeLeadingColumns.isEmpty()) {
             return false;
         }
-        String norm = column.toLowerCase(Locale.ROOT);
-        for (IndexMetadata index : indexes) {
-            if (index.isBtreeLeadingColumn(norm)) {
-                return true;
-            }
-        }
-        return false;
+        return btreeLeadingColumns.contains(column.toLowerCase(Locale.ROOT));
     }
 
     /**
-     * Tells whether any B-tree index on this table contains {@code column} in any key position.
+     * Tells whether any index on this table contains {@code column} in any key position.
      *
      * @param column column name (case-insensitive)
-     * @return {@code true} if {@code column} participates in any B-tree index
+     * @return {@code true} if {@code column} participates in any index
      * @since 0.3.0
      */
     public boolean isIndexedColumn(String column) {
-        if (column == null) {
+        if (column == null || indexedColumns.isEmpty()) {
             return false;
         }
-        String norm = column.toLowerCase(Locale.ROOT);
-        for (IndexMetadata index : indexes) {
-            if (index.columns().contains(norm)) {
-                return true;
-            }
-        }
-        return false;
+        return indexedColumns.contains(column.toLowerCase(Locale.ROOT));
     }
 
     /**

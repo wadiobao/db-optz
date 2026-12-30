@@ -36,16 +36,20 @@ public final class ExplainDialectLoader {
         }
     };
 
-    private ExplainDialectLoader() {
-    }
-
-    /** Discovers all registered {@link ExplainDialect} providers ordered by descending priority. */
-    public static List<ExplainDialect> discoverAll() {
-        return ServiceLoader.load(ExplainDialect.class).stream()
+    private static final class Holder {
+        static final List<ExplainDialect> DISCOVERED = ServiceLoader.load(ExplainDialect.class).stream()
                 .map(ServiceLoader.Provider::get)
                 .sorted(Comparator.comparingInt(ExplainDialect::priority).reversed()
                         .thenComparing(ExplainDialect::dialectId))
                 .toList();
+    }
+
+    private ExplainDialectLoader() {
+    }
+
+    /** Discovers all registered {@link ExplainDialect} providers ordered by descending priority (cached). */
+    public static List<ExplainDialect> discoverAll() {
+        return Holder.DISCOVERED;
     }
 
     /** Returns the highest-priority discovered dialect, or {@link #NOOP} if none is present. */

@@ -199,7 +199,7 @@ final class JdbcProxyHandlers {
         return Boolean.FALSE;
     }
 
-    private static void evaluateAndEnforce(
+    private static Outcome evaluateAndEnforce(
             RuleEngine engine,
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer,
@@ -217,13 +217,13 @@ final class JdbcProxyHandlers {
 
         boolean engineEnabled = engine.runtimeControl().isEnabled();
         if (!engineEnabled) {
-            return;
+            return outcome;
         }
 
         // Neither transaction tracker nor async EXPLAIN runs on addBatch(), and when both are
         // disabled/null we skip the secondary engine.parse(sql) cache lookup completely.
         if (isBatchAdd || (tracker == null && explainAnalyzer == null)) {
-            return;
+            return outcome;
         }
 
         // Reuse the parsed SqlStatementInfo & pre-computed SHA-256 fingerprint directly from
@@ -244,6 +244,26 @@ final class JdbcProxyHandlers {
                 explainAnalyzer.submitIfEligible(sql, cachedInfo, cachedFingerprint);
             }
         }
+        return outcome;
+    }
+
+    private static boolean isParamInsensitive(SqlStatementInfo info) {
+        if (info == null || !info.parsed()) {
+            return false;
+        }
+        for (io.github.wadiobao.dboptz.sql.api.StatementInfo stmt : info.statements()) {
+            if (!stmt.likeParamIndexes().isEmpty()
+                    || !stmt.offsetParamIndexes().isEmpty()
+                    || stmt.complexity().hasParameterizedLimit()) {
+                return false;
+            }
+            for (io.github.wadiobao.dboptz.sql.api.ColumnComparisonRef cmp : stmt.columnComparisons()) {
+                if (cmp.paramIndex() != null) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static Object invokeTarget(Object target, Method method, Object[] args) throws Throwable {
@@ -424,6 +444,8 @@ final class JdbcProxyHandlers {
         private Map<Integer, ParamType> paramTypes;
         private ParamHints cachedHints = ParamHints.EMPTY;
         private boolean hintsDirty;
+        private boolean batchStatelessClean;
+        private long batchVerifiedEpoch = -1L;
 
         PreparedStatementHandler(
                 PreparedStatement target,
@@ -481,9 +503,26 @@ final class JdbcProxyHandlers {
                 if (args != null && args.length >= 1 && args[0] instanceof String adhocSql) {
                     evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, adhocSql, ParamHints.EMPTY,
                             isBatchAdd);
+                } else if (isBatchAdd
+                        && batchStatelessClean
+                        && batchVerifiedEpoch == engine.runtimeControl().configEpoch()
+                        && OptzBypass.current() == null) {
+                    // Fast path for repeated addBatch() rows on param-insensitive statements (e.g.
+                    // bulk INSERT INTO t (...) VALUES (?, ?, ?)): skips ParamHints copy & re-eval.
                 } else {
-                    evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, preparedSql, currentHints(),
-                            isBatchAdd);
+                    Outcome outcome = evaluateAndEnforce(
+                            engine, publisher, explainAnalyzer, tracker, preparedSql, currentHints(), isBatchAdd);
+                    if (isBatchAdd) {
+                        if (outcome.allowed()
+                                && outcome.findings().isEmpty()
+                                && OptzBypass.current() == null
+                                && isParamInsensitive(outcome.statementInfo())) {
+                            batchStatelessClean = true;
+                            batchVerifiedEpoch = engine.runtimeControl().configEpoch();
+                        } else {
+                            batchStatelessClean = false;
+                        }
+                    }
                 }
             } else if (isBatchExecMethod(name) && tracker != null) {
                 tracker.onExecuteBatch();

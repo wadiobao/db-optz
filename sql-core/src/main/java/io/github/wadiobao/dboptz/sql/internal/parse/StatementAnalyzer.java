@@ -64,6 +64,8 @@ import net.sf.jsqlparser.expression.operators.relational.MinorThan;
 import net.sf.jsqlparser.expression.operators.relational.MinorThanEquals;
 import net.sf.jsqlparser.expression.operators.relational.NotEqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
+import net.sf.jsqlparser.expression.operators.relational.RegExpMatchOperator;
+import net.sf.jsqlparser.expression.operators.relational.SimilarToExpression;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.CopyStatement;
@@ -277,8 +279,14 @@ final class StatementAnalyzer {
 
         /** Set-returning or memory-amplifying functions unsafe for untrusted AI/BI sandboxes. */
         private static final Set<String> AMPLIFYING_FUNCTIONS = Set.of(
-                "generate_series", "generate_subscripts", "unnest", "repeat", "lpad", "rpad",
-                "regexp_matches", "regexp_split_to_table", "jsonb_array_elements", "jsonb_each", "xmlparse");
+                "generate_series", "generate_subscripts", "unnest", "array_fill", "string_to_table",
+                "repeat", "lpad", "rpad",
+                "regexp_match", "regexp_matches", "regexp_replace",
+                "regexp_split_to_array", "regexp_split_to_table",
+                "json_array_elements", "json_array_elements_text",
+                "jsonb_array_elements", "jsonb_array_elements_text",
+                "json_each", "json_each_text", "jsonb_each", "jsonb_each_text",
+                "xmlparse");
 
         private static final int MAX_TRACKED_FUNCTIONS = 64;
 
@@ -319,6 +327,7 @@ final class StatementAnalyzer {
         private boolean hasAmplifyingFunction;
         private int setOperationCount;
         private final Set<String> invokedFunctions = new HashSet<>();
+        private boolean invokedFunctionsOverflow;
         private boolean selectsAllColumns;
         private AllColumns ignoredCountStarArg;
         private boolean hasLeadingWildcardLike;
@@ -490,11 +499,53 @@ final class StatementAnalyzer {
             AllColumns prevIgnored = ignoredCountStarArg;
             if (function.getName() != null) {
                 String lower = function.getName().toLowerCase(Locale.ROOT);
-                if (invokedFunctions.size() < MAX_TRACKED_FUNCTIONS) {
-                    invokedFunctions.add(lower);
+                if (!invokedFunctions.contains(lower)) {
+                    if (invokedFunctions.size() < MAX_TRACKED_FUNCTIONS) {
+                        invokedFunctions.add(lower);
+                    } else {
+                        invokedFunctionsOverflow = true;
+                    }
                 }
                 if (AMPLIFYING_FUNCTIONS.contains(lower)) {
                     hasAmplifyingFunction = true;
+                }
+                // PostgreSQL regex substring(col FROM 'pattern') can trigger ReDoS; positional
+                // substring(col, 1, 5) or numeric substring(col FROM 1 FOR 5) remains allowed.
+                if ("substring".equals(lower)) {
+                    boolean hasFromClause = (function.getNamedParameters() != null
+                                    && !function.getNamedParameters().isEmpty())
+                            || (function.getKeywordArguments() != null
+                                    && !function.getKeywordArguments().isEmpty())
+                            || function.toString().toUpperCase(Locale.ROOT).contains(" FROM ");
+                    if (hasFromClause) {
+                        boolean nonNumericArg = false;
+                        if (function.getNamedParameters() != null) {
+                            for (Object arg : function.getNamedParameters()) {
+                                if (arg instanceof Expression e && !(literalValue(e) instanceof Number)) {
+                                    nonNumericArg = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!nonNumericArg && function.getParameters() != null && function.getParameters().size() >= 2) {
+                            Object second = function.getParameters().get(1);
+                            if (second instanceof Expression e && !(literalValue(e) instanceof Number)) {
+                                nonNumericArg = true;
+                            }
+                        }
+                        if (!nonNumericArg && function.getKeywordArguments() != null
+                                && !function.getKeywordArguments().isEmpty()) {
+                            nonNumericArg = true;
+                        }
+                        if (nonNumericArg) {
+                            hasAmplifyingFunction = true;
+                        }
+                    } else if (function.getParameters() != null && function.getParameters().size() >= 2) {
+                        Object second = function.getParameters().get(1);
+                        if (second instanceof StringValue) {
+                            hasAmplifyingFunction = true;
+                        }
+                    }
                 }
                 if (WHOLE_ROW_FUNCTIONS.contains(lower) && function.getParameters() != null) {
                     for (Object arg : function.getParameters()) {
@@ -519,6 +570,18 @@ final class StatementAnalyzer {
             } finally {
                 ignoredCountStarArg = prevIgnored;
             }
+        }
+
+        @Override
+        public <S> Void visit(RegExpMatchOperator regExpMatchOperator, S context) {
+            hasAmplifyingFunction = true;
+            return super.visit(regExpMatchOperator, context);
+        }
+
+        @Override
+        public <S> Void visit(SimilarToExpression similarToExpression, S context) {
+            hasAmplifyingFunction = true;
+            return super.visit(similarToExpression, context);
         }
 
         @Override
@@ -743,6 +806,7 @@ final class StatementAnalyzer {
                         }
                         if (join.isNatural()) {
                             selectsAllColumns = true;
+                            hasCartesianJoin = true;
                         }
                         boolean hasOn = join.getOnExpressions() != null && !join.getOnExpressions().isEmpty();
                         boolean hasUsing = join.getUsingColumns() != null && !join.getUsingColumns().isEmpty();
@@ -1215,7 +1279,9 @@ final class StatementAnalyzer {
                     continue;
                 }
                 Object val = row.get(i);
-                if (val instanceof Expression expr && isNullLiteral(expr)) {
+                // Reject NULL, DEFAULT, COALESCE(NULL, NULL), and any non-bound scalar expression
+                // so tenant columns in INSERT ... VALUES must always be explicit non-null scalars/params.
+                if (!(val instanceof Expression expr) || !isBoundScalarValue(expr)) {
                     scope.insertNullColumns.add(col);
                 }
             }
@@ -1477,6 +1543,10 @@ final class StatementAnalyzer {
 
         @Override
         public <S> Void visit(LikeExpression likeExpression, S context) {
+            String op = likeExpression.getStringExpression();
+            if (op != null && op.toUpperCase(Locale.ROOT).contains("SIMILAR")) {
+                hasAmplifyingFunction = true;
+            }
             Expression right = likeExpression.getRightExpression();
             if (startsWithPercent(right)) {
                 hasLeadingWildcardLike = true;
@@ -2975,7 +3045,8 @@ final class StatementAnalyzer {
                     hasAmplifyingFunction,
                     setOperationCount,
                     invokedFunctions,
-                    hasDynamicOrUnboundedOffset);
+                    hasDynamicOrUnboundedOffset,
+                    invokedFunctionsOverflow);
             return new Metrics(
                     mergedTables,
                     modifiedTables,

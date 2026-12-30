@@ -99,7 +99,7 @@ public final class TableColumnAllowlistRule implements SqlRule {
     }
 
     private RuleResult checkStatement(StatementInfo statement) {
-        Set<String> referencedTables = new HashSet<>();
+        Set<String> referencedTables = null;
         for (String rawTable : statement.tables()) {
             String normalized = normalizeIdentifier(rawTable);
             if (!allowedTables.contains(normalized)) {
@@ -107,7 +107,15 @@ public final class TableColumnAllowlistRule implements SqlRule {
                         "table is not on the allow-list: " + sanitizeForMessage(normalized),
                         "Only access tables configured in the allow-list");
             }
-            referencedTables.add(normalized);
+            if (!allowedColumnsByTable.isEmpty()) {
+                if (referencedTables == null) {
+                    referencedTables = new HashSet<>(statement.tables().size() * 2);
+                }
+                referencedTables.add(normalized);
+            }
+        }
+        if (allowedColumnsByTable.isEmpty() || referencedTables == null) {
+            return RuleResult.pass();
         }
 
         Set<String> restrictedTables = new HashSet<>();
@@ -255,7 +263,26 @@ public final class TableColumnAllowlistRule implements SqlRule {
     }
 
     private static String sanitizeForMessage(String name) {
-        return name.length() > MAX_NAME_LENGTH ? name.substring(0, MAX_NAME_LENGTH) + "..." : name;
+        String truncated = name.length() > MAX_NAME_LENGTH ? name.substring(0, MAX_NAME_LENGTH) + "..." : name;
+        int len = truncated.length();
+        int firstUnsafe = -1;
+        for (int i = 0; i < len; i++) {
+            char c = truncated.charAt(i);
+            if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
+                firstUnsafe = i;
+                break;
+            }
+        }
+        if (firstUnsafe < 0) {
+            return truncated;
+        }
+        StringBuilder out = new StringBuilder(len);
+        out.append(truncated, 0, firstUnsafe);
+        for (int i = firstUnsafe; i < len; i++) {
+            char c = truncated.charAt(i);
+            out.append((Character.isISOControl(c) || c == '\u2028' || c == '\u2029') ? ' ' : c);
+        }
+        return out.toString();
     }
 
     /**

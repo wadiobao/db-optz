@@ -177,16 +177,17 @@ final class ConnectionTransactionTracker {
         selectCounts.put(fingerprint, count);
 
         if (count >= config.nPlusOneThreshold()) {
+            boolean blocking = mode == Mode.ENFORCE && !engine.runtimeControl().isDryRun();
             String msg = "N+1 query pattern detected: identical SELECT executed " + count
                     + " times in a single transaction/connection session";
             // Deduplicate finding publication, but NEVER skip ENFORCE blocking on subsequent statements.
             if (nPlusOneReported.add(fingerprint)) {
                 String suggestion = mode == Mode.OBSERVE ? null
                         : "Batch with JOIN FETCH, @EntityGraph, WHERE id = ANY(?), or DataLoader";
-                publish(new Finding(RULE_N_PLUS_ONE, Severity.WARN, mode, fingerprint, msg, suggestion, null,
-                        Instant.now(clock)));
+                publish(new Finding(RULE_N_PLUS_ONE, blocking ? Severity.ERROR : Severity.WARN,
+                        mode, fingerprint, msg, suggestion, null, Instant.now(clock)));
             }
-            if (mode == Mode.ENFORCE && !engine.runtimeControl().isDryRun()) {
+            if (blocking) {
                 throw new SqlGuardViolationException(RULE_N_PLUS_ONE, Reason.RULE_VIOLATION, fingerprint,
                         "Statement blocked by rule " + RULE_N_PLUS_ONE + ": " + msg);
             }
@@ -202,6 +203,7 @@ final class ConnectionTransactionTracker {
             publishBypass(fingerprint, RULE_LONG_TRANSACTION, bypass.reason());
             return;
         }
+        boolean blocking = mode == Mode.ENFORCE && !engine.runtimeControl().isDryRun();
         long elapsedMs = Math.max(0L, clock.millis() - txStartMillis);
         long maxMs = config.maxTransactionDuration().toMillis();
         if (elapsedMs > maxMs) {
@@ -212,10 +214,10 @@ final class ConnectionTransactionTracker {
                 txDurationReported = true;
                 String suggestion = mode == Mode.OBSERVE ? null
                         : "Keep transactions short, avoid remote HTTP/IO calls inside @Transactional, or split batch work";
-                publish(new Finding(RULE_LONG_TRANSACTION, Severity.WARN, mode, fingerprint, msg, suggestion, null,
-                        Instant.now(clock)));
+                publish(new Finding(RULE_LONG_TRANSACTION, blocking ? Severity.ERROR : Severity.WARN,
+                        mode, fingerprint, msg, suggestion, null, Instant.now(clock)));
             }
-            if (mode == Mode.ENFORCE && !engine.runtimeControl().isDryRun()) {
+            if (blocking) {
                 throw new SqlGuardViolationException(RULE_LONG_TRANSACTION, Reason.RULE_VIOLATION, fingerprint,
                         "Statement blocked by rule " + RULE_LONG_TRANSACTION + ": " + msg);
             }
@@ -227,10 +229,10 @@ final class ConnectionTransactionTracker {
                 txCountReported = true;
                 String suggestion = mode == Mode.OBSERVE ? null
                         : "Batch statements with JDBC addBatch/executeBatch or commit in smaller chunks";
-                publish(new Finding(RULE_LONG_TRANSACTION, Severity.WARN, mode, fingerprint, msg, suggestion, null,
-                        Instant.now(clock)));
+                publish(new Finding(RULE_LONG_TRANSACTION, blocking ? Severity.ERROR : Severity.WARN,
+                        mode, fingerprint, msg, suggestion, null, Instant.now(clock)));
             }
-            if (mode == Mode.ENFORCE && !engine.runtimeControl().isDryRun()) {
+            if (blocking) {
                 throw new SqlGuardViolationException(RULE_LONG_TRANSACTION, Reason.RULE_VIOLATION, fingerprint,
                         "Statement blocked by rule " + RULE_LONG_TRANSACTION + ": " + msg);
             }
@@ -286,20 +288,32 @@ final class ConnectionTransactionTracker {
     }
 
     /**
-     * Strips leading whitespace, SQL line comments, nested PostgreSQL block comments
-     * ({@code /* /* ... *&#47; *&#47;}), and leading parentheses, returning up to 32 uppercase
-     * characters of the command prefix.
+     * Strips leading/interleaved SQL line comments, nested PostgreSQL block comments
+     * ({@code /* /* ... *&#47; *&#47;}), and leading parentheses while collapsing whitespace into
+     * single spaces, returning up to 48 uppercase characters of the command prefix so obfuscations
+     * such as {@code START  TRANSACTION} or {@code ROLLBACK /* keep *&#47; TO SAVEPOINT sp1} are
+     * recognised accurately.
      */
     static String leadingKeywordPrefix(String sql) {
         int i = 0;
         int len = sql.length();
-        while (i < len) {
+        StringBuilder out = new StringBuilder(48);
+        boolean pendingSpace = false;
+        while (i < len && out.length() < 48) {
             char c = sql.charAt(i);
-            if (Character.isWhitespace(c) || c == '(') {
+            if (Character.isWhitespace(c)) {
+                if (out.length() > 0) {
+                    pendingSpace = true;
+                }
+                i++;
+            } else if (c == '(' && out.length() == 0) {
                 i++;
             } else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 int nl = sql.indexOf('\n', i + 2);
                 i = nl < 0 ? len : nl + 1;
+                if (out.length() > 0) {
+                    pendingSpace = true;
+                }
             } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
                 int depth = 1;
                 i += 2;
@@ -316,12 +330,22 @@ final class ConnectionTransactionTracker {
                         i++;
                     }
                 }
+                if (out.length() > 0) {
+                    pendingSpace = true;
+                }
             } else {
-                break;
+                if (pendingSpace) {
+                    out.append(' ');
+                    pendingSpace = false;
+                    if (out.length() >= 48) {
+                        break;
+                    }
+                }
+                out.append(Character.toUpperCase(c));
+                i++;
             }
         }
-        int end = Math.min(len, i + 32);
-        return sql.substring(i, end).toUpperCase(Locale.ROOT);
+        return out.toString();
     }
 
     private static boolean isBeginCommand(String upperPrefix) {
