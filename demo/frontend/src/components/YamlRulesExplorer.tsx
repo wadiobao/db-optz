@@ -1,7 +1,8 @@
 "use client";
 
+import { useState } from "react";
 import { RotateCcw } from "lucide-react";
-import type { ConfigPayload } from "./types";
+import type { ConfigPayload, DbEngine } from "./types";
 import type { Dictionary } from "./i18n";
 
 const MODES = ["ENFORCE", "SUGGEST", "OBSERVE", "OFF"] as const;
@@ -15,8 +16,8 @@ interface YamlRulesExplorerProps {
 }
 
 /**
- * Displays the active application.yml side-by-side with the live RuntimeControl rule matrix so
- * developers can edit rule modes in real time and immediately see how YAML settings affect queries.
+ * Displays the active application.yml side-by-side with the unified PostgreSQL + MongoDB
+ * RuntimeControl rule matrix so developers can edit rule modes in real time across both engines.
  */
 export function YamlRulesExplorer({
   dict,
@@ -25,6 +26,8 @@ export function YamlRulesExplorer({
   updating,
   onUpdateControl,
 }: YamlRulesExplorerProps) {
+  const [engineFilter, setEngineFilter] = useState<"all" | DbEngine>("all");
+
   if (!config) {
     return <p className="py-12 text-sm text-[#64748B]">{dict.yaml.loading}</p>;
   }
@@ -36,6 +39,14 @@ export function YamlRulesExplorer({
 
   const isLineHighlighted = (line: string) =>
     normalizedNeedles.some((needle) => line.includes(needle));
+
+  const visibleRules =
+    engineFilter === "all"
+      ? config.rules
+      : config.rules.filter((r) => r.engine === engineFilter);
+
+  const pgCount = config.rules.filter((r) => r.engine === "postgresql").length;
+  const mongoCount = config.rules.filter((r) => r.engine === "mongodb").length;
 
   return (
     <div className="space-y-6">
@@ -98,7 +109,7 @@ export function YamlRulesExplorer({
               <span className="text-[13px] text-[#1D4ED8]">{dict.yaml.highlightingHint}</span>
             )}
           </div>
-          <div className="max-h-[640px] overflow-auto border border-[#E2E8F0] bg-[#F8FAFC] py-2 font-mono text-[13px] leading-6">
+          <div className="max-h-[680px] overflow-auto border border-[#E2E8F0] bg-[#F8FAFC] py-2 font-mono text-[13px] leading-6">
             {yamlLines.map((line, i) => {
               const hl = isLineHighlighted(line);
               return (
@@ -118,23 +129,59 @@ export function YamlRulesExplorer({
           </div>
         </div>
 
-        {/* Right: Live Rule Matrix */}
+        {/* Right: Unified SQL + MongoDB Live Rule Matrix */}
         <div className="min-w-0 lg:col-span-7">
-          <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-sm font-semibold text-[#0F172A]">
-              {dict.yaml.registeredRules(config.rules.length)}
-            </h2>
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="text-sm font-semibold text-[#0F172A]">
+                {dict.yaml.registeredRules(visibleRules.length)}
+              </h2>
+              <div className="inline-flex rounded border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 text-[12px]">
+                <button
+                  type="button"
+                  onClick={() => setEngineFilter("all")}
+                  className={`rounded-[3px] px-2 py-0.5 font-medium ${
+                    engineFilter === "all" ? "bg-white text-[#0F172A] shadow-sm" : "text-[#64748B]"
+                  }`}
+                >
+                  {dict.yaml.filterAll} ({config.rules.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEngineFilter("postgresql")}
+                  className={`rounded-[3px] px-2 py-0.5 font-medium ${
+                    engineFilter === "postgresql"
+                      ? "bg-white text-[#1D4ED8] shadow-sm"
+                      : "text-[#64748B]"
+                  }`}
+                >
+                  {dict.yaml.filterPg} ({pgCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEngineFilter("mongodb")}
+                  className={`rounded-[3px] px-2 py-0.5 font-medium ${
+                    engineFilter === "mongodb"
+                      ? "bg-white text-[#0F766E] shadow-sm"
+                      : "text-[#64748B]"
+                  }`}
+                >
+                  {dict.yaml.filterMongo} ({mongoCount})
+                </button>
+              </div>
+            </div>
             <span className="text-[13px] text-[#64748B]">
               {dict.yaml.defaultFallback}{" "}
               <code className="font-mono text-[#0F172A]">{config.defaultMode}</code>
             </span>
           </div>
 
-          <div className="overflow-x-auto border border-[#E2E8F0]">
+          <div className="max-h-[680px] overflow-auto border border-[#E2E8F0]">
             <table className="w-full border-collapse text-left text-[13px]">
-              <thead className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[#475569]">
+              <thead className="sticky top-0 border-b border-[#E2E8F0] bg-[#F8FAFC] text-[#475569]">
                 <tr>
                   <th className="px-3 py-2 font-medium">{dict.yaml.colRuleId}</th>
+                  <th className="px-3 py-2 font-medium">{dict.yaml.colEngine}</th>
                   <th className="px-3 py-2 font-medium">{dict.yaml.colSource}</th>
                   <th className="px-3 py-2 font-medium">{dict.yaml.colCategory}</th>
                   <th className="px-3 py-2 font-medium">{dict.yaml.colYamlMode}</th>
@@ -142,9 +189,20 @@ export function YamlRulesExplorer({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0]">
-                {config.rules.map((r) => (
+                {visibleRules.map((r) => (
                   <tr key={r.ruleId} className={r.overridden ? "bg-[#EFF6FF]/50" : "bg-white"}>
                     <td className="px-3 py-2 font-mono font-medium text-[#0F172A]">{r.ruleId}</td>
+                    <td className="px-3 py-2 font-mono text-[12px]">
+                      <span
+                        className={
+                          r.engine === "mongodb"
+                            ? "font-semibold text-[#0F766E]"
+                            : "font-semibold text-[#1D4ED8]"
+                        }
+                      >
+                        {r.engine === "mongodb" ? "MONGO" : "PG"}
+                      </span>
+                    </td>
                     <td className="px-3 py-2 text-[#475569]">{r.source}</td>
                     <td className="px-3 py-2 font-mono">
                       <span

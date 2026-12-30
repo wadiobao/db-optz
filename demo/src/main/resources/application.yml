@@ -6,6 +6,9 @@ spring:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/fintech_demo}
     username: ${SPRING_DATASOURCE_USERNAME:app_user}
     password: ${SPRING_DATASOURCE_PASSWORD:app_password}
+  data:
+    mongodb:
+      uri: ${SPRING_DATA_MONGODB_URI:mongodb://localhost:27017/fintech_demo}
   jpa:
     hibernate:
       ddl-auto: validate
@@ -28,11 +31,15 @@ db-optz:
   strict-semicolon: true
   log-throttle: 0s
   rules:
+    # ---- SQL Guards & Packs ----
     GUARD_MULTI_STATEMENT: ENFORCE
     GUARD_WRITE_WITHOUT_WHERE: ENFORCE
     GUARD_LEDGER_APPEND_ONLY: ENFORCE
     GUARD_TENANT_ISOLATION: ENFORCE
     GUARD_TENANT_INSERT_REQUIRED: ENFORCE
+    GUARD_COMPLEXITY_BUDGET: ENFORCE
+    GUARD_AI_SANDBOX: SUGGEST    # Advisory globally; toggle to ENFORCE live in Control Plane
+    # ---- SQL Performance Lints ----
     LINT_PII_COLUMN_ACCESS: SUGGEST
     LINT_FUNCTION_ON_INDEXED_COLUMN: SUGGEST
     LINT_INDEX_LEFTMOST_PREFIX: SUGGEST
@@ -41,6 +48,17 @@ db-optz:
     LINT_LEADING_WILDCARD: SUGGEST
     LINT_UNINDEXED_FOREIGN_KEY: SUGGEST
     LINT_N_PLUS_ONE: SUGGEST
+    # ---- MongoDB NoSQL Guards & Lints ----
+    MONGO_GUARD_EMPTY_FILTER_WRITE: ENFORCE
+    MONGO_GUARD_NO_SERVER_JS: ENFORCE
+    MONGO_GUARD_TENANT_ISOLATION: ENFORCE
+    MONGO_GUARD_TENANT_INSERT_REQUIRED: ENFORCE
+    MONGO_GUARD_AI_SANDBOX: ENFORCE
+    MONGO_LINT_UNANCHORED_REGEX: SUGGEST
+    MONGO_LINT_LARGE_SKIP: SUGGEST
+    MONGO_LINT_N_PLUS_ONE: SUGGEST
+    MONGO_LINT_COLLSCAN: SUGGEST
+    MONGO_LINT_IN_MEMORY_SORT: SUGGEST
   lint:
     large-offset: 1000
     unbounded-select-rows: 100000
@@ -72,6 +90,7 @@ db-optz:
     saas:
       enabled: true
       tenant-column: tenant_id
+      verify-tenant-context: true # Runtime OptzTenantContext anti-IDOR verification
       tenant-tables:
         - customers
         - orders
@@ -79,6 +98,46 @@ db-optz:
         - plans
         - ledger_entries
         - big_events
+    ai-sandbox:
+      enabled: true
+      max-rows: 500
+      require-limit: false
+      forbid-system-catalogs: true
+      forbid-amplifying-functions: true
+      forbid-pii-columns: false
+      forbid-cartesian-join: true
+      forbid-recursive-cte: true
+  mongo:
+    enabled: true
+    max-bson-depth: 32
+    max-bson-nodes: 2048
+    large-skip: 1000
+    n-plus-one-threshold: 8
+    tenant:
+      enabled: true
+      tenant-field: tenantId
+      verify-tenant-context: true # Runtime OptzTenantContext anti-IDOR across MongoDB BSON
+      tenant-collections:
+        - customer_profiles
+      exempt-collections:
+        - product_catalog
+        - audit_events
+    ai-sandbox:
+      enabled: true
+      max-rows: 100
+      max-skip: 5000
+      denied-fields:
+        - passwordHash
+        - apiSecret
+        - "*_secret"
+        - "*_token"
+    explain:
+      enabled: true
+      sample-rate: 1.0
+      max-per-minute: 120
+      max-concurrent: 2
+      dedupe-ttl: 5s
+      max-time: 500ms
   audit:
     enabled: true
     min-severity: WARN

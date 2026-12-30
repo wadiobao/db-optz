@@ -1,8 +1,12 @@
-export type AccessLayer = "hibernate" | "spring-jpa" | "native-sql" | "jdbc";
+export type AccessLayer = "hibernate" | "spring-jpa" | "native-sql" | "jdbc" | "mongodb";
+export type DbEngine = "postgresql" | "mongodb";
+export type TenantContextChoice = "1" | "2" | "off";
 
 export interface ScenarioMeta {
   id: string;
   layer: AccessLayer;
+  engine: DbEngine;
+  usesTenantContext?: boolean;
   title: string;
   summary: string;
   primaryRule: string;
@@ -38,6 +42,8 @@ export interface FindingItem {
 
 export interface ScenarioExecutionResult {
   scenario: ScenarioMeta;
+  engine?: DbEngine;
+  activeTenant?: string | null;
   status: "ALLOWED" | "ALLOWED_WITH_FINDINGS" | "BLOCKED" | "ERROR";
   totalMs: number;
   queryCount: number;
@@ -95,10 +101,35 @@ export interface SchemaTable {
   sampleRows: Record<string, string | null>[];
 }
 
+export interface MongoIndexInfo {
+  name: string;
+  unique: boolean;
+  keys: string[];
+}
+
+export interface MongoCollectionSchema {
+  name: string;
+  estimatedDocuments: number;
+  governanceTags: string[];
+  description: string;
+  fields: string[];
+  deniedAiFields: string[];
+  indexes: MongoIndexInfo[];
+  sampleDocuments: Record<string, unknown>[];
+}
+
+export interface MongoSchemaPayload {
+  database: string;
+  available: boolean;
+  error?: string;
+  collections: MongoCollectionSchema[];
+}
+
 export interface SchemaPayload {
   schema: string;
   searchPath: string;
   tables: SchemaTable[];
+  mongo?: MongoSchemaPayload;
 }
 
 export interface RuleStatusRow {
@@ -109,6 +140,7 @@ export interface RuleStatusRow {
   effectiveMode: string;
   overridden: boolean;
   source: string;
+  engine: DbEngine;
 }
 
 export interface ConfigPayload {
@@ -125,6 +157,7 @@ export interface MetricsPayload {
   blocked: number;
   explainSubmitted: number;
   explainSeqScans: number;
+  mongoCollScans?: number;
   parserCacheHits: number;
   parserCacheMisses: number;
   findingsByRule: Record<string, number>;

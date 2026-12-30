@@ -15,6 +15,7 @@ COPY dialects/postgres/pom.xml dialects/postgres/pom.xml
 COPY packs/fintech/pom.xml packs/fintech/pom.xml
 COPY packs/saas/pom.xml packs/saas/pom.xml
 COPY packs/ai-sandbox/pom.xml packs/ai-sandbox/pom.xml
+COPY nosql/mongo/pom.xml nosql/mongo/pom.xml
 COPY spring-boot-starter/pom.xml spring-boot-starter/pom.xml
 COPY junit/pom.xml junit/pom.xml
 
@@ -27,10 +28,11 @@ COPY dialects/postgres/src dialects/postgres/src
 COPY packs/fintech/src packs/fintech/src
 COPY packs/saas/src packs/saas/src
 COPY packs/ai-sandbox/src packs/ai-sandbox/src
+COPY nosql/mongo/src nosql/mongo/src
 COPY spring-boot-starter/src spring-boot-starter/src
 
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B -q -Dmaven.test.skip=true -pl kernel,sql-core,micrometer,jdbc-proxy,dialects/postgres,packs/fintech,packs/saas,packs/ai-sandbox,spring-boot-starter -am install
+    mvn -B -q -Dmaven.test.skip=true -pl kernel,sql-core,micrometer,jdbc-proxy,dialects/postgres,packs/fintech,packs/saas,packs/ai-sandbox,nosql/mongo,spring-boot-starter -am install
 
 # Build demo application against the freshly installed db-optz modules
 WORKDIR /workspace/demo

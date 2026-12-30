@@ -10,17 +10,20 @@ import { getDictionary, type Locale } from "@/components/i18n";
 import type {
   AccessLayer,
   ConfigPayload,
+  DbEngine,
   MetricsPayload,
   ScenarioExecutionResult,
   ScenarioMeta,
   SchemaPayload,
+  TenantContextChoice,
 } from "@/components/types";
 
 type WorkbenchTab = "lab" | "schema" | "yaml" | "playground";
 
 /**
- * Bilingual (VI / EN) architectural engineering workbench demonstrating db-optz across
- * Hibernate, Spring Data JPA, Native SQL, and Raw JDBC with live PostgreSQL schema and YAML views.
+ * Bilingual (VI / EN) polyglot architectural workbench demonstrating db-optz across PostgreSQL 16
+ * (Hibernate, Spring Data JPA, Native SQL, Raw JDBC) and MongoDB 7 (NoSQL) with interactive
+ * OptzTenantContext Anti-IDOR switching, live schema inspection, and unified RuntimeControl.
  */
 export default function DemoWorkbenchPage() {
   const [locale, setLocale] = useState<Locale>("vi");
@@ -28,11 +31,14 @@ export default function DemoWorkbenchPage() {
   const [scenarios, setScenarios] = useState<ScenarioMeta[]>([]);
   const [activeLayer, setActiveLayer] = useState<AccessLayer>("hibernate");
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>("hibernate-n-plus-one");
+  const [activeTenant, setActiveTenant] = useState<TenantContextChoice>("1");
   const [lastResult, setLastResult] = useState<ScenarioExecutionResult | null>(null);
   const [running, setRunning] = useState<boolean>(false);
 
   const [schema, setSchema] = useState<SchemaPayload | null>(null);
+  const [schemaEngine, setSchemaEngine] = useState<DbEngine>("postgresql");
   const [selectedTable, setSelectedTable] = useState<string>("customers");
+  const [selectedCollection, setSelectedCollection] = useState<string>("customer_profiles");
 
   const [config, setConfig] = useState<ConfigPayload | null>(null);
   const [highlightedYamlKeys, setHighlightedYamlKeys] = useState<string[]>([]);
@@ -116,7 +122,9 @@ export default function DemoWorkbenchPage() {
   const handleRunScenario = async (id: string) => {
     setRunning(true);
     try {
-      const res = await fetch(`/api/demo/scenarios/${id}`, { method: "POST" });
+      const params = new URLSearchParams();
+      params.set("activeTenant", activeTenant);
+      const res = await fetch(`/api/demo/scenarios/${id}?${params.toString()}`, { method: "POST" });
       const data = (await res.json()) as ScenarioExecutionResult;
       setLastResult(data);
       setErrorBanner(null);
@@ -256,13 +264,20 @@ export default function DemoWorkbenchPage() {
             scenarios={scenarios}
             activeLayer={activeLayer}
             selectedScenarioId={selectedScenarioId}
+            activeTenant={activeTenant}
             result={lastResult}
             running={running}
             onLayerChange={handleLayerChange}
             onSelectScenario={setSelectedScenarioId}
+            onTenantChange={setActiveTenant}
             onRunScenario={(id) => void handleRunScenario(id)}
-            onInspectTable={(tableName) => {
-              setSelectedTable(tableName);
+            onInspectDb={(target, engine) => {
+              setSchemaEngine(engine);
+              if (engine === "mongodb") {
+                setSelectedCollection(target);
+              } else {
+                setSelectedTable(target);
+              }
               setActiveTab("schema");
             }}
             onInspectYaml={(yamlKeys) => {
@@ -276,8 +291,12 @@ export default function DemoWorkbenchPage() {
           <SchemaExplorer
             dict={dict}
             schema={schema}
+            engine={schemaEngine}
             selectedTable={selectedTable}
+            selectedCollection={selectedCollection}
+            onEngineChange={setSchemaEngine}
             onSelectTable={setSelectedTable}
+            onSelectCollection={setSelectedCollection}
           />
         )}
 
@@ -291,7 +310,13 @@ export default function DemoWorkbenchPage() {
           />
         )}
 
-        {activeTab === "playground" && <SqlPlayground dict={dict} />}
+        {activeTab === "playground" && (
+          <SqlPlayground
+            dict={dict}
+            activeTenant={activeTenant}
+            onTenantChange={setActiveTenant}
+          />
+        )}
       </main>
     </div>
   );
