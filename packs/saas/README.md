@@ -51,8 +51,28 @@ db-optz:
       tenant-column: tenant_id
       tenant-tables: [orders, invoices, customers]
       exempt-tables: [plans, currencies, flyway_schema_history]
-      enforce-all-tables: false        # Set true to protect every non-exempt table by default
-      fail-closed-on-unknown-table: false
+      forbid-tenant-column-update: true
+      allow-multi-tenant-in: true
+      verify-tenant-context: true      # Auto-verifies bound tenant values whenever OptzTenantContext is open
+      require-tenant-context: false    # Set true to fail-closed if a request forgot to bind OptzTenantContext
+```
+
+### Runtime Anti-IDOR Verification (`OptzTenantContext`)
+
+AST checks prove that `WHERE tenant_id = ?` exists; `OptzTenantContext` goes one step further and proves that **every bound JDBC parameter (`?`), PostgreSQL `= ANY(?)` array element, and SQL literal matches the authenticated session tenant**—without storing or logging any raw user literals:
+
+```java
+@Component
+public class TenantContextFilter extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        String authenticatedTenantId = resolveFromJwt(req);
+        try (OptzTenantContext.Scope ignored = OptzTenantContext.open(authenticatedTenantId)) {
+            chain.doFilter(req, res);
+        }
+    }
+}
 ```
 
 ### Option 2: PostgreSQL Semantic Tagging (`COMMENT ON TABLE`)
@@ -89,8 +109,8 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 | Rule ID | Category | Order | What It Enforces |
 |---|---|---|---|
-| `GUARD_TENANT_ISOLATION` | `GUARD` | `35` | Requires a bound top-level conjunctive (`AND`) equality (`=` or non-negated literal/param `IN`) on the tenant column for **every table instance** across `SELECT`, `TABLE <tbl>`, `UPDATE`, `DELETE`, CTEs, subqueries, self-joins, and joins; blocks `TRUNCATE`, `MERGE`, and `INSERT ... ON CONFLICT DO UPDATE` on tenant tables |
-| `GUARD_TENANT_INSERT_REQUIRED` | `GUARD` | `36` | Requires every `INSERT` into a tenant-scoped table to declare an explicit column list containing the tenant column, rejects literal `VALUES (NULL)` for the tenant column, and honors `fail-closed-on-unknown-table` |
+| `GUARD_TENANT_ISOLATION` | `GUARD` | `35` | Requires a bound top-level conjunctive (`AND`) equality (`=` or non-negated literal/param `IN`) on the tenant column for **every table instance** across `SELECT`, `TABLE <tbl>`, `COPY ... TO`, `UPDATE`, `DELETE`, CTEs, subqueries, self-joins, and joins; unconditionally blocks unscoped mutations (`TRUNCATE`, `MERGE`, `DROP`, `COPY ... FROM`, `INSERT ... ON CONFLICT DO UPDATE`, even alongside sibling writable CTEs) and 3-part `catalog.schema.table` references on tenant tables |
+| `GUARD_TENANT_INSERT_REQUIRED` | `GUARD` | `36` | Requires every `INSERT` into a tenant-scoped table to declare an explicit column list containing the tenant column, rejects literal `NULL` for the tenant column, blocks unverified `COPY ... FROM STDIN` bulk loads, and honors `fail-closed-on-unknown-table` |
 
 ---
 
@@ -105,6 +125,10 @@ RuleRegistry registry = new RuleRegistry(List.of(
 | `enforce-all-tables` | `boolean` | `false` | Require tenant isolation on every table not in `exempt-tables` / `@dboptz:global` |
 | `fail-closed-on-unknown-table` | `boolean` | `false` | Block queries against tables whose metadata is not cached yet (pair with `warmup-tagged-tables: true`) |
 | `require-insert-column` | `boolean` | `true` | Register `GUARD_TENANT_INSERT_REQUIRED` alongside `GUARD_TENANT_ISOLATION` |
+| `forbid-tenant-column-update` | `boolean` | `true` | Block `UPDATE ... SET tenant_id = ?` to prevent cross-tenant row hijacking |
+| `allow-multi-tenant-in` | `boolean` | `true` | Allow `tenant_id IN (?, ?)` and `tenant_id = ANY(?)`; set `false` for strict single-tenant queries |
+| `verify-tenant-context` | `boolean` | `true` | When `OptzTenantContext.open(...)` is active on the current thread, verify every SQL literal, JDBC `?` parameter, `= ANY(?)` array element, and `INSERT ... VALUES` row against the active tenant (blocks cross-tenant IDOR) |
+| `require-tenant-context` | `boolean` | `false` | When `true`, block queries on tenant-scoped tables if no `OptzTenantContext` is bound on the current thread |
 
 ---
 
@@ -123,7 +147,10 @@ RuleRegistry registry = new RuleRegistry(List.of(
 | `WITH x AS (SELECT * FROM invoices) SELECT * FROM x WHERE tenant_id = ?` | **Blocked** | Inner CTE reads `invoices` without `tenant_id` filter |
 | `WITH orders AS (SELECT 1) DELETE FROM orders WHERE id = 1` | **Blocked** | DML target is always the real `orders` table (never shadowed by a CTE) |
 | `SELECT id FROM orders WHERE tenant_id = ? AND id IN (SELECT order_id FROM invoices)` | **Blocked** | Nested subquery reads `invoices` without `tenant_id` filter |
-| `SELECT o.id FROM orders o LEFT JOIN invoices i ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = ?` | **Blocked** | `LEFT JOIN` does not propagate isolation to nullable right table |
+| `SELECT o.id FROM orders o LEFT JOIN invoices i ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = ?` | **Allowed** | Directed `LEFT JOIN` propagation (`left → right` only) isolates nullable right table safely (Hibernate/JPA compatible) |
+| `SELECT o.id FROM orders o LEFT JOIN invoices i ON o.id = i.order_id AND i.tenant_id = ?` | **Blocked** | `LEFT JOIN` never propagates backward (`right → left`); `orders` remains unconstrained |
+| `UPDATE orders SET tenant_id = ?, status = 'PAID' WHERE id = ? AND tenant_id = ?` | **Blocked** | Reassigning `tenant_id` in `UPDATE SET` is forbidden (`forbid-tenant-column-update: true`) |
+| `UPDATE orders o SET status = 'X' FROM invoices i WHERE o.id = i.order_id AND o.tenant_id = ?` | **Blocked** | Auxiliary `FROM`/`USING` table `invoices` is unconstrained |
 | `TRUNCATE orders` / `MERGE INTO orders ...` / `INSERT INTO orders (tenant_id, id) VALUES (?, ?) ON CONFLICT (id) DO UPDATE ...` | **Blocked** | Unscoped bulk/upsert mutations can overwrite another tenant's rows |
 | `INSERT INTO orders (tenant_id, total) VALUES (?, ?)` | **Allowed** | Explicit column list includes `tenant_id` |
 | `INSERT INTO orders (tenant_id, total) VALUES (NULL, 100)` | **Blocked** | Literal `NULL` for tenant column rejected |

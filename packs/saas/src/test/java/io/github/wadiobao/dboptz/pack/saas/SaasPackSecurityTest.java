@@ -3,6 +3,8 @@ package io.github.wadiobao.dboptz.pack.saas;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
+import io.github.wadiobao.dboptz.sql.api.ParamHints;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.metadata.ColumnMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
@@ -106,11 +108,113 @@ class SaasPackSecurityTest {
                 "SELECT o.id, i.id FROM orders o JOIN invoices i ON o.id = i.order_id WHERE o.tenant_id = ?")
                 .allowed()).isFalse();
 
-        // LEFT JOIN cannot rely on ON equality to guarantee isolation of right table -> BLOCKED
+        // Hibernate-style LEFT JOIN propagates tenant isolation left -> right when left side is bound
         assertThat(eng.evaluate(
                 "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
                         + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isTrue();
+
+        // Chained LEFT JOINs propagate left -> right safely
+        assertThat(eng.evaluate(
+                "SELECT o.id, i1.id, i2.id FROM orders o "
+                        + "LEFT JOIN invoices i1 ON o.id = i1.order_id AND i1.tenant_id = o.tenant_id "
+                        + "LEFT JOIN invoices i2 ON i1.id = i2.parent_id AND i2.tenant_id = i1.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isTrue();
+
+        // LEFT JOIN with bound ON on right table is allowed ONLY when left table is ALSO bound in WHERE
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id AND i.tenant_id = ? "
+                        + "WHERE o.tenant_id = ?").allowed()).isTrue();
+
+        // Red-team: LEFT JOIN MUST NEVER propagate backward (right -> left)
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id AND i.tenant_id = ?").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id").allowed()).isFalse();
+
+        // Red-team: LEFT JOIN with OR in ON clause fails closed
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON (o.id = i.order_id AND o.tenant_id = i.tenant_id) OR i.status = 'PUBLIC' "
                         + "WHERE o.tenant_id = ?").allowed()).isFalse();
+
+        // Red-team: LEFT JOIN missing tenant condition on right table fails closed
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                        + "ON o.id = i.order_id WHERE o.tenant_id = ?").allowed()).isFalse();
+
+        // Red-team: RIGHT JOIN and FULL OUTER JOIN remain strictly fail-closed
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o RIGHT JOIN invoices i "
+                        + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isFalse();
+        assertThat(eng.evaluate(
+                "SELECT o.id, i.id FROM orders o FULL OUTER JOIN invoices i "
+                        + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id = ?").allowed()).isFalse();
+    }
+
+    @Test
+    void phase1BlocksTenantHijackUpdateEnforcesMultiTableDmlAndStrictSingleTenantIn() {
+        TenantIsolationRule defaultRule = new TenantIsolationRule(
+                "tenant_id", List.of("orders", "invoices"), List.of("plans"), false, false);
+        RuleEngine defaultEng = engine(SchemaMetadata.EMPTY, defaultRule);
+
+        // 1. Cross-tenant row hijacking via UPDATE ... SET tenant_id = ? is BLOCKED by default
+        Outcome hijack = defaultEng.evaluate(
+                "UPDATE orders SET tenant_id = ?, status = 'PAID' WHERE id = ? AND tenant_id = ?");
+        assertThat(hijack.allowed()).isFalse();
+        assertThat(hijack.violation().getMessage()).contains("cannot reassign discriminator column");
+
+        // Regular UPDATE without touching tenant_id in SET remains allowed
+        assertThat(defaultEng.evaluate(
+                "UPDATE orders SET status = 'PAID' WHERE id = ? AND tenant_id = ?").allowed()).isTrue();
+
+        // Opt-out forbidTenantColumnUpdate=false allows administrative tenant reassignment
+        TenantIsolationRule allowReassign = new TenantIsolationRule(
+                "tenant_id", List.of("orders"), List.of(), false, false, false, true);
+        assertThat(engine(SchemaMetadata.EMPTY, allowReassign)
+                .evaluate("UPDATE orders SET tenant_id = ? WHERE id = ? AND tenant_id = ?").allowed()).isTrue();
+
+        // 2. Multi-table UPDATE ... FROM and DELETE ... USING require isolation on auxiliary tenant tables
+        assertThat(defaultEng.evaluate(
+                "UPDATE orders o SET status = 'PAID' FROM invoices i "
+                        + "WHERE o.id = i.order_id AND o.tenant_id = ?").allowed()).isFalse();
+        assertThat(defaultEng.evaluate(
+                "UPDATE orders o SET status = 'PAID' FROM invoices i "
+                        + "WHERE o.id = i.order_id AND o.tenant_id = ? AND i.tenant_id = o.tenant_id")
+                .allowed()).isTrue();
+        assertThat(defaultEng.evaluate(
+                "DELETE FROM orders o USING invoices i WHERE o.id = i.order_id AND o.tenant_id = ?")
+                .allowed()).isFalse();
+        assertThat(defaultEng.evaluate(
+                "DELETE FROM orders o USING invoices i "
+                        + "WHERE o.id = i.order_id AND o.tenant_id = ? AND i.tenant_id = o.tenant_id")
+                .allowed()).isTrue();
+
+        // 3. Multi-value IN / PostgreSQL = ANY(?) allowed by default, blocked when allow-multi-tenant-in=false
+        assertThat(defaultEng.evaluate("SELECT id FROM orders WHERE tenant_id IN (?, ?)").allowed()).isTrue();
+        assertThat(defaultEng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(?)").allowed()).isTrue();
+        assertThat(defaultEng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(ARRAY[1, 2])").allowed()).isTrue();
+        // Subquery inside ANY(...) must ALWAYS be blocked
+        assertThat(defaultEng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(SELECT id FROM plans)")
+                .allowed()).isFalse();
+
+        TenantIsolationRule strictSingleTenant = new TenantIsolationRule(
+                "tenant_id", List.of("orders", "invoices"), List.of(), false, false, true, false);
+        RuleEngine strictEng = engine(SchemaMetadata.EMPTY, strictSingleTenant);
+
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id = ?").allowed()).isTrue();
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id IN (?)").allowed()).isTrue();
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id IN (?, ?)").allowed()).isFalse();
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(?)").allowed()).isFalse();
+        // Propagated multi-value constraint across JOIN is also blocked in strict single-tenant mode
+        assertThat(strictEng.evaluate(
+                "SELECT o.id, i.id FROM orders o JOIN invoices i ON o.tenant_id = i.tenant_id "
+                        + "WHERE o.tenant_id IN (1, 2)").allowed()).isFalse();
     }
 
     @Test
@@ -163,10 +267,20 @@ class SaasPackSecurityTest {
         assertThat(unknownInsert.allowed()).isFalse();
         assertThat(unknownInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
 
-        // L-1: INSERT binding literal NULL to tenant column is blocked
+        // L-1 + Sec P2 #24: INSERT binding NULL, COALESCE(NULL, NULL), or DEFAULT to tenant column is blocked
         Outcome nullTenantInsert = eng.evaluate("INSERT INTO documents (id, org_id) VALUES (1, NULL)");
         assertThat(nullTenantInsert.allowed()).isFalse();
         assertThat(nullTenantInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
+
+        Outcome coalesceNullInsert = eng.evaluate(
+                "INSERT INTO documents (id, org_id) VALUES (1, COALESCE(NULL, NULL))");
+        assertThat(coalesceNullInsert.allowed()).isFalse();
+        assertThat(coalesceNullInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
+
+        Outcome defaultTenantInsert = eng.evaluate(
+                "INSERT INTO documents (id, org_id) VALUES (1, DEFAULT)");
+        assertThat(defaultTenantInsert.allowed()).isFalse();
+        assertThat(defaultTenantInsert.violation().getRuleId()).isEqualTo("GUARD_TENANT_INSERT_REQUIRED");
     }
 
     @Test
@@ -245,5 +359,124 @@ class SaasPackSecurityTest {
                 new TenantIsolationRule("tenant_id", List.of(), List.of(), false, false));
         assertThat(tagEng.evaluate("SELECT id FROM mixed_tags").allowed()).isFalse();
         assertThat(tagEng.evaluate("SELECT id FROM mixed_tags WHERE org_id = ?").allowed()).isTrue();
+    }
+
+    @Test
+    void waveBRedTeamBlocksWritableCteMaskingCopyMultiDropAndThreePartNames() {
+        TenantIsolationRule isolation = new TenantIsolationRule(
+                "tenant_id", List.of("public.orders", "invoices"), List.of("public.plans"), false, false);
+        TenantInsertRequiredRule insertRequired = new TenantInsertRequiredRule(isolation);
+        RuleEngine eng = engine(SchemaMetadata.EMPTY, isolation, insertRequired);
+        RuleEngine insertOnlyEng = engine(SchemaMetadata.EMPTY, insertRequired);
+
+        // Security P0 #5: Sibling tenant-scoped writable CTE must NEVER mask ON CONFLICT DO UPDATE / MERGE
+        assertThat(eng.evaluate(
+                "WITH ok AS (UPDATE orders SET status = 'x' WHERE id = 0 AND tenant_id = ?) "
+                        + "INSERT INTO orders (id, tenant_id, status) VALUES (42, 999, 'pwned') "
+                        + "ON CONFLICT (id) DO UPDATE SET status = 'pwned', tenant_id = 1").allowed())
+                .isFalse();
+        assertThat(eng.evaluate(
+                "WITH ok AS (DELETE FROM orders WHERE id = 0 AND tenant_id = ?) "
+                        + "MERGE INTO orders o USING plans p ON o.id = p.id WHEN MATCHED THEN DELETE").allowed())
+                .isFalse();
+
+        // Security P0 #6: PostgreSQL COPY TO / COPY FROM blocked fail-closed across both SaaS rules
+        assertThat(eng.evaluate("COPY orders TO STDOUT").allowed()).isFalse();
+        assertThat(eng.evaluate("COPY orders TO '/tmp/x'").allowed()).isFalse();
+        assertThat(eng.evaluate("COPY (SELECT id FROM orders) TO STDOUT").allowed()).isFalse();
+        assertThat(eng.evaluate("COPY orders FROM STDIN").allowed()).isFalse();
+        assertThat(eng.evaluate("COPY orders (id, tenant_id) FROM STDIN").allowed()).isFalse();
+        assertThat(insertOnlyEng.evaluate("COPY orders FROM STDIN").allowed()).isFalse();
+        assertThat(insertOnlyEng.evaluate("COPY orders (id, tenant_id) FROM STDIN").allowed()).isFalse();
+        // Exempt table COPY TO remains allowed when no tenant table is touched
+        assertThat(eng.evaluate("COPY plans TO STDOUT").allowed()).isTrue();
+
+        // Security P0 #7: Multi-table DROP TABLE blocks when any listed table is tenant-scoped
+        assertThat(eng.evaluate("DROP TABLE plans, orders").allowed()).isFalse();
+        assertThat(eng.evaluate("DROP TABLE plans, public.orders").allowed()).isFalse();
+
+        // Security P1 #16: 3-part catalog.schema.table matches 2-part schema.table config
+        assertThat(eng.evaluate("SELECT id FROM mydb.public.orders").allowed()).isFalse();
+        assertThat(eng.evaluate("DELETE FROM mydb.public.orders WHERE id = 1").allowed()).isFalse();
+        assertThat(eng.evaluate("SELECT id FROM mydb.public.orders WHERE tenant_id = ?").allowed()).isTrue();
+
+        TenantIsolationRule enforceAll = new TenantIsolationRule(
+                "tenant_id", List.of(), List.of("public.plans"), true, false);
+        RuleEngine enforceAllEng = engine(SchemaMetadata.EMPTY, enforceAll);
+        assertThat(enforceAllEng.evaluate("SELECT id FROM mydb.public.plans").allowed()).isTrue();
+        assertThat(enforceAllEng.evaluate("SELECT id FROM mydb.public.orders").allowed()).isFalse();
+    }
+
+    @Test
+    void runtimeOptzTenantContextBlocksCrossTenantIdorLiteralsParamsJoinsAndMultiRowInserts() {
+        TenantIsolationRule isolation = new TenantIsolationRule(
+                "tenant_id", List.of("orders", "invoices"), List.of("plans"), false, false);
+        TenantInsertRequiredRule insertRequired = new TenantInsertRequiredRule(isolation);
+        RuleEngine eng = engine(SchemaMetadata.EMPTY, isolation, insertRequired);
+
+        // When OptzTenantContext is inactive and require-tenant-context=false, AST-only mode works as before.
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = 2").allowed()).isTrue();
+
+        try (OptzTenantContext.Scope ignored = OptzTenantContext.open(1L)) {
+            // Matching scalar literal -> allowed
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = 1").allowed()).isTrue();
+            assertThat(eng.evaluate(
+                    "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                            + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = 1").allowed())
+                    .isTrue();
+
+            // Cross-tenant literal IDOR -> blocked!
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = 2").allowed()).isFalse();
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id IN (1, 2)").allowed()).isFalse();
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(ARRAY[1, 2])").allowed()).isFalse();
+            assertThat(eng.evaluate("UPDATE orders SET status = 'X' WHERE id = 9 AND tenant_id = 2").allowed())
+                    .isFalse();
+            assertThat(eng.evaluate("DELETE FROM orders WHERE id = 9 AND tenant_id = 2").allowed()).isFalse();
+            assertThat(eng.evaluate(
+                    "SELECT o.id, i.id FROM orders o JOIN invoices i "
+                            + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = 2").allowed())
+                    .isFalse();
+
+            // Parameterised queries verified via literal-free ParamHints
+            ParamHints matched1 = new ParamHints(java.util.Set.of(), Map.of(), Map.of(),
+                    java.util.Set.of(1), java.util.Set.of());
+            ParamHints mismatched1 = new ParamHints(java.util.Set.of(), Map.of(), Map.of(),
+                    java.util.Set.of(), java.util.Set.of(1));
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ?", matched1).allowed()).isTrue();
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ?", mismatched1).allowed()).isFalse();
+            // Unverified/unbound parameter fails closed when OptzTenantContext is active
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ?", ParamHints.EMPTY).allowed()).isFalse();
+            // Named parameter (:tenantId) cannot be verified via positional JDBC hints -> fail closed
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = :tenantId", matched1).allowed()).isFalse();
+
+            // INSERT anti-IDOR: single-row & multi-row VALUES
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (10, 1)").allowed()).isTrue();
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (10, 2)").allowed()).isFalse();
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (10, 1), (11, 2)").allowed()).isFalse();
+
+            ParamHints matched2 = new ParamHints(java.util.Set.of(), Map.of(), Map.of(),
+                    java.util.Set.of(2), java.util.Set.of());
+            ParamHints mismatched2 = new ParamHints(java.util.Set.of(), Map.of(), Map.of(),
+                    java.util.Set.of(), java.util.Set.of(2));
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (?, ?)", matched2).allowed()).isTrue();
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (?, ?)", mismatched2).allowed())
+                    .isFalse();
+
+            // Global/exempt table stays unaffected
+            assertThat(eng.evaluate("SELECT id FROM plans").allowed()).isTrue();
+        }
+
+        // Strict require-tenant-context=true blocks when OptzTenantContext is not bound
+        List<SqlRule> strictRules = new SaasRulePack().createRules(new io.github.wadiobao.dboptz.kernel.api.pack.RulePackConfig(Map.of(
+                "enabled", true,
+                "tenant-tables", List.of("orders"),
+                "require-tenant-context", true)));
+        RuleEngine strictEng = engine(SchemaMetadata.EMPTY, strictRules.toArray(SqlRule[]::new));
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id = 1").allowed()).isFalse();
+        assertThat(strictEng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (1, 1)").allowed()).isFalse();
+        try (OptzTenantContext.Scope ignored = OptzTenantContext.open(1L)) {
+            assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id = 1").allowed()).isTrue();
+            assertThat(strictEng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (1, 1)").allowed()).isTrue();
+        }
     }
 }

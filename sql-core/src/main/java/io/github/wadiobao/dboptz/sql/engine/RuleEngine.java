@@ -48,6 +48,8 @@ public final class RuleEngine {
 
     private final SqlStatementParser parser;
     private final RuleRegistry registry;
+    private final SqlRule[] rulesArray;
+    private final Mode[] staticModes;
     private final ModeResolver modes;
     private final Clock clock;
     private final RuntimeControl runtimeControl;
@@ -125,6 +127,12 @@ public final class RuleEngine {
         this.parser = Objects.requireNonNull(parser, "parser");
         this.registry = Objects.requireNonNull(registry, "registry");
         this.modes = Objects.requireNonNull(modes, "modes");
+        List<SqlRule> ruleList = this.registry.rules();
+        this.rulesArray = ruleList.toArray(new SqlRule[0]);
+        this.staticModes = new Mode[this.rulesArray.length];
+        for (int i = 0; i < this.rulesArray.length; i++) {
+            this.staticModes[i] = this.modes.modeOf(this.rulesArray[i]);
+        }
         this.clock = Objects.requireNonNull(clock, "clock");
         this.runtimeControl = Objects.requireNonNull(runtimeControl, "runtimeControl");
         this.schemaMetadata = Objects.requireNonNull(schemaMetadata, "schemaMetadata");
@@ -225,7 +233,10 @@ public final class RuleEngine {
 
         OptzBypass.Scope bypass = OptzBypass.current();
         if (bypass != null && bypass.suppressAll()) {
-            String id = Fingerprints.hash(sql == null ? "" : sql);
+            String cachedId = (parser instanceof CachingSqlParser caching)
+                    ? caching.cachedFingerprintIfPresent(sql)
+                    : null;
+            String id = cachedId != null ? cachedId : Fingerprints.hash(sql == null ? "" : sql);
             safeRecordBypass("all");
             safeRecordEvaluation(true);
             return new Outcome(List.of(bypassNotice(id, "all", bypass.reason())), null);
@@ -260,8 +271,13 @@ public final class RuleEngine {
 
         // Lazily allocated so clean queries (99%+ of traffic) allocate zero ArrayList instances.
         List<Finding> findings = null;
-        RuleContext context = new RuleContext(info, id, schemaMetadata, paramHints, dialect);
-        for (SqlRule rule : registry.rules()) {
+        SchemaMetadata evalSchema = schemaMetadata == SchemaMetadata.EMPTY
+                ? SchemaMetadata.EMPTY
+                : new PerQueryMemoizingSchema(schemaMetadata);
+        RuleContext context = new RuleContext(info, id, evalSchema, paramHints, dialect);
+        boolean hasRuntimeOverrides = runtimeControl.hasOverrides();
+        for (int i = 0; i < rulesArray.length; i++) {
+            SqlRule rule = rulesArray[i];
             if (bypass != null && bypass.suppresses(rule.id())) {
                 safeRecordBypass("rule");
                 if (findings == null) {
@@ -270,7 +286,7 @@ public final class RuleEngine {
                 findings.add(bypassNotice(id, rule.id(), bypass.reason()));
                 continue;
             }
-            Mode mode = runtimeControl.effectiveMode(rule, modes);
+            Mode mode = resolveRuleMode(i, rule, hasRuntimeOverrides);
             if (mode == Mode.OFF) {
                 continue;
             }
@@ -285,7 +301,7 @@ public final class RuleEngine {
                 if (mode == Mode.ENFORCE && rule.category() == RuleCategory.GUARD) {
                     findings.add(finding(rule.id(), Severity.ERROR, mode, id, "rule failed while analysing", null));
                     return blocked(findings, rule.id(), Reason.ANALYSIS_ERROR, id,
-                            "Statement blocked: a security rule failed while analysing it");
+                            "Statement blocked: a security rule failed while analysing it", info);
                 }
                 findings.add(finding(rule.id(), Severity.WARN, mode, id, "rule failed to evaluate", null));
                 continue;
@@ -303,12 +319,12 @@ public final class RuleEngine {
                         findings.add(dryRunNotice(rule.id(), id));
                     } else {
                         return blocked(findings, rule.id(), Reason.RULE_VIOLATION, id,
-                                "Statement blocked by rule " + rule.id() + ": " + detected.message());
+                                "Statement blocked by rule " + rule.id() + ": " + detected.message(), info);
                     }
                 }
             }
         }
-        return new Outcome(findings == null ? List.of() : findings, null);
+        return new Outcome(findings == null ? List.of() : findings, null, info);
     }
 
     private static boolean analysable(SqlStatementInfo info) {
@@ -349,7 +365,7 @@ public final class RuleEngine {
         if (enforcingGuard != null) {
             findings.add(finding(enforcingGuard.id(), Severity.ERROR, Mode.ENFORCE, id, "statement " + why, null));
             return blocked(findings, enforcingGuard.id(), Reason.UNPARSEABLE, id,
-                    "Statement blocked: it could not be analysed (" + info.status() + ")");
+                    "Statement blocked: it could not be analysed (" + info.status() + ")", info);
         }
         if (suppressedGuard && bypass != null) {
             safeRecordBypass("rule");
@@ -357,7 +373,7 @@ public final class RuleEngine {
         }
         findings.add(finding("ENGINE_UNANALYSABLE", Severity.WARN, Mode.OBSERVE, id,
                 "statement " + why + "; rules were skipped", null));
-        return new Outcome(findings, null);
+        return new Outcome(findings, null, info);
     }
 
     private Outcome failure(List<Finding> findings, String id, String message) {
@@ -366,18 +382,24 @@ public final class RuleEngine {
                         && runtimeControl.effectiveMode(r, modes) == Mode.ENFORCE);
         if (enforcesGuard) {
             findings.add(finding(ENGINE, Severity.ERROR, Mode.ENFORCE, id, message, null));
-            return blocked(findings, ENGINE, Reason.ANALYSIS_ERROR, id, "Statement blocked: " + message);
+            return blocked(findings, ENGINE, Reason.ANALYSIS_ERROR, id, "Statement blocked: " + message, null);
         }
         findings.add(finding(ENGINE, Severity.WARN, Mode.OBSERVE, id, message, null));
         return new Outcome(findings, null);
     }
 
-    private Outcome blocked(List<Finding> findings, String ruleId, Reason reason, String id, String message) {
+    private Outcome blocked(
+            List<Finding> findings,
+            String ruleId,
+            Reason reason,
+            String id,
+            String message,
+            SqlStatementInfo info) {
         if (runtimeControl.isDryRun()) {
             findings.add(dryRunNotice(ruleId, id));
-            return new Outcome(findings, null);
+            return new Outcome(findings, null, info);
         }
-        return new Outcome(findings, new SqlGuardViolationException(ruleId, reason, id, dialect.id(), message));
+        return new Outcome(findings, new SqlGuardViolationException(ruleId, reason, id, dialect.id(), message), info);
     }
 
     private Finding dryRunNotice(String ruleId, String id) {
@@ -394,11 +416,70 @@ public final class RuleEngine {
                 "bypassed (" + scope + "): " + safeReason, null);
     }
 
+    private Mode resolveRuleMode(int index, SqlRule rule, boolean hasRuntimeOverrides) {
+        if (!hasRuntimeOverrides) {
+            return staticModes[index];
+        }
+        Mode override = runtimeControl.overrideFor(rule.id());
+        if (override != null) {
+            return override;
+        }
+        return staticModes[index];
+    }
+
+    /**
+     * Lightweight single-query memoizing wrapper around {@link SchemaMetadata} so multiple rules
+     * evaluating the same statement resolve each table at most once without changing {@link RuleContext}.
+     */
+    private static final class PerQueryMemoizingSchema implements SchemaMetadata {
+
+        private final SchemaMetadata delegate;
+        private java.util.HashMap<String, java.util.Optional<io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata>> cache;
+
+        PerQueryMemoizingSchema(SchemaMetadata delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public java.util.Optional<io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata> findTable(
+                String schema, String tableName) {
+            if (tableName == null) {
+                return java.util.Optional.empty();
+            }
+            String key = schema == null ? tableName : schema + '\u0000' + tableName;
+            if (cache == null) {
+                cache = new java.util.HashMap<>(4);
+            } else {
+                java.util.Optional<io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata> hit = cache.get(key);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+            java.util.Optional<io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata> loaded =
+                    delegate.findTable(schema, tableName);
+            cache.put(key, loaded);
+            return loaded;
+        }
+    }
+
     private static String sanitizeControlChars(String text) {
-        StringBuilder out = new StringBuilder(text.length());
-        for (int i = 0; i < text.length(); i++) {
+        int len = text.length();
+        int firstUnsafe = -1;
+        for (int i = 0; i < len; i++) {
             char c = text.charAt(i);
-            out.append(Character.isISOControl(c) ? ' ' : c);
+            if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
+                firstUnsafe = i;
+                break;
+            }
+        }
+        if (firstUnsafe < 0) {
+            return text;
+        }
+        StringBuilder out = new StringBuilder(len);
+        out.append(text, 0, firstUnsafe);
+        for (int i = firstUnsafe; i < len; i++) {
+            char c = text.charAt(i);
+            out.append((Character.isISOControl(c) || c == '\u2028' || c == '\u2029') ? ' ' : c);
         }
         return out.toString();
     }

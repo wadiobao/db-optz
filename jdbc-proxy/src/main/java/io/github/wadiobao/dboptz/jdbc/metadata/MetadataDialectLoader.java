@@ -37,16 +37,20 @@ public final class MetadataDialectLoader {
         }
     };
 
-    private MetadataDialectLoader() {
-    }
-
-    /** Discovers all registered {@link MetadataDialect} providers ordered by descending priority. */
-    public static List<MetadataDialect> discoverAll() {
-        return ServiceLoader.load(MetadataDialect.class).stream()
+    private static final class Holder {
+        static final List<MetadataDialect> DISCOVERED = ServiceLoader.load(MetadataDialect.class).stream()
                 .map(ServiceLoader.Provider::get)
                 .sorted(Comparator.comparingInt(MetadataDialect::priority).reversed()
                         .thenComparing(MetadataDialect::dialectId))
                 .toList();
+    }
+
+    private MetadataDialectLoader() {
+    }
+
+    /** Discovers all registered {@link MetadataDialect} providers ordered by descending priority (cached). */
+    public static List<MetadataDialect> discoverAll() {
+        return Holder.DISCOVERED;
     }
 
     /** Returns the highest-priority discovered dialect, or {@link #NOOP} if none is present. */

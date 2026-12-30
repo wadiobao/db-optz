@@ -13,7 +13,6 @@ import io.github.wadiobao.dboptz.sql.internal.parse.JSqlParserBackend;
 import java.util.Comparator;
 import java.util.Objects;
 import java.util.ServiceLoader;
-import java.util.function.Function;
 
 /**
  * Standard {@link SqlStatementParser} combining length/blank guards, weight-bounded caching via
@@ -26,14 +25,22 @@ import java.util.function.Function;
  */
 public final class CachingSqlParser implements SqlStatementParser {
 
-    /** Fixed per-entry object overhead (bytes) included when cacheMaxWeight >= 4096. */
-    private static final int ENTRY_OVERHEAD_WEIGHT = 512;
+    /**
+     * Fixed per-entry object overhead (bytes) included when cacheMaxWeight >= 4096, accounting
+     * for {@link SqlStatementInfo} AST summary collections alongside the raw SQL key.
+     */
+    private static final int ENTRY_OVERHEAD_WEIGHT = 2_048;
+
+    private static final class DefaultBackendHolder {
+        static final SqlParserBackend INSTANCE = ServiceLoader.load(SqlParserBackend.class).stream()
+                .map(ServiceLoader.Provider::get)
+                .max(Comparator.comparingInt(SqlParserBackend::priority))
+                .orElse(JSqlParserBackend.INSTANCE);
+    }
 
     private final ParserConfig config;
     private final SqlParserBackend backend;
     private final OptzCache<String, SqlStatementInfo> cache;
-    /** Pre-bound loader eliminates per-call lambda allocation on warm cache hits. */
-    private final Function<String, SqlStatementInfo> loader = this::parseUncached;
 
     /**
      * Creates a parser with explicit backend and cache factory.
@@ -89,10 +96,19 @@ public final class CachingSqlParser implements SqlStatementParser {
      * @return selected {@link SqlParserBackend}; never {@code null}
      */
     public static SqlParserBackend discoverDefaultBackend() {
-        return ServiceLoader.load(SqlParserBackend.class).stream()
-                .map(ServiceLoader.Provider::get)
-                .max(Comparator.comparingInt(SqlParserBackend::priority))
-                .orElse(JSqlParserBackend.INSTANCE);
+        return DefaultBackendHolder.INSTANCE;
+    }
+
+    /**
+     * Zero-hash fast-path lookup returning the cached SHA-256 fingerprint when {@code sql} is
+     * already present in the summary cache, or {@code null} on cache miss.
+     */
+    String cachedFingerprintIfPresent(String sql) {
+        if (sql == null || sql.isBlank() || sql.length() > config.maxSqlLength()) {
+            return null;
+        }
+        SqlStatementInfo cached = cache.getIfPresent(sql);
+        return cached != null ? cached.fingerprint() : null;
     }
 
     /**
@@ -113,7 +129,17 @@ public final class CachingSqlParser implements SqlStatementParser {
             return SqlStatementInfo.failed(ParseStatus.TOO_LONG,
                     "sql longer than " + config.maxSqlLength() + " characters");
         }
-        return cache.get(sql, loader);
+        SqlStatementInfo cached = cache.getIfPresent(sql);
+        if (cached != null) {
+            return cached;
+        }
+        SqlStatementInfo parsed = parseUncached(sql);
+        // Never cache transient TIMEOUT results: doing so under expireAfterAccess would poison
+        // legitimate queries into permanent fail-closed DoS whenever retries keep refreshing TTL.
+        if (parsed.status() != ParseStatus.TIMEOUT) {
+            cache.put(sql, parsed);
+        }
+        return parsed;
     }
 
     @Override

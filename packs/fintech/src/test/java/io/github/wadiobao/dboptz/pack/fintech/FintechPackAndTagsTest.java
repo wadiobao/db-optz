@@ -40,6 +40,30 @@ class FintechPackAndTagsTest {
                 "pii-blocking", true)));
         assertThat(rules).extracting(SqlRule::id)
                 .containsExactly("GUARD_LEDGER_APPEND_ONLY", "GUARD_PII_COLUMN_ACCESS");
+
+        List<SqlRule> fullRules = pack.createRules(new RulePackConfig(Map.of(
+                "ledger-tables", List.of("ledger_entries"),
+                "balance-columns", List.of("wallets.balance"),
+                "optimistic-lock-columns", List.of("version"),
+                "pii-enabled", true,
+                "pii-blocking", false,
+                "pii-max-export-rows", 100,
+                "pii-audit-reads", true,
+                "pii-ignore-count-and-null-checks", true)));
+        assertThat(fullRules).extracting(SqlRule::id)
+                .containsExactlyInAnyOrder(
+                        "GUARD_LEDGER_APPEND_ONLY",
+                        "GUARD_BALANCE_ATOMIC_UPDATE",
+                        "LINT_PII_COLUMN_ACCESS",
+                        "GUARD_PII_BULK_EXPORT",
+                        "AUDIT_PII_READ");
+        assertThat(pack.knownRuleIds()).containsExactlyInAnyOrder(
+                "GUARD_LEDGER_APPEND_ONLY",
+                "GUARD_BALANCE_ATOMIC_UPDATE",
+                "GUARD_PII_COLUMN_ACCESS",
+                "LINT_PII_COLUMN_ACCESS",
+                "GUARD_PII_BULK_EXPORT",
+                "AUDIT_PII_READ");
     }
 
     @Test

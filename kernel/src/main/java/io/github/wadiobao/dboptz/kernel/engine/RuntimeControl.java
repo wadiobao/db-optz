@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Lock-free runtime kill-switch and live mode override controller shared across all {@code db-optz}
@@ -22,6 +23,9 @@ public final class RuntimeControl {
     private final AtomicBoolean enabled;
     private final AtomicBoolean dryRun;
     private final ConcurrentHashMap<String, Mode> modeOverrides = new ConcurrentHashMap<>();
+    private final Object overrideWriteLock = new Object();
+    private final AtomicLong configEpoch = new AtomicLong(0L);
+    private volatile boolean hasOverrides;
 
     public RuntimeControl(boolean enabled, boolean dryRun) {
         this.enabled = new AtomicBoolean(enabled);
@@ -33,6 +37,16 @@ public final class RuntimeControl {
         return new RuntimeControl(true, dryRun);
     }
 
+    /**
+     * Monotonically increasing counter bumped on every live control mutation (kill-switch,
+     * dry-run, or mode override), enabling cheap validity checks on cached proxy decisions.
+     *
+     * @since 0.5.0
+     */
+    public long configEpoch() {
+        return configEpoch.get();
+    }
+
     /** Returns {@code true} if evaluation is active. */
     public boolean isEnabled() {
         return enabled.get();
@@ -41,6 +55,7 @@ public final class RuntimeControl {
     /** Sets the global kill-switch without restarting the JVM. */
     public void setEnabled(boolean enabled) {
         this.enabled.set(enabled);
+        this.configEpoch.incrementAndGet();
     }
 
     /** Returns {@code true} if blocking decisions are downgraded to dry-run notices. */
@@ -51,6 +66,7 @@ public final class RuntimeControl {
     /** Updates the live {@code dryRun} flag. */
     public void setDryRun(boolean dryRun) {
         this.dryRun.set(dryRun);
+        this.configEpoch.incrementAndGet();
     }
 
     /** Overrides the {@link Mode} of a single rule at runtime, or clears it when {@code mode == null}. */
@@ -60,30 +76,39 @@ public final class RuntimeControl {
         if (key.isEmpty()) {
             throw new IllegalArgumentException("ruleId must not be blank");
         }
-        if (mode == null) {
-            modeOverrides.remove(key);
-        } else {
-            if (!modeOverrides.containsKey(key) && modeOverrides.size() >= MAX_MODE_OVERRIDES) {
-                throw new IllegalStateException(
-                        "runtime mode override limit reached (" + MAX_MODE_OVERRIDES + ")");
+        synchronized (overrideWriteLock) {
+            if (mode == null) {
+                modeOverrides.remove(key);
+                hasOverrides = !modeOverrides.isEmpty();
+            } else {
+                if (!modeOverrides.containsKey(key) && modeOverrides.size() >= MAX_MODE_OVERRIDES) {
+                    throw new IllegalStateException(
+                            "runtime mode override limit reached (" + MAX_MODE_OVERRIDES + ")");
+                }
+                modeOverrides.put(key, mode);
+                hasOverrides = true;
             }
-            modeOverrides.put(key, mode);
+            configEpoch.incrementAndGet();
         }
     }
 
     /** Clears all runtime per-rule mode overrides. */
     public void clearModeOverrides() {
-        modeOverrides.clear();
+        synchronized (overrideWriteLock) {
+            modeOverrides.clear();
+            hasOverrides = false;
+            configEpoch.incrementAndGet();
+        }
     }
 
     /** Returns {@code true} if any per-rule runtime override is currently active. */
     public boolean hasOverrides() {
-        return !modeOverrides.isEmpty();
+        return hasOverrides;
     }
 
     /** Zero-allocation lookup of a runtime override by already-normalised uppercase rule ID. */
     public Mode overrideFor(String normalizedUpperRuleId) {
-        if (modeOverrides.isEmpty()) {
+        if (!hasOverrides) {
             return null;
         }
         return modeOverrides.get(normalizedUpperRuleId);
@@ -91,7 +116,7 @@ public final class RuntimeControl {
 
     /** Returns an immutable snapshot of active runtime per-rule mode overrides. */
     public Map<String, Mode> modeOverrides() {
-        if (modeOverrides.isEmpty()) {
+        if (!hasOverrides) {
             return Map.of();
         }
         return Map.copyOf(modeOverrides);
@@ -99,7 +124,7 @@ public final class RuntimeControl {
 
     /** Resolves the effective mode of {@code rule}, preferring runtime overrides over static config. */
     public Mode effectiveMode(OptzRule rule, ModeResolver baseResolver) {
-        if (modeOverrides.isEmpty()) {
+        if (!hasOverrides) {
             return baseResolver.modeOf(rule);
         }
         String id = rule.id();

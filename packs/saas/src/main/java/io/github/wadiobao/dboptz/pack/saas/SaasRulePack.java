@@ -37,9 +37,14 @@ public final class SaasRulePack implements RulePack {
         boolean enforceAll = config.getBoolean("enforce-all-tables", false);
         boolean failClosedUnknown = config.getBoolean("fail-closed-on-unknown-table", false);
         boolean requireInsert = config.getBoolean("require-insert-column", true);
+        boolean forbidTenantUpdate = config.getBoolean("forbid-tenant-column-update", true);
+        boolean allowMultiTenantIn = config.getBoolean("allow-multi-tenant-in", true);
+        boolean verifyTenantContext = config.getBoolean("verify-tenant-context", true);
+        boolean requireTenantContext = config.getBoolean("require-tenant-context", false);
 
         TenantIsolationRule isolation = new TenantIsolationRule(
-                tenantCol, tenantTables, exemptTables, enforceAll, failClosedUnknown);
+                tenantCol, tenantTables, exemptTables, enforceAll, failClosedUnknown,
+                forbidTenantUpdate, allowMultiTenantIn, verifyTenantContext, requireTenantContext);
         List<SqlRule> rules = new ArrayList<>();
         rules.add(isolation);
         if (requireInsert) {

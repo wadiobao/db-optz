@@ -177,7 +177,8 @@ public final class DbOptzDataSourceBeanPostProcessor
                 engine,
                 publisher,
                 explainAnalyzer,
-                props.getTransaction().toTransactionMonitorConfig());
+                props.getTransaction().toTransactionMonitorConfig(),
+                props.getDatasource().isAllowVendorUnwrap());
     }
 
     private record DialectTriple(

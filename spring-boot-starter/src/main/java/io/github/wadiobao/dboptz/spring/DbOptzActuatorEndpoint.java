@@ -53,13 +53,14 @@ public final class DbOptzActuatorEndpoint {
     private final SqlStatementParser parser;
     private final FindingPublisher publisher;
     private final Set<String> allowedRuleIds;
+    private final boolean allowWrite;
 
     public DbOptzActuatorEndpoint(
             RuntimeControl runtimeControl,
             RuleRegistry registry,
             ModeResolver baseModeResolver,
             SqlStatementParser parser) {
-        this(runtimeControl, registry, baseModeResolver, parser, null, Set.of());
+        this(runtimeControl, registry, baseModeResolver, parser, null, Set.of(), false);
     }
 
     public DbOptzActuatorEndpoint(
@@ -68,7 +69,7 @@ public final class DbOptzActuatorEndpoint {
             ModeResolver baseModeResolver,
             SqlStatementParser parser,
             @Nullable FindingPublisher publisher) {
-        this(runtimeControl, registry, baseModeResolver, parser, publisher, Set.of());
+        this(runtimeControl, registry, baseModeResolver, parser, publisher, Set.of(), false);
     }
 
     public DbOptzActuatorEndpoint(
@@ -78,11 +79,23 @@ public final class DbOptzActuatorEndpoint {
             SqlStatementParser parser,
             @Nullable FindingPublisher publisher,
             Set<String> extraKnownRuleIds) {
+        this(runtimeControl, registry, baseModeResolver, parser, publisher, extraKnownRuleIds, false);
+    }
+
+    public DbOptzActuatorEndpoint(
+            RuntimeControl runtimeControl,
+            RuleRegistry registry,
+            ModeResolver baseModeResolver,
+            SqlStatementParser parser,
+            @Nullable FindingPublisher publisher,
+            Set<String> extraKnownRuleIds,
+            boolean allowWrite) {
         this.runtimeControl = Objects.requireNonNull(runtimeControl, "runtimeControl");
         this.registry = Objects.requireNonNull(registry, "registry");
         this.baseModeResolver = Objects.requireNonNull(baseModeResolver, "baseModeResolver");
         this.parser = Objects.requireNonNull(parser, "parser");
         this.publisher = publisher;
+        this.allowWrite = allowWrite;
         Set<String> known = new HashSet<>();
         for (SqlRule rule : registry.rules()) {
             known.add(rule.id().toUpperCase(Locale.ROOT));
@@ -121,6 +134,7 @@ public final class DbOptzActuatorEndpoint {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("enabled", runtimeControl.isEnabled());
         out.put("dryRun", runtimeControl.isDryRun());
+        out.put("allowWrite", allowWrite);
         out.put("modeOverrides", runtimeControl.modeOverrides());
         out.put("rules", rules);
         out.put("parserCache", cache);
@@ -135,6 +149,36 @@ public final class DbOptzActuatorEndpoint {
             @Nullable String ruleId,
             @Nullable Mode mode,
             @Nullable Boolean clearOverrides) {
+        if (!allowWrite) {
+            LOG.warn("db-optz Actuator write operation rejected because db-optz.actuator.allow-write=false");
+            auditControlChange("Actuator write operation rejected: db-optz.actuator.allow-write=false");
+            throw new IllegalStateException(
+                    "db-optz Actuator write operations are disabled (set db-optz.actuator.allow-write=true to enable)");
+        }
+
+        // Validate ALL parameters before mutating any RuntimeControl state so rejected requests
+        // never leave partial mutations behind.
+        String normalizedRuleId = null;
+        if (ruleId != null) {
+            normalizedRuleId = sanitize(ruleId).trim().toUpperCase(Locale.ROOT);
+            if (normalizedRuleId.isEmpty()) {
+                throw new IllegalArgumentException("ruleId must not be blank");
+            }
+            if (!allowedRuleIds.contains(normalizedRuleId)) {
+                throw new IllegalArgumentException("Unknown ruleId: " + normalizedRuleId);
+            }
+        } else if (mode != null) {
+            throw new IllegalArgumentException("mode requires ruleId to be specified");
+        }
+        if (normalizedRuleId != null && mode != null && !Boolean.TRUE.equals(clearOverrides)) {
+            Map<String, Mode> currentOverrides = runtimeControl.modeOverrides();
+            if (!currentOverrides.containsKey(normalizedRuleId)
+                    && currentOverrides.size() >= RuntimeControl.MAX_MODE_OVERRIDES) {
+                throw new IllegalStateException(
+                        "runtime mode override limit reached (" + RuntimeControl.MAX_MODE_OVERRIDES + ")");
+            }
+        }
+
         if (enabled != null) {
             runtimeControl.setEnabled(enabled);
             LOG.warn("db-optz runtime kill-switch updated via Actuator: enabled={}", enabled);
@@ -150,14 +194,10 @@ public final class DbOptzActuatorEndpoint {
             LOG.warn("db-optz runtime per-rule mode overrides cleared via Actuator");
             auditControlChange("per-rule mode overrides cleared via Actuator");
         }
-        if (ruleId != null && !ruleId.isBlank()) {
-            String normalized = sanitize(ruleId).trim().toUpperCase(Locale.ROOT);
-            if (!allowedRuleIds.contains(normalized)) {
-                throw new IllegalArgumentException("Unknown ruleId: " + normalized);
-            }
-            runtimeControl.overrideRuleMode(normalized, mode);
-            LOG.warn("db-optz runtime rule mode updated via Actuator: ruleId={} mode={}", normalized, mode);
-            auditControlChange("rule mode updated via Actuator: ruleId=" + normalized + " mode=" + mode);
+        if (normalizedRuleId != null) {
+            runtimeControl.overrideRuleMode(normalizedRuleId, mode);
+            LOG.warn("db-optz runtime rule mode updated via Actuator: ruleId={} mode={}", normalizedRuleId, mode);
+            auditControlChange("rule mode updated via Actuator: ruleId=" + normalizedRuleId + " mode=" + mode);
         }
         return status();
     }
@@ -182,7 +222,7 @@ public final class DbOptzActuatorEndpoint {
         StringBuilder sb = new StringBuilder(max);
         for (int i = 0; i < max; i++) {
             char c = raw.charAt(i);
-            sb.append(Character.isISOControl(c) ? ' ' : c);
+            sb.append((Character.isISOControl(c) || c == '\u2028' || c == '\u2029') ? ' ' : c);
         }
         return sb.toString();
     }

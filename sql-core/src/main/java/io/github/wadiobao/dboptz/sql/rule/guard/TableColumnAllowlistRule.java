@@ -3,10 +3,12 @@ package io.github.wadiobao.dboptz.sql.rule.guard;
 import io.github.wadiobao.dboptz.sql.api.ColumnRef;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
+import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.kernel.api.RuleResult;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.StatementInfo;
+import io.github.wadiobao.dboptz.sql.api.StatementKind;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -97,7 +99,7 @@ public final class TableColumnAllowlistRule implements SqlRule {
     }
 
     private RuleResult checkStatement(StatementInfo statement) {
-        Set<String> referencedTables = new HashSet<>();
+        Set<String> referencedTables = null;
         for (String rawTable : statement.tables()) {
             String normalized = normalizeIdentifier(rawTable);
             if (!allowedTables.contains(normalized)) {
@@ -105,7 +107,15 @@ public final class TableColumnAllowlistRule implements SqlRule {
                         "table is not on the allow-list: " + sanitizeForMessage(normalized),
                         "Only access tables configured in the allow-list");
             }
-            referencedTables.add(normalized);
+            if (!allowedColumnsByTable.isEmpty()) {
+                if (referencedTables == null) {
+                    referencedTables = new HashSet<>(statement.tables().size() * 2);
+                }
+                referencedTables.add(normalized);
+            }
+        }
+        if (allowedColumnsByTable.isEmpty() || referencedTables == null) {
+            return RuleResult.pass();
         }
 
         Set<String> restrictedTables = new HashSet<>();
@@ -124,16 +134,46 @@ public final class TableColumnAllowlistRule implements SqlRule {
                     "Explicitly list only the allowed columns");
         }
 
+        // Positional INSERT (without explicit target column list) can write arbitrary disallowed
+        // columns by ordinal position and must be blocked fail-closed on restricted tables.
+        for (QueryScopeInfo scope : statement.scopes()) {
+            if (scope.kind() == StatementKind.INSERT && !scope.hasExplicitInsertColumns()) {
+                for (String rawTable : scope.tables()) {
+                    String normalized = normalizeIdentifier(rawTable);
+                    if (restrictedTables.contains(normalized)) {
+                        return RuleResult.block(
+                                "positional INSERT without an explicit column list is not permitted on restricted table "
+                                        + sanitizeForMessage(normalized),
+                                "Explicitly list only the allowed target columns in the INSERT statement");
+                    }
+                }
+            }
+        }
+
         for (ColumnRef ref : statement.columns()) {
             String normalizedColumn = normalizeIdentifier(ref.column());
             if (ref.table() != null) {
                 String normalizedTable = normalizeIdentifier(ref.table());
                 Set<String> allowedCols = allowedColumnsByTable.get(normalizedTable);
-                if (allowedCols != null && !allowedCols.contains(normalizedColumn)) {
-                    return RuleResult.block(
-                            "column is not on the allow-list for table " + sanitizeForMessage(normalizedTable)
-                                    + ": " + sanitizeForMessage(normalizedColumn),
-                            "Only reference columns configured in the allow-list for this table");
+                if (allowedCols != null) {
+                    if (!allowedCols.contains(normalizedColumn)) {
+                        return RuleResult.block(
+                                "column is not on the allow-list for table " + sanitizeForMessage(normalizedTable)
+                                        + ": " + sanitizeForMessage(normalizedColumn),
+                                "Only reference columns configured in the allow-list for this table");
+                    }
+                } else if (!referencedTables.contains(normalizedTable)) {
+                    // Fail-closed: qualified reference could not be resolved to an unrestricted
+                    // table in this statement; verify conservatively against all restricted tables.
+                    for (String restricted : restrictedTables) {
+                        Set<String> restrictedAllowed = allowedColumnsByTable.get(restricted);
+                        if (!restrictedAllowed.contains(normalizedColumn)) {
+                            return RuleResult.block(
+                                    "column with unresolved qualifier is not permitted across restricted tables: "
+                                            + sanitizeForMessage(normalizedColumn),
+                                    "Qualify column names with their table name or alias and use only allowed columns");
+                        }
+                    }
                 }
             } else if (referencedTables.size() == 1) {
                 String singleTable = referencedTables.iterator().next();
@@ -223,7 +263,26 @@ public final class TableColumnAllowlistRule implements SqlRule {
     }
 
     private static String sanitizeForMessage(String name) {
-        return name.length() > MAX_NAME_LENGTH ? name.substring(0, MAX_NAME_LENGTH) + "..." : name;
+        String truncated = name.length() > MAX_NAME_LENGTH ? name.substring(0, MAX_NAME_LENGTH) + "..." : name;
+        int len = truncated.length();
+        int firstUnsafe = -1;
+        for (int i = 0; i < len; i++) {
+            char c = truncated.charAt(i);
+            if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
+                firstUnsafe = i;
+                break;
+            }
+        }
+        if (firstUnsafe < 0) {
+            return truncated;
+        }
+        StringBuilder out = new StringBuilder(len);
+        out.append(truncated, 0, firstUnsafe);
+        for (int i = firstUnsafe; i < len; i++) {
+            char c = truncated.charAt(i);
+            out.append((Character.isISOControl(c) || c == '\u2028' || c == '\u2029') ? ' ' : c);
+        }
+        return out.toString();
     }
 
     /**

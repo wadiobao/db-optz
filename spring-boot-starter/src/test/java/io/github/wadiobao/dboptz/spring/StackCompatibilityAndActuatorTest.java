@@ -10,6 +10,7 @@ import io.github.wadiobao.dboptz.sql.api.SqlGuardViolationException;
 import io.github.wadiobao.dboptz.jdbc.proxy.SmartDataSourceProxy;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
 import javax.sql.DataSource;
@@ -49,9 +50,24 @@ class StackCompatibilityAndActuatorTest {
     }
 
     @Test
-    void wrapsHikariDataSourceAndPreservesStandardJdbcUnwrap() throws Exception {
+    void wrapsHikariDataSourceAndBlocksVendorUnwrapByDefaultUnlessOptedIn() throws Exception {
         try (AnnotationConfigApplicationContext ctx = createContext(
                 Map.of("db-optz.metadata.enabled", "false"),
+                HikariTestConfig.class)) {
+
+            DataSource ds = ctx.getBean(DataSource.class);
+            assertThat(ds).isInstanceOf(SmartDataSourceProxy.class);
+            assertThat(ds.isWrapperFor(SmartDataSourceProxy.class)).isTrue();
+            assertThat(ds.isWrapperFor(DataSource.class)).isTrue();
+            assertThat(ds.isWrapperFor(HikariDataSource.class)).isFalse();
+            assertThatThrownBy(() -> ds.unwrap(HikariDataSource.class))
+                    .isInstanceOf(SQLException.class);
+        }
+
+        try (AnnotationConfigApplicationContext ctx = createContext(
+                Map.of(
+                        "db-optz.metadata.enabled", "false",
+                        "db-optz.datasource.allow-vendor-unwrap", "true"),
                 HikariTestConfig.class)) {
 
             DataSource ds = ctx.getBean(DataSource.class);
@@ -62,11 +78,40 @@ class StackCompatibilityAndActuatorTest {
     }
 
     @Test
+    void actuatorWriteOperationsAreDisabledByDefault() {
+        try (AnnotationConfigApplicationContext ctx = createContext(
+                Map.of(
+                        "db-optz.default-mode", "ENFORCE",
+                        "db-optz.metadata.enabled", "false",
+                        "db-optz.testing.record-findings", "true"),
+                MultiDataSourceConfig.class)) {
+
+            DbOptzActuatorEndpoint endpoint = ctx.getBean(DbOptzActuatorEndpoint.class);
+            var recorder = ctx.getBean(io.github.wadiobao.dboptz.kernel.testing.OptzFindingRecorder.class);
+
+            Map<String, Object> status = endpoint.status();
+            assertThat(status.get("enabled")).isEqualTo(true);
+            assertThat(status.get("allowWrite")).isEqualTo(false);
+
+            assertThatThrownBy(() -> endpoint.update(false, true, null, null, null))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("allow-write");
+
+            // RuntimeControl must remain unchanged and rejected mutation must be audited
+            Map<String, Object> after = endpoint.status();
+            assertThat(after.get("enabled")).isEqualTo(true);
+            assertThat(after.get("dryRun")).isEqualTo(false);
+            assertThat(recorder.findings()).anyMatch(f -> f.ruleId().equals("ENGINE_CONTROL_CHANGE"));
+        }
+    }
+
+    @Test
     void actuatorKillSwitchAndDryRunControlProxyLiveWithoutRestart() throws Exception {
         try (AnnotationConfigApplicationContext ctx = createContext(
                 Map.of(
                         "db-optz.default-mode", "ENFORCE",
-                        "db-optz.metadata.enabled", "false"),
+                        "db-optz.metadata.enabled", "false",
+                        "db-optz.actuator.allow-write", "true"),
                 MultiDataSourceConfig.class)) {
 
             DataSource ds = ctx.getBean("dataSource", DataSource.class);
@@ -131,17 +176,34 @@ class StackCompatibilityAndActuatorTest {
     }
 
     @Test
-    void actuatorRejectsUnknownRuleIdsAndAuditsControlChanges() {
+    void actuatorRejectsUnknownRuleIdsAtomicallyWithoutPartialMutationsAndAuditsControlChanges() {
         try (AnnotationConfigApplicationContext ctx = createContext(
                 Map.of("db-optz.metadata.enabled", "false",
+                        "db-optz.actuator.allow-write", "true",
                         "db-optz.testing.record-findings", "true"),
                 MultiDataSourceConfig.class)) {
             DbOptzActuatorEndpoint endpoint = ctx.getBean(DbOptzActuatorEndpoint.class);
             var recorder = ctx.getBean(io.github.wadiobao.dboptz.kernel.testing.OptzFindingRecorder.class);
 
-            assertThatThrownBy(() -> endpoint.update(null, null, "NON_EXISTENT_RULE_XYZ", Mode.OFF, null))
+            // Seed a valid override so we can verify clearOverrides=true is not applied on rejected requests
+            endpoint.update(null, null, "LINT_SELECT_STAR", Mode.OFF, null);
+
+            // Rejected request with enabled=false, dryRun=true, clearOverrides=true, and invalid ruleId
+            // must leave ALL RuntimeControl fields untouched (no partial mutation)
+            assertThatThrownBy(() -> endpoint.update(false, true, "NON_EXISTENT_RULE_XYZ", Mode.OFF, true))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("Unknown ruleId");
+
+            Map<String, Object> afterInvalidRule = endpoint.status();
+            assertThat(afterInvalidRule.get("enabled")).isEqualTo(true);
+            assertThat(afterInvalidRule.get("dryRun")).isEqualTo(false);
+            assertThat(afterInvalidRule.get("modeOverrides")).isEqualTo(Map.of("LINT_SELECT_STAR", Mode.OFF));
+
+            // Rejected request with mode specified but no ruleId must also leave state untouched
+            assertThatThrownBy(() -> endpoint.update(false, null, null, Mode.OFF, null))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("ruleId");
+            assertThat(endpoint.status().get("enabled")).isEqualTo(true);
 
             endpoint.update(false, null, null, null, null);
             assertThat(recorder.findings()).anyMatch(f -> f.ruleId().equals("ENGINE_CONTROL_CHANGE"));

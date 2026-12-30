@@ -3,6 +3,7 @@ package io.github.wadiobao.dboptz.jdbc.proxy;
 import io.github.wadiobao.dboptz.sql.api.ParamHints;
 import io.github.wadiobao.dboptz.sql.api.ParamType;
 import io.github.wadiobao.dboptz.kernel.api.OptzBypass;
+import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
 import io.github.wadiobao.dboptz.sql.api.SqlStatementInfo;
 import io.github.wadiobao.dboptz.sql.api.TransactionMonitorConfig;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
@@ -16,8 +17,10 @@ import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.sql.CallableStatement;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.Date;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Time;
@@ -37,11 +40,17 @@ import java.util.UUID;
 
 /**
  * Dynamic proxy handlers for {@link Connection}, {@link Statement}, {@link PreparedStatement},
- * and {@link CallableStatement}.
+ * {@link CallableStatement}, {@link ResultSet}, and {@link DatabaseMetaData}.
  */
 final class JdbcProxyHandlers {
 
     private static final ClassLoader LOADER = JdbcProxyHandlers.class.getClassLoader();
+    private static final Class<?>[] CONNECTION_IFACES = {Connection.class};
+    private static final Class<?>[] STATEMENT_IFACES = {Statement.class};
+    private static final Class<?>[] PREPARED_STATEMENT_IFACES = {PreparedStatement.class};
+    private static final Class<?>[] CALLABLE_STATEMENT_IFACES = {CallableStatement.class};
+    private static final Class<?>[] RESULT_SET_IFACES = {ResultSet.class};
+    private static final Class<?>[] DATABASE_METADATA_IFACES = {DatabaseMetaData.class};
 
     private JdbcProxyHandlers() {
     }
@@ -52,19 +61,23 @@ final class JdbcProxyHandlers {
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer,
             TransactionMonitorConfig txConfig,
-            Clock clock) {
-        boolean initialAutoCommit = true;
-        try {
-            initialAutoCommit = delegate.getAutoCommit();
-        } catch (SQLException | RuntimeException ignored) {
-            // Stubs or closed connections default to autoCommit=true.
+            Clock clock,
+            boolean allowVendorUnwrap) {
+        ConnectionTransactionTracker tracker = null;
+        if (txConfig != null && txConfig.enabled()) {
+            boolean initialAutoCommit = true;
+            try {
+                initialAutoCommit = delegate.getAutoCommit();
+            } catch (SQLException | RuntimeException ignored) {
+                // Stubs or closed connections default to autoCommit=true.
+            }
+            tracker = new ConnectionTransactionTracker(
+                    txConfig, engine, publisher, clock, initialAutoCommit);
         }
-        ConnectionTransactionTracker tracker = new ConnectionTransactionTracker(
-                txConfig, engine, publisher, clock, initialAutoCommit);
         return (Connection) Proxy.newProxyInstance(
                 LOADER,
-                new Class<?>[] {Connection.class},
-                new ConnectionHandler(delegate, engine, publisher, explainAnalyzer, tracker));
+                CONNECTION_IFACES,
+                new ConnectionHandler(delegate, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap));
     }
 
     private static Statement wrapStatement(
@@ -73,11 +86,13 @@ final class JdbcProxyHandlers {
             RuleEngine engine,
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer,
-            ConnectionTransactionTracker tracker) {
+            ConnectionTransactionTracker tracker,
+            boolean allowVendorUnwrap) {
         return (Statement) Proxy.newProxyInstance(
                 LOADER,
-                new Class<?>[] {Statement.class},
-                new StatementHandler(delegate, proxiedConnection, engine, publisher, explainAnalyzer, tracker));
+                STATEMENT_IFACES,
+                new StatementHandler(
+                        delegate, proxiedConnection, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap));
     }
 
     private static PreparedStatement wrapPreparedStatement(
@@ -87,12 +102,14 @@ final class JdbcProxyHandlers {
             RuleEngine engine,
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer,
-            ConnectionTransactionTracker tracker) {
+            ConnectionTransactionTracker tracker,
+            boolean allowVendorUnwrap) {
         return (PreparedStatement) Proxy.newProxyInstance(
                 LOADER,
-                new Class<?>[] {PreparedStatement.class},
+                PREPARED_STATEMENT_IFACES,
                 new PreparedStatementHandler(
-                        delegate, proxiedConnection, sql, engine, publisher, explainAnalyzer, tracker));
+                        delegate, proxiedConnection, sql, engine, publisher, explainAnalyzer, tracker,
+                        allowVendorUnwrap));
     }
 
     private static CallableStatement wrapCallableStatement(
@@ -102,15 +119,88 @@ final class JdbcProxyHandlers {
             RuleEngine engine,
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer,
-            ConnectionTransactionTracker tracker) {
+            ConnectionTransactionTracker tracker,
+            boolean allowVendorUnwrap) {
         return (CallableStatement) Proxy.newProxyInstance(
                 LOADER,
-                new Class<?>[] {CallableStatement.class},
+                CALLABLE_STATEMENT_IFACES,
                 new PreparedStatementHandler(
-                        delegate, proxiedConnection, sql, engine, publisher, explainAnalyzer, tracker));
+                        delegate, proxiedConnection, sql, engine, publisher, explainAnalyzer, tracker,
+                        allowVendorUnwrap));
     }
 
-    private static void evaluateAndEnforce(
+    private static ResultSet wrapResultSet(
+            ResultSet delegate,
+            Statement proxiedStatement,
+            Connection proxiedConnection,
+            RuleEngine engine,
+            FindingPublisher publisher,
+            AsyncExplainAnalyzer explainAnalyzer,
+            ConnectionTransactionTracker tracker,
+            boolean allowVendorUnwrap) {
+        return (ResultSet) Proxy.newProxyInstance(
+                LOADER,
+                RESULT_SET_IFACES,
+                new ResultSetHandler(
+                        delegate, proxiedStatement, proxiedConnection, engine, publisher, explainAnalyzer, tracker,
+                        allowVendorUnwrap));
+    }
+
+    private static DatabaseMetaData wrapDatabaseMetaData(
+            DatabaseMetaData delegate,
+            Connection proxiedConnection,
+            RuleEngine engine,
+            FindingPublisher publisher,
+            AsyncExplainAnalyzer explainAnalyzer,
+            ConnectionTransactionTracker tracker,
+            boolean allowVendorUnwrap) {
+        return (DatabaseMetaData) Proxy.newProxyInstance(
+                LOADER,
+                DATABASE_METADATA_IFACES,
+                new DatabaseMetaDataHandler(
+                        delegate, proxiedConnection, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap));
+    }
+
+    private static Object handleUnwrap(
+            Object proxy,
+            Object target,
+            Method method,
+            Object[] args,
+            boolean allowVendorUnwrap) throws Throwable {
+        Class<?> iface = (Class<?>) args[0];
+        if (iface == null) {
+            throw new SQLException("iface must not be null");
+        }
+        if (iface.isInstance(proxy)) {
+            return iface.cast(proxy);
+        }
+        if (allowVendorUnwrap) {
+            return invokeTarget(target, method, args);
+        }
+        throw new SQLException("Unwrapping proxied " + target.getClass().getName() + " to "
+                + iface.getName() + " is blocked to prevent bypassing db-optz guards");
+    }
+
+    private static Object handleIsWrapperFor(
+            Object proxy,
+            Object target,
+            Method method,
+            Object[] args,
+            boolean allowVendorUnwrap) throws Throwable {
+        Class<?> iface = (Class<?>) args[0];
+        if (iface == null) {
+            return Boolean.FALSE;
+        }
+        if (iface.isInstance(proxy)) {
+            return Boolean.TRUE;
+        }
+        if (allowVendorUnwrap) {
+            return invokeTarget(target, method, args);
+        }
+        return Boolean.FALSE;
+    }
+
+    private static Outcome evaluateAndEnforce(
             RuleEngine engine,
             FindingPublisher publisher,
             AsyncExplainAnalyzer explainAnalyzer,
@@ -128,23 +218,53 @@ final class JdbcProxyHandlers {
 
         boolean engineEnabled = engine.runtimeControl().isEnabled();
         if (!engineEnabled) {
-            return;
+            return outcome;
         }
 
-        // Reuse the cached SqlStatementInfo & pre-computed SHA-256 fingerprint from SqlParser
-        // so neither tracker nor explainAnalyzer repeats parsing or cryptographic hashing.
-        SqlStatementInfo cachedInfo = (tracker != null || explainAnalyzer != null) ? engine.parse(sql) : null;
+        // Neither transaction tracker nor async EXPLAIN runs on addBatch(), and when both are
+        // disabled/null we skip the secondary engine.parse(sql) cache lookup completely.
+        if (isBatchAdd || (tracker == null && explainAnalyzer == null)) {
+            return outcome;
+        }
+
+        // Reuse the parsed SqlStatementInfo & pre-computed SHA-256 fingerprint directly from
+        // Outcome so neither tracker nor explainAnalyzer repeats engine.parse(sql) or hashing.
+        SqlStatementInfo cachedInfo = outcome.statementInfo();
         String cachedFingerprint = cachedInfo != null ? cachedInfo.fingerprint() : null;
 
         if (tracker != null) {
-            tracker.onBeforeExecute(sql, cachedFingerprint, isBatchAdd);
+            tracker.onBeforeExecute(sql, cachedFingerprint, false);
         }
-        if (explainAnalyzer != null && !isBatchAdd) {
+        if (explainAnalyzer != null) {
             OptzBypass.Scope bypass = OptzBypass.current();
             if (bypass == null || !bypass.suppressAll()) {
+                if (cachedInfo == null) {
+                    cachedInfo = engine.parse(sql);
+                    cachedFingerprint = cachedInfo != null ? cachedInfo.fingerprint() : null;
+                }
                 explainAnalyzer.submitIfEligible(sql, cachedInfo, cachedFingerprint);
             }
         }
+        return outcome;
+    }
+
+    private static boolean isParamInsensitive(SqlStatementInfo info) {
+        if (info == null || !info.parsed()) {
+            return false;
+        }
+        for (io.github.wadiobao.dboptz.sql.api.StatementInfo stmt : info.statements()) {
+            if (!stmt.likeParamIndexes().isEmpty()
+                    || !stmt.offsetParamIndexes().isEmpty()
+                    || stmt.complexity().hasParameterizedLimit()) {
+                return false;
+            }
+            for (io.github.wadiobao.dboptz.sql.api.ColumnComparisonRef cmp : stmt.columnComparisons()) {
+                if (cmp.paramIndex() != null) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static Object invokeTarget(Object target, Method method, Object[] args) throws Throwable {
@@ -174,18 +294,21 @@ final class JdbcProxyHandlers {
         private final FindingPublisher publisher;
         private final AsyncExplainAnalyzer explainAnalyzer;
         private final ConnectionTransactionTracker tracker;
+        private final boolean allowVendorUnwrap;
 
         ConnectionHandler(
                 Connection target,
                 RuleEngine engine,
                 FindingPublisher publisher,
                 AsyncExplainAnalyzer explainAnalyzer,
-                ConnectionTransactionTracker tracker) {
+                ConnectionTransactionTracker tracker,
+                boolean allowVendorUnwrap) {
             this.target = target;
             this.engine = engine;
             this.publisher = publisher;
             this.explainAnalyzer = explainAnalyzer;
             this.tracker = tracker;
+            this.allowVendorUnwrap = allowVendorUnwrap;
         }
 
         @Override
@@ -193,36 +316,42 @@ final class JdbcProxyHandlers {
             String name = method.getName();
             if ("createStatement".equals(name)) {
                 Statement stmt = (Statement) invokeTarget(target, method, args);
-                return wrapStatement(stmt, (Connection) proxy, engine, publisher, explainAnalyzer, tracker);
+                return stmt == null ? null : wrapStatement(
+                        stmt, (Connection) proxy, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap);
             }
             if ("prepareStatement".equals(name) && args != null && args.length >= 1 && args[0] instanceof String sql) {
                 PreparedStatement ps = (PreparedStatement) invokeTarget(target, method, args);
-                return wrapPreparedStatement(ps, (Connection) proxy, sql, engine, publisher, explainAnalyzer, tracker);
+                return ps == null ? null : wrapPreparedStatement(
+                        ps, (Connection) proxy, sql, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap);
             }
             if ("prepareCall".equals(name) && args != null && args.length >= 1 && args[0] instanceof String sql) {
                 CallableStatement cs = (CallableStatement) invokeTarget(target, method, args);
-                return wrapCallableStatement(cs, (Connection) proxy, sql, engine, publisher, explainAnalyzer, tracker);
+                return cs == null ? null : wrapCallableStatement(
+                        cs, (Connection) proxy, sql, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap);
             }
-            if ("unwrap".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface) {
-                if (iface.isInstance(proxy)) {
-                    return iface.cast(proxy);
-                }
+            if ("getMetaData".equals(name) && (args == null || args.length == 0)) {
+                DatabaseMetaData meta = (DatabaseMetaData) invokeTarget(target, method, args);
+                return meta == null ? null : wrapDatabaseMetaData(
+                        meta, (Connection) proxy, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap);
             }
-            if ("isWrapperFor".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface) {
-                if (iface.isInstance(proxy)) {
-                    return Boolean.TRUE;
-                }
+            if ("unwrap".equals(name) && args != null && args.length == 1) {
+                return handleUnwrap(proxy, target, method, args, allowVendorUnwrap);
+            }
+            if ("isWrapperFor".equals(name) && args != null && args.length == 1) {
+                return handleIsWrapperFor(proxy, target, method, args, allowVendorUnwrap);
             }
             if ("setAutoCommit".equals(name) && args != null && args.length == 1 && args[0] instanceof Boolean ac) {
                 Object result = invokeTarget(target, method, args);
-                tracker.onSetAutoCommit(ac);
+                if (tracker != null) {
+                    tracker.onSetAutoCommit(ac);
+                }
                 return result;
             }
             if ("commit".equals(name) || "rollback".equals(name)) {
                 try {
                     return invokeTarget(target, method, args);
                 } finally {
-                    if (args == null || args.length == 0) {
+                    if (tracker != null && (args == null || args.length == 0)) {
                         tracker.onCommitOrRollback();
                     }
                 }
@@ -231,7 +360,9 @@ final class JdbcProxyHandlers {
                 try {
                     return invokeTarget(target, method, args);
                 } finally {
-                    tracker.onClose();
+                    if (tracker != null) {
+                        tracker.onClose();
+                    }
                 }
             }
             return invokeTarget(target, method, args);
@@ -246,6 +377,7 @@ final class JdbcProxyHandlers {
         private final FindingPublisher publisher;
         private final AsyncExplainAnalyzer explainAnalyzer;
         private final ConnectionTransactionTracker tracker;
+        private final boolean allowVendorUnwrap;
 
         StatementHandler(
                 Statement target,
@@ -253,13 +385,15 @@ final class JdbcProxyHandlers {
                 RuleEngine engine,
                 FindingPublisher publisher,
                 AsyncExplainAnalyzer explainAnalyzer,
-                ConnectionTransactionTracker tracker) {
+                ConnectionTransactionTracker tracker,
+                boolean allowVendorUnwrap) {
             this.target = target;
             this.proxiedConnection = proxiedConnection;
             this.engine = engine;
             this.publisher = publisher;
             this.explainAnalyzer = explainAnalyzer;
             this.tracker = tracker;
+            this.allowVendorUnwrap = allowVendorUnwrap;
         }
 
         @Override
@@ -268,13 +402,11 @@ final class JdbcProxyHandlers {
             if ("getConnection".equals(name)) {
                 return proxiedConnection;
             }
-            if ("unwrap".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface
-                    && iface.isInstance(proxy)) {
-                return iface.cast(proxy);
+            if ("unwrap".equals(name) && args != null && args.length == 1) {
+                return handleUnwrap(proxy, target, method, args, allowVendorUnwrap);
             }
-            if ("isWrapperFor".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface
-                    && iface.isInstance(proxy)) {
-                return Boolean.TRUE;
+            if ("isWrapperFor".equals(name) && args != null && args.length == 1) {
+                return handleIsWrapperFor(proxy, target, method, args, allowVendorUnwrap);
             }
             if (isSqlExecMethod(name) && args != null && args.length >= 1 && args[0] instanceof String sql) {
                 evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, sql, ParamHints.EMPTY,
@@ -282,7 +414,13 @@ final class JdbcProxyHandlers {
             } else if (isBatchExecMethod(name) && tracker != null) {
                 tracker.onExecuteBatch();
             }
-            return invokeTarget(target, method, args);
+            Object result = invokeTarget(target, method, args);
+            if (result instanceof ResultSet rs) {
+                return wrapResultSet(
+                        rs, (Statement) proxy, proxiedConnection, engine, publisher, explainAnalyzer, tracker,
+                        allowVendorUnwrap);
+            }
+            return result;
         }
     }
 
@@ -300,12 +438,17 @@ final class JdbcProxyHandlers {
         private final FindingPublisher publisher;
         private final AsyncExplainAnalyzer explainAnalyzer;
         private final ConnectionTransactionTracker tracker;
+        private final boolean allowVendorUnwrap;
 
         private Set<Integer> leadingWildcardParams;
         private Map<Integer, Long> numericParams;
         private Map<Integer, ParamType> paramTypes;
+        private Set<Integer> tenantMatchedParams;
+        private Set<Integer> tenantMismatchedParams;
         private ParamHints cachedHints = ParamHints.EMPTY;
         private boolean hintsDirty;
+        private boolean batchStatelessClean;
+        private long batchVerifiedEpoch = -1L;
 
         PreparedStatementHandler(
                 PreparedStatement target,
@@ -314,7 +457,8 @@ final class JdbcProxyHandlers {
                 RuleEngine engine,
                 FindingPublisher publisher,
                 AsyncExplainAnalyzer explainAnalyzer,
-                ConnectionTransactionTracker tracker) {
+                ConnectionTransactionTracker tracker,
+                boolean allowVendorUnwrap) {
             this.target = target;
             this.proxiedConnection = proxiedConnection;
             this.preparedSql = preparedSql;
@@ -322,6 +466,7 @@ final class JdbcProxyHandlers {
             this.publisher = publisher;
             this.explainAnalyzer = explainAnalyzer;
             this.tracker = tracker;
+            this.allowVendorUnwrap = allowVendorUnwrap;
         }
 
         @Override
@@ -330,13 +475,11 @@ final class JdbcProxyHandlers {
             if ("getConnection".equals(name)) {
                 return proxiedConnection;
             }
-            if ("unwrap".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface
-                    && iface.isInstance(proxy)) {
-                return iface.cast(proxy);
+            if ("unwrap".equals(name) && args != null && args.length == 1) {
+                return handleUnwrap(proxy, target, method, args, allowVendorUnwrap);
             }
-            if ("isWrapperFor".equals(name) && args != null && args.length == 1 && args[0] instanceof Class<?> iface
-                    && iface.isInstance(proxy)) {
-                return Boolean.TRUE;
+            if ("isWrapperFor".equals(name) && args != null && args.length == 1) {
+                return handleIsWrapperFor(proxy, target, method, args, allowVendorUnwrap);
             }
             if ("clearParameters".equals(name)) {
                 if (leadingWildcardParams != null) {
@@ -347,6 +490,12 @@ final class JdbcProxyHandlers {
                 }
                 if (paramTypes != null) {
                     paramTypes.clear();
+                }
+                if (tenantMatchedParams != null) {
+                    tenantMatchedParams.clear();
+                }
+                if (tenantMismatchedParams != null) {
+                    tenantMismatchedParams.clear();
                 }
                 cachedHints = ParamHints.EMPTY;
                 hintsDirty = false;
@@ -363,14 +512,39 @@ final class JdbcProxyHandlers {
                 if (args != null && args.length >= 1 && args[0] instanceof String adhocSql) {
                     evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, adhocSql, ParamHints.EMPTY,
                             isBatchAdd);
+                } else if (isBatchAdd
+                        && batchStatelessClean
+                        && batchVerifiedEpoch == engine.runtimeControl().configEpoch()
+                        && OptzBypass.current() == null
+                        && !OptzTenantContext.isActive()) {
+                    // Fast path for repeated addBatch() rows on param-insensitive statements (e.g.
+                    // bulk INSERT INTO t (...) VALUES (?, ?, ?)): skips ParamHints copy & re-eval.
                 } else {
-                    evaluateAndEnforce(engine, publisher, explainAnalyzer, tracker, preparedSql, currentHints(),
-                            isBatchAdd);
+                    Outcome outcome = evaluateAndEnforce(
+                            engine, publisher, explainAnalyzer, tracker, preparedSql, currentHints(), isBatchAdd);
+                    if (isBatchAdd) {
+                        if (outcome.allowed()
+                                && outcome.findings().isEmpty()
+                                && OptzBypass.current() == null
+                                && !OptzTenantContext.isActive()
+                                && isParamInsensitive(outcome.statementInfo())) {
+                            batchStatelessClean = true;
+                            batchVerifiedEpoch = engine.runtimeControl().configEpoch();
+                        } else {
+                            batchStatelessClean = false;
+                        }
+                    }
                 }
             } else if (isBatchExecMethod(name) && tracker != null) {
                 tracker.onExecuteBatch();
             }
-            return invokeTarget(target, method, args);
+            Object result = invokeTarget(target, method, args);
+            if (result instanceof ResultSet rs) {
+                return wrapResultSet(
+                        rs, (Statement) proxy, proxiedConnection, engine, publisher, explainAnalyzer, tracker,
+                        allowVendorUnwrap);
+            }
+            return result;
         }
 
         private ParamHints currentHints() {
@@ -380,9 +554,12 @@ final class JdbcProxyHandlers {
             Set<Integer> wc = leadingWildcardParams == null ? Set.of() : leadingWildcardParams;
             Map<Integer, Long> num = numericParams == null ? Map.of() : numericParams;
             Map<Integer, ParamType> types = paramTypes == null ? Map.of() : paramTypes;
-            cachedHints = (wc.isEmpty() && num.isEmpty() && types.isEmpty())
+            Set<Integer> matched = tenantMatchedParams == null ? Set.of() : tenantMatchedParams;
+            Set<Integer> mismatched = tenantMismatchedParams == null ? Set.of() : tenantMismatchedParams;
+            cachedHints = (wc.isEmpty() && num.isEmpty() && types.isEmpty()
+                    && matched.isEmpty() && mismatched.isEmpty())
                     ? ParamHints.EMPTY
-                    : new ParamHints(wc, num, types);
+                    : new ParamHints(wc, num, types, matched, mismatched);
             hintsDirty = false;
             return cachedHints;
         }
@@ -531,12 +708,95 @@ final class JdbcProxyHandlers {
                     removeWildcard(index);
                     removeNumeric(index);
                     removeType(index);
+                    recordTenantMatch(index, null);
+                    hintsDirty = true;
+                }
+                case "setArray" -> {
+                    removeWildcard(index);
+                    removeNumeric(index);
+                    putType(index, ParamType.OTHER);
+                    recordTenantMatch(index, args[1]);
                     hintsDirty = true;
                 }
                 default -> {
                     // Other setters (e.g. setFetchSize) do not affect ParamHints.
                 }
             }
+            if (!"setNull".equals(methodName) && !"setArray".equals(methodName) && hintsDirty) {
+                recordTenantMatch(index, args[1]);
+            }
+        }
+
+        private void recordTenantMatch(Integer index, Object rawValue) {
+            String activeTenant = OptzTenantContext.currentTenant();
+            if (activeTenant == null) {
+                return;
+            }
+            boolean matches = matchesActiveTenant(activeTenant, rawValue);
+            if (matches) {
+                if (tenantMatchedParams == null) {
+                    tenantMatchedParams = new HashSet<>(4);
+                }
+                tenantMatchedParams.add(index);
+                if (tenantMismatchedParams != null) {
+                    tenantMismatchedParams.remove(index);
+                }
+            } else {
+                if (tenantMismatchedParams == null) {
+                    tenantMismatchedParams = new HashSet<>(4);
+                }
+                tenantMismatchedParams.add(index);
+                if (tenantMatchedParams != null) {
+                    tenantMatchedParams.remove(index);
+                }
+            }
+        }
+
+        private static boolean matchesActiveTenant(String activeTenant, Object rawValue) {
+            if (rawValue == null) {
+                return false;
+            }
+            if (rawValue instanceof java.sql.Array sqlArray) {
+                try {
+                    Object arr = sqlArray.getArray();
+                    if (arr == null || !arr.getClass().isArray()) {
+                        return false;
+                    }
+                    int len = java.lang.reflect.Array.getLength(arr);
+                    if (len == 0) {
+                        return false;
+                    }
+                    for (int i = 0; i < len; i++) {
+                        if (!matchesActiveTenant(activeTenant, java.lang.reflect.Array.get(arr, i))) {
+                            return false;
+                        }
+                    }
+                    return true;
+                } catch (SQLException | RuntimeException e) {
+                    return false;
+                }
+            }
+            String canonical = canonicalParamValue(rawValue);
+            return canonical != null && activeTenant.equals(canonical);
+        }
+
+        private static String canonicalParamValue(Object val) {
+            if (val instanceof String s) {
+                return s.trim();
+            }
+            if (val instanceof Integer || val instanceof Long || val instanceof Short || val instanceof Byte) {
+                return Long.toString(((Number) val).longValue());
+            }
+            if (val instanceof BigDecimal bd) {
+                return bd.stripTrailingZeros().toPlainString();
+            }
+            if (val instanceof Double || val instanceof Float) {
+                return BigDecimal.valueOf(((Number) val).doubleValue()).stripTrailingZeros().toPlainString();
+            }
+            if (val instanceof UUID || val instanceof Boolean) {
+                return val.toString();
+            }
+            return null;
         }
 
         private void addWildcard(Integer index) {
@@ -576,6 +836,114 @@ final class JdbcProxyHandlers {
             if (paramTypes != null) {
                 paramTypes.remove(index);
             }
+        }
+    }
+
+    /**
+     * Wraps {@link ResultSet} so {@link ResultSet#getStatement()} never leaks a raw driver
+     * {@link Statement} and vendor {@code unwrap()} is blocked unless explicitly opted in.
+     */
+    private static final class ResultSetHandler implements InvocationHandler {
+
+        private final ResultSet target;
+        private final Statement proxiedStatement;
+        private final Connection proxiedConnection;
+        private final RuleEngine engine;
+        private final FindingPublisher publisher;
+        private final AsyncExplainAnalyzer explainAnalyzer;
+        private final ConnectionTransactionTracker tracker;
+        private final boolean allowVendorUnwrap;
+
+        ResultSetHandler(
+                ResultSet target,
+                Statement proxiedStatement,
+                Connection proxiedConnection,
+                RuleEngine engine,
+                FindingPublisher publisher,
+                AsyncExplainAnalyzer explainAnalyzer,
+                ConnectionTransactionTracker tracker,
+                boolean allowVendorUnwrap) {
+            this.target = target;
+            this.proxiedStatement = proxiedStatement;
+            this.proxiedConnection = proxiedConnection;
+            this.engine = engine;
+            this.publisher = publisher;
+            this.explainAnalyzer = explainAnalyzer;
+            this.tracker = tracker;
+            this.allowVendorUnwrap = allowVendorUnwrap;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            String name = method.getName();
+            if ("getStatement".equals(name) && (args == null || args.length == 0)) {
+                if (proxiedStatement != null) {
+                    return proxiedStatement;
+                }
+                Statement raw = (Statement) invokeTarget(target, method, args);
+                return raw == null ? null : wrapStatement(
+                        raw, proxiedConnection, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap);
+            }
+            if ("unwrap".equals(name) && args != null && args.length == 1) {
+                return handleUnwrap(proxy, target, method, args, allowVendorUnwrap);
+            }
+            if ("isWrapperFor".equals(name) && args != null && args.length == 1) {
+                return handleIsWrapperFor(proxy, target, method, args, allowVendorUnwrap);
+            }
+            return invokeTarget(target, method, args);
+        }
+    }
+
+    /**
+     * Wraps {@link DatabaseMetaData} so {@link DatabaseMetaData#getConnection()} returns the
+     * proxied {@link Connection}, any returned {@link ResultSet} is wrapped, and vendor
+     * {@code unwrap()} is blocked unless explicitly opted in.
+     */
+    private static final class DatabaseMetaDataHandler implements InvocationHandler {
+
+        private final DatabaseMetaData target;
+        private final Connection proxiedConnection;
+        private final RuleEngine engine;
+        private final FindingPublisher publisher;
+        private final AsyncExplainAnalyzer explainAnalyzer;
+        private final ConnectionTransactionTracker tracker;
+        private final boolean allowVendorUnwrap;
+
+        DatabaseMetaDataHandler(
+                DatabaseMetaData target,
+                Connection proxiedConnection,
+                RuleEngine engine,
+                FindingPublisher publisher,
+                AsyncExplainAnalyzer explainAnalyzer,
+                ConnectionTransactionTracker tracker,
+                boolean allowVendorUnwrap) {
+            this.target = target;
+            this.proxiedConnection = proxiedConnection;
+            this.engine = engine;
+            this.publisher = publisher;
+            this.explainAnalyzer = explainAnalyzer;
+            this.tracker = tracker;
+            this.allowVendorUnwrap = allowVendorUnwrap;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            String name = method.getName();
+            if ("getConnection".equals(name) && (args == null || args.length == 0)) {
+                return proxiedConnection;
+            }
+            if ("unwrap".equals(name) && args != null && args.length == 1) {
+                return handleUnwrap(proxy, target, method, args, allowVendorUnwrap);
+            }
+            if ("isWrapperFor".equals(name) && args != null && args.length == 1) {
+                return handleIsWrapperFor(proxy, target, method, args, allowVendorUnwrap);
+            }
+            Object result = invokeTarget(target, method, args);
+            if (result instanceof ResultSet rs) {
+                return wrapResultSet(
+                        rs, null, proxiedConnection, engine, publisher, explainAnalyzer, tracker, allowVendorUnwrap);
+            }
+            return result;
         }
     }
 }

@@ -105,8 +105,31 @@ public final class ReadOnlyGuardRule implements SqlRule {
         List<String> names = effects.unresolved().stream()
                 .sorted()
                 .limit(MAX_NAMES_IN_MESSAGE)
-                .map(n -> n.length() > MAX_NAME_LENGTH ? n.substring(0, MAX_NAME_LENGTH) + "..." : n)
+                .map(ReadOnlyGuardRule::sanitizeName)
                 .collect(Collectors.toList());
         return ": " + String.join(", ", names);
+    }
+
+    private static String sanitizeName(String raw) {
+        String truncated = raw.length() > MAX_NAME_LENGTH ? raw.substring(0, MAX_NAME_LENGTH) + "..." : raw;
+        int len = truncated.length();
+        int firstUnsafe = -1;
+        for (int i = 0; i < len; i++) {
+            char c = truncated.charAt(i);
+            if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
+                firstUnsafe = i;
+                break;
+            }
+        }
+        if (firstUnsafe < 0) {
+            return truncated;
+        }
+        StringBuilder out = new StringBuilder(len);
+        out.append(truncated, 0, firstUnsafe);
+        for (int i = firstUnsafe; i < len; i++) {
+            char c = truncated.charAt(i);
+            out.append((Character.isISOControl(c) || c == '\u2028' || c == '\u2029') ? ' ' : c);
+        }
+        return out.toString();
     }
 }

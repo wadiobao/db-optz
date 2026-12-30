@@ -9,8 +9,9 @@ import io.github.wadiobao.dboptz.sql.api.StatementInfo;
 import io.github.wadiobao.dboptz.sql.api.StatementKind;
 
 /**
- * Blocks {@code UPDATE} and {@code DELETE} statements that have no {@code WHERE} clause or use a
- * trivially always-true predicate (such as {@code WHERE 1 = 1} or {@code WHERE true}), including
+ * Blocks {@code UPDATE}, {@code DELETE}, {@code TRUNCATE}, and unselective {@code MERGE}
+ * statements that have no effective {@code WHERE} predicate or use a trivially always-true
+ * predicate (such as {@code WHERE 1 = 1}, {@code WHERE true}, {@code WHERE id = id}), including
  * writes nested inside {@code WITH} CTEs.
  *
  * <p>This is a guard rule: when running in {@link Mode#ENFORCE}, statements that cannot be
@@ -36,7 +37,7 @@ public final class WriteWithoutWhereRule implements SqlRule {
             boolean write = s.kind() == StatementKind.UPDATE || s.kind() == StatementKind.DELETE;
             if (s.hasUnsafeWrite() || (write && !s.hasWhere())) {
                 return RuleResult.block(
-                        "UPDATE or DELETE without an effective WHERE clause would affect every row",
+                        "UPDATE, DELETE, MERGE, or TRUNCATE without an effective WHERE clause would affect every row",
                         "Add a selective WHERE clause, or run the statement outside the guarded connection");
             }
         }

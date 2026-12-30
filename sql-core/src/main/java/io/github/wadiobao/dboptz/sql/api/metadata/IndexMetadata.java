@@ -21,6 +21,8 @@ import java.util.Set;
  *                    never {@code null}, unmodifiable
  * @param unique      {@code true} if the index enforces uniqueness
  * @param primaryKey  {@code true} if the index backs the primary key
+ * @param partial     {@code true} if the index carries a partial predicate ({@code WHERE ...}),
+ *                    so it does not cover every row in the table
  * @since 0.1.0
  */
 public record IndexMetadata(
@@ -29,7 +31,8 @@ public record IndexMetadata(
         List<String> columns,
         Set<String> expressions,
         boolean unique,
-        boolean primaryKey) {
+        boolean primaryKey,
+        boolean partial) {
 
     public IndexMetadata {
         Objects.requireNonNull(name, "name");
@@ -37,6 +40,17 @@ public record IndexMetadata(
         accessMethod = accessMethod.toLowerCase(Locale.ROOT);
         columns = List.copyOf(columns);
         expressions = Set.copyOf(expressions);
+    }
+
+    /** Backward-compatible 6-arg constructor assuming a non-partial (full) index. */
+    public IndexMetadata(
+            String name,
+            String accessMethod,
+            List<String> columns,
+            Set<String> expressions,
+            boolean unique,
+            boolean primaryKey) {
+        this(name, accessMethod, columns, expressions, unique, primaryKey, false);
     }
 
     /**

@@ -12,6 +12,9 @@ import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.metrics.MicrometerOptzMetrics;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
+import io.github.wadiobao.dboptz.sql.api.dialect.GenericSqlDialect;
+import io.github.wadiobao.dboptz.sql.api.dialect.SqlDialect;
+import io.github.wadiobao.dboptz.sql.api.dialect.SqlDialectLoader;
 import io.github.wadiobao.dboptz.sql.api.pack.RulePack;
 import io.github.wadiobao.dboptz.sql.api.pack.RulePackLoader;
 import io.github.wadiobao.dboptz.sql.api.parse.ParserConfig;
@@ -38,6 +41,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.slf4j.Logger;
@@ -70,11 +74,21 @@ import org.springframework.context.annotation.Configuration;
 public class DbOptzSqlAutoConfiguration {
 
     private static final Logger LOG = LoggerFactory.getLogger(DbOptzSqlAutoConfiguration.class);
+    static final String READ_ONLY_RULE_ID = "GUARD_READ_ONLY";
 
     @Bean
     @ConditionalOnMissingBean
     public ParserConfig dbOptzParserConfig(DbOptzProperties properties) {
-        return properties.getParser().toParserConfig();
+        SqlDialect sqlDialect = resolveSqlDialect(properties.getDialect());
+        return properties.getParser().toParserConfig().withDialect(sqlDialect);
+    }
+
+    private static SqlDialect resolveSqlDialect(String configuredDialect) {
+        String key = configuredDialect == null ? "auto" : configuredDialect.trim().toLowerCase(Locale.ROOT);
+        if (key.isEmpty() || "auto".equals(key)) {
+            return SqlDialectLoader.defaultDialect();
+        }
+        return SqlDialectLoader.findById(key).orElse(GenericSqlDialect.INSTANCE);
     }
 
     @Bean
@@ -105,7 +119,7 @@ public class DbOptzSqlAutoConfiguration {
             DiscoveredRulePacks discoveredRulePacks) {
         Map<String, SqlRule> byId = new LinkedHashMap<>();
         register(byId, new MultiStatementRule(properties.isStrictSemicolon()));
-        if (properties.isReadOnly()) {
+        if (properties.isReadOnly() || isReadOnlyConfiguredInRules(properties, modeResolver)) {
             register(byId, new ReadOnlyGuardRule());
         }
         register(byId, new WriteWithoutWhereRule());
@@ -157,14 +171,26 @@ public class DbOptzSqlAutoConfiguration {
 
         customRulesProvider.orderedStream().forEach(rule -> byId.put(rule.id(), rule));
 
-        for (String configuredId : properties.getRules().keySet()) {
-            String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(Locale.ROOT);
-            if (!normalized.isEmpty()
-                    && !byId.containsKey(normalized)
-                    && !packKnownRuleIds.contains(normalized)
-                    && !DbOptzActuatorEndpoint.LIFECYCLE_RULE_IDS.contains(normalized)) {
-                LOG.warn("db-optz.rules contains unknown ruleId '{}' — check for typos to avoid silent fail-open",
-                        normalized);
+        Set<String> knownRuleIds = new TreeSet<>();
+        for (String id : byId.keySet()) {
+            knownRuleIds.add(id.toUpperCase(Locale.ROOT));
+        }
+        knownRuleIds.add(READ_ONLY_RULE_ID);
+        knownRuleIds.addAll(packKnownRuleIds);
+        knownRuleIds.addAll(DbOptzActuatorEndpoint.LIFECYCLE_RULE_IDS);
+
+        if (properties.getRules() != null && !properties.getRules().isEmpty()) {
+            Set<String> unknownRuleIds = new TreeSet<>();
+            for (String configuredId : properties.getRules().keySet()) {
+                String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(Locale.ROOT);
+                if (normalized.isEmpty() || !knownRuleIds.contains(normalized)) {
+                    unknownRuleIds.add(normalized.isEmpty() ? "<blank>" : normalized);
+                }
+            }
+            if (!unknownRuleIds.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Unknown ruleId(s) in db-optz.rules: " + unknownRuleIds
+                                + ". Check for typos to avoid silent fail-open. Known rules: " + knownRuleIds);
             }
         }
         return new RuleRegistry(new ArrayList<>(byId.values()));
@@ -221,6 +247,7 @@ public class DbOptzSqlAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean
         DbOptzActuatorEndpoint dbOptzActuatorEndpoint(
+                DbOptzProperties properties,
                 RuntimeControl runtimeControl,
                 RuleRegistry registry,
                 ModeResolver modeResolver,
@@ -233,7 +260,8 @@ public class DbOptzSqlAutoConfiguration {
             }
             return new DbOptzActuatorEndpoint(
                     runtimeControl, registry, modeResolver, parser,
-                    publisherProvider.getIfAvailable(), packRuleIds);
+                    publisherProvider.getIfAvailable(), packRuleIds,
+                    properties.getActuator().isAllowWrite());
         }
     }
 
@@ -279,6 +307,24 @@ public class DbOptzSqlAutoConfiguration {
             }
         }
         return merged;
+    }
+
+    private static boolean isReadOnlyConfiguredInRules(DbOptzProperties properties, ModeResolver modeResolver) {
+        Mode fromResolver = modeResolver.configuredOverrides().get(READ_ONLY_RULE_ID);
+        if (fromResolver != null && fromResolver != Mode.OFF) {
+            return true;
+        }
+        if (properties.getRules() != null) {
+            for (Map.Entry<String, Mode> entry : properties.getRules().entrySet()) {
+                if (entry.getKey() != null
+                        && READ_ONLY_RULE_ID.equalsIgnoreCase(entry.getKey().trim())
+                        && entry.getValue() != null
+                        && entry.getValue() != Mode.OFF) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void register(Map<String, SqlRule> byId, SqlRule rule) {

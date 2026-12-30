@@ -14,19 +14,23 @@ import java.util.ServiceLoader;
  */
 public final class SqlDialectLoader {
 
+    private static final class Holder {
+        static final List<SqlDialect> DISCOVERED = ServiceLoader.load(SqlDialect.class).stream()
+                .map(ServiceLoader.Provider::get)
+                .sorted(Comparator.comparingInt(SqlDialect::priority).reversed()
+                        .thenComparing(SqlDialect::id))
+                .toList();
+    }
+
     private SqlDialectLoader() {
     }
 
     /**
      * Discovers all {@link SqlDialect} implementations on the classpath, sorted by descending
-     * {@link SqlDialect#priority()}.
+     * {@link SqlDialect#priority()}. Cached after first load to avoid repeated classpath scans.
      */
     public static List<SqlDialect> discoverAll() {
-        return ServiceLoader.load(SqlDialect.class).stream()
-                .map(ServiceLoader.Provider::get)
-                .sorted(Comparator.comparingInt(SqlDialect::priority).reversed()
-                        .thenComparing(SqlDialect::id))
-                .toList();
+        return Holder.DISCOVERED;
     }
 
     /**

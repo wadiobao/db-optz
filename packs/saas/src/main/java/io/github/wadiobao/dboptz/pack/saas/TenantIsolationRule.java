@@ -1,6 +1,9 @@
 package io.github.wadiobao.dboptz.pack.saas;
 
+import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
+import io.github.wadiobao.dboptz.sql.api.BoundColumnValues;
 import io.github.wadiobao.dboptz.sql.api.ColumnRef;
+import io.github.wadiobao.dboptz.sql.api.ParamHints;
 import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
@@ -67,6 +70,10 @@ public final class TenantIsolationRule implements SqlRule {
     private final Set<String> exemptBareTables;
     private final boolean enforceAllTablesExceptExempt;
     private final boolean failClosedOnUnknownTable;
+    private final boolean forbidTenantColumnUpdate;
+    private final boolean allowMultiTenantIn;
+    private final boolean verifyTenantContext;
+    private final boolean requireTenantContext;
 
     public TenantIsolationRule(
             String defaultTenantColumn,
@@ -74,6 +81,44 @@ public final class TenantIsolationRule implements SqlRule {
             Collection<String> exemptTables,
             boolean enforceAllTablesExceptExempt,
             boolean failClosedOnUnknownTable) {
+        this(defaultTenantColumn, tenantTables, exemptTables, enforceAllTablesExceptExempt,
+                failClosedOnUnknownTable, true, true, true, false);
+    }
+
+    /**
+     * Backward-compatible 7-arg constructor with automatic {@link OptzTenantContext} verification
+     * when active and {@code requireTenantContext=false}.
+     *
+     * @since 0.5.0
+     */
+    public TenantIsolationRule(
+            String defaultTenantColumn,
+            Collection<String> tenantTables,
+            Collection<String> exemptTables,
+            boolean enforceAllTablesExceptExempt,
+            boolean failClosedOnUnknownTable,
+            boolean forbidTenantColumnUpdate,
+            boolean allowMultiTenantIn) {
+        this(defaultTenantColumn, tenantTables, exemptTables, enforceAllTablesExceptExempt,
+                failClosedOnUnknownTable, forbidTenantColumnUpdate, allowMultiTenantIn, true, false);
+    }
+
+    /**
+     * Full constructor controlling tenant column update protection, multi-tenant {@code IN} /
+     * {@code = ANY(?)} predicates, and runtime {@link OptzTenantContext} anti-IDOR verification.
+     *
+     * @since 0.5.0
+     */
+    public TenantIsolationRule(
+            String defaultTenantColumn,
+            Collection<String> tenantTables,
+            Collection<String> exemptTables,
+            boolean enforceAllTablesExceptExempt,
+            boolean failClosedOnUnknownTable,
+            boolean forbidTenantColumnUpdate,
+            boolean allowMultiTenantIn,
+            boolean verifyTenantContext,
+            boolean requireTenantContext) {
         String col = defaultTenantColumn == null || defaultTenantColumn.isBlank()
                 ? DEFAULT_TENANT_COLUMN
                 : defaultTenantColumn.trim().toLowerCase(Locale.ROOT);
@@ -84,6 +129,18 @@ public final class TenantIsolationRule implements SqlRule {
         this.exemptBareTables = bareNamesOf(this.exemptTables);
         this.enforceAllTablesExceptExempt = enforceAllTablesExceptExempt;
         this.failClosedOnUnknownTable = failClosedOnUnknownTable;
+        this.forbidTenantColumnUpdate = forbidTenantColumnUpdate;
+        this.allowMultiTenantIn = allowMultiTenantIn;
+        this.verifyTenantContext = verifyTenantContext;
+        this.requireTenantContext = requireTenantContext;
+    }
+
+    boolean verifyTenantContext() {
+        return verifyTenantContext;
+    }
+
+    boolean requireTenantContext() {
+        return requireTenantContext;
     }
 
     @Override
@@ -127,7 +184,7 @@ public final class TenantIsolationRule implements SqlRule {
                 if (!instances.isEmpty()) {
                     for (Map.Entry<String, String> entry : instances.entrySet()) {
                         RuleResult violation = checkTableInstance(
-                                scope, entry.getKey(), entry.getValue(), schema);
+                                scope, entry.getKey(), entry.getValue(), schema, context.paramHints());
                         if (violation != null) {
                             return violation;
                         }
@@ -141,7 +198,8 @@ public final class TenantIsolationRule implements SqlRule {
                 } else {
                     for (String table : scope.tables()) {
                         String key = TableColumnAllowlistRule.normalizeIdentifier(table);
-                        RuleResult violation = checkTableInstance(scope, key, table, schema);
+                        RuleResult violation = checkTableInstance(
+                                scope, key, table, schema, context.paramHints());
                         if (violation != null) {
                             return violation;
                         }
@@ -149,8 +207,24 @@ public final class TenantIsolationRule implements SqlRule {
                 }
             }
 
-            // Block TRUNCATE, MERGE, DDL, and INSERT ... ON CONFLICT DO UPDATE on tenant-scoped tables
-            // because those mutations bypass UPDATE/DELETE WHERE scopes.
+            // Always block unscoped mutations (ON CONFLICT DO UPDATE, MERGE, TRUNCATE, DROP, ALTER,
+            // SELECT INTO, COPY FROM) regardless of sibling UPDATE/DELETE CTEs on the same table.
+            for (String modified : statement.unscopedModifiedTables()) {
+                TablePolicy policy = resolvePolicy(modified, schema);
+                if (policy.kind == PolicyKind.TENANT_SCOPED) {
+                    return RuleResult.block(
+                            "non-scoped mutation (" + statement.kind()
+                                    + ") on tenant-scoped table '" + truncate(modified) + "' is forbidden",
+                            "Use a tenant-scoped UPDATE/DELETE with AND " + policy.tenantColumn + " = ?");
+                }
+                if (policy.kind == PolicyKind.UNKNOWN_FAIL_CLOSED) {
+                    return RuleResult.block(
+                            "table '" + truncate(modified) + "' metadata is unavailable under fail-closed tenant policy",
+                            "Pre-warm schema metadata or declare the table explicitly under sql-optz.packs.saas");
+                }
+            }
+
+            // Backward-compatible fallback for synthetic StatementInfo built without unscopedModifiedTables.
             for (String modified : statement.modifiedTables()) {
                 String normMod = TableColumnAllowlistRule.normalizeIdentifier(modified);
                 if (verifiedMutatedTables != null && verifiedMutatedTables.contains(normMod)) {
@@ -177,7 +251,8 @@ public final class TenantIsolationRule implements SqlRule {
             QueryScopeInfo scope,
             String instanceKey,
             String rawTable,
-            SchemaMetadata schema) {
+            SchemaMetadata schema,
+            ParamHints paramHints) {
         TablePolicy policy = resolvePolicy(rawTable, schema);
         if (policy.kind == PolicyKind.UNKNOWN_FAIL_CLOSED) {
             return RuleResult.block(
@@ -187,6 +262,18 @@ public final class TenantIsolationRule implements SqlRule {
         if (policy.kind != PolicyKind.TENANT_SCOPED) {
             return null;
         }
+        if (requireTenantContext && !OptzTenantContext.isActive()) {
+            return RuleResult.block(
+                    "missing active OptzTenantContext for tenant-scoped table '" + truncate(rawTable) + "'",
+                    "Bind the authenticated tenant via OptzTenantContext.open(tenantId) before executing queries");
+        }
+        if (forbidTenantColumnUpdate && scope.kind() == StatementKind.UPDATE
+                && updatesTenantColumn(scope, instanceKey, policy.tenantColumn)) {
+            return RuleResult.block(
+                    "UPDATE on tenant-scoped table '" + truncate(rawTable)
+                            + "' cannot reassign discriminator column " + policy.tenantColumn,
+                    "Remove " + policy.tenantColumn + " from the UPDATE SET clause to prevent cross-tenant row hijacking");
+        }
         if (!hasConjunctiveTenantEquality(scope, instanceKey, policy.tenantColumn)) {
             return RuleResult.block(
                     "tenant-scoped table '" + truncate(rawTable)
@@ -194,7 +281,95 @@ public final class TenantIsolationRule implements SqlRule {
                     "Add AND " + policy.tenantColumn
                             + " = ? inside every SELECT/UPDATE/DELETE scope (including CTEs/subqueries/self-joins)");
         }
+        if (!allowMultiTenantIn && isOnlyMultiValueConstrained(scope, instanceKey, policy.tenantColumn)) {
+            return RuleResult.block(
+                    "tenant-scoped table '" + truncate(rawTable)
+                            + "' uses multi-value IN/ANY on " + policy.tenantColumn
+                            + " under strict single-tenant policy",
+                    "Use single-tenant equality AND " + policy.tenantColumn + " = ? or set allow-multi-tenant-in=true");
+        }
+        if (verifyTenantContext && OptzTenantContext.isActive()) {
+            BoundColumnValues bound = findConjunctiveBoundValues(scope, instanceKey, policy.tenantColumn);
+            RuleResult idorViolation = verifyBoundTenantValues(rawTable, policy.tenantColumn, bound, paramHints);
+            if (idorViolation != null) {
+                return idorViolation;
+            }
+        }
         return null;
+    }
+
+    private static BoundColumnValues findConjunctiveBoundValues(
+            QueryScopeInfo scope, String instanceKey, String tenantColumn) {
+        BoundColumnValues merged = BoundColumnValues.EMPTY;
+        for (Map.Entry<ColumnRef, BoundColumnValues> entry : scope.conjunctiveBoundValues().entrySet()) {
+            ColumnRef ref = entry.getKey();
+            if (!ref.column().equalsIgnoreCase(tenantColumn)) {
+                continue;
+            }
+            if (ref.table() == null || ref.table().equals(instanceKey)) {
+                merged = merged.merge(entry.getValue());
+            }
+        }
+        return merged;
+    }
+
+    /**
+     * Verifies that every literal hash and bound JDBC parameter index for {@code tenantColumn}
+     * matches the active {@link OptzTenantContext} (zero-literal anti-IDOR enforcement).
+     */
+    static RuleResult verifyBoundTenantValues(
+            String rawTable,
+            String tenantColumn,
+            BoundColumnValues bound,
+            ParamHints paramHints) {
+        if (bound == null || bound.isEmpty() || bound.hasUnverifiableBinding()) {
+            return RuleResult.block(
+                    "cross-tenant IDOR guard: unable to verify bound value for " + tenantColumn
+                            + " on table '" + truncate(rawTable) + "' against active OptzTenantContext",
+                    "Bind the authenticated tenant value via a positional JDBC parameter (?) or matching scalar literal");
+        }
+        for (String litHash : bound.literalHashes()) {
+            if (!OptzTenantContext.matchesHash(litHash)) {
+                return RuleResult.block(
+                        "cross-tenant IDOR blocked: SQL literal for " + tenantColumn
+                                + " on table '" + truncate(rawTable) + "' does not match active OptzTenantContext",
+                        "Always scope queries to the authenticated tenant from OptzTenantContext.currentTenant()");
+            }
+        }
+        ParamHints hints = paramHints == null ? ParamHints.EMPTY : paramHints;
+        for (Integer paramIdx : bound.paramIndexes()) {
+            if (hints.isTenantMismatched(paramIdx) || !hints.isTenantMatched(paramIdx)) {
+                return RuleResult.block(
+                        "cross-tenant IDOR blocked: bound parameter ?" + paramIdx + " for " + tenantColumn
+                                + " on table '" + truncate(rawTable) + "' does not match active OptzTenantContext",
+                        "Bind parameter ?" + paramIdx + " from the authenticated session tenant rather than user input");
+            }
+        }
+        return null;
+    }
+
+    private static boolean updatesTenantColumn(QueryScopeInfo scope, String instanceKey, String requiredCol) {
+        for (ColumnRef ref : scope.updateTargetColumns()) {
+            if (!ref.column().equalsIgnoreCase(requiredCol)) {
+                continue;
+            }
+            if (ref.table() == null || ref.table().equals(instanceKey)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isOnlyMultiValueConstrained(QueryScopeInfo scope, String instanceKey, String requiredCol) {
+        for (ColumnRef ref : scope.multiValueEqualityColumns()) {
+            if (!ref.column().equalsIgnoreCase(requiredCol)) {
+                continue;
+            }
+            if (ref.table() == null || ref.table().equals(instanceKey)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -206,15 +381,19 @@ public final class TenantIsolationRule implements SqlRule {
      */
     TablePolicy resolvePolicy(String rawTable, SchemaMetadata schema) {
         String norm = TableColumnAllowlistRule.normalizeIdentifier(rawTable);
+        String schemaTable = stripCatalog(norm);
         String bare = stripSchema(norm);
 
         // Explicit YAML tenant-tables always take precedence over unknown metadata.
+        // Check trailing schema.table so 3-part catalog.schema.table matches 2-part schema.table config.
         boolean inConfiguredTenant = tenantTables.contains(norm)
+                || tenantTables.contains(schemaTable)
                 || tenantTables.contains(bare)
-                || (!norm.contains(".") && tenantBareTables.contains(bare));
+                || (norm.indexOf('.') < 0 && tenantBareTables.contains(bare));
         boolean inConfiguredExempt = exemptTables.contains(norm)
+                || exemptTables.contains(schemaTable)
                 || exemptTables.contains(bare)
-                || (!norm.contains(".") && exemptBareTables.contains(bare));
+                || (norm.indexOf('.') < 0 && exemptBareTables.contains(bare));
 
         Optional<TableMetadata> meta = (schema != null && schema != SchemaMetadata.EMPTY)
                 ? schema.findTable(rawTable)
@@ -325,6 +504,15 @@ public final class TenantIsolationRule implements SqlRule {
             bare.add(stripSchema(name));
         }
         return Set.copyOf(bare);
+    }
+
+    static String stripCatalog(String normalized) {
+        int lastDot = normalized.lastIndexOf('.');
+        if (lastDot <= 0) {
+            return normalized;
+        }
+        int prevDot = normalized.lastIndexOf('.', lastDot - 1);
+        return prevDot >= 0 && prevDot < lastDot - 1 ? normalized.substring(prevDot + 1) : normalized;
     }
 
     static String stripSchema(String normalized) {
