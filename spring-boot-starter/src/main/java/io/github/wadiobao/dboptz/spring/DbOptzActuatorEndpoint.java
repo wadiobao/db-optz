@@ -45,7 +45,10 @@ public final class DbOptzActuatorEndpoint {
 
     static final Set<String> LIFECYCLE_RULE_IDS = Set.of(
             "LINT_N_PLUS_ONE",
-            "GUARD_LONG_TRANSACTION");
+            "GUARD_LONG_TRANSACTION",
+            "MONGO_LINT_N_PLUS_ONE",
+            "MONGO_LINT_COLLSCAN",
+            "MONGO_LINT_IN_MEMORY_SORT");
 
     private static final Logger LOG = LoggerFactory.getLogger(DbOptzActuatorEndpoint.class);
 
@@ -127,11 +130,6 @@ public final class DbOptzActuatorEndpoint {
             }
             for (OptzRule rule : contributor.rules()) {
                 known.add(rule.id().toUpperCase(Locale.ROOT));
-            }
-            for (String id : contributor.knownRuleIds()) {
-                if (id != null && !id.isBlank()) {
-                    known.add(id.trim().toUpperCase(Locale.ROOT));
-                }
             }
         }
         this.allowedRuleIds = Set.copyOf(known);

@@ -35,6 +35,8 @@ public final class MongoRuleEngine {
 
     private final MongoConfig config;
     private final MongoRuleRegistry registry;
+    private final MongoRule[] rulesArray;
+    private final Mode[] staticModes;
     private final ModeResolver modeResolver;
     private final RuntimeControl runtimeControl;
     private final FindingPublisher publisher;
@@ -59,6 +61,12 @@ public final class MongoRuleEngine {
         this.metrics = metrics == null ? EvaluationMetrics.NOOP : metrics;
         this.tracker = tracker;
         this.explainAnalyzer = explainAnalyzer;
+        List<MongoRule> rules = this.registry.mongoRules();
+        this.rulesArray = rules.toArray(MongoRule[]::new);
+        this.staticModes = new Mode[this.rulesArray.length];
+        for (int i = 0; i < this.rulesArray.length; i++) {
+            this.staticModes[i] = this.modeResolver.modeOf(this.rulesArray[i]);
+        }
     }
 
     /** Returns the immutable configuration of this engine. */
@@ -108,10 +116,14 @@ public final class MongoRuleEngine {
         }
 
         boolean dryRun = runtimeControl.isDryRun();
+        boolean hasOverrides = runtimeControl.hasOverrides();
         MongoGuardViolationException blocking = null;
 
-        for (MongoRule rule : registry.mongoRules()) {
-            Mode effectiveMode = runtimeControl.effectiveMode(rule, modeResolver);
+        for (int i = 0; i < rulesArray.length; i++) {
+            MongoRule rule = rulesArray[i];
+            Mode effectiveMode = hasOverrides
+                    ? runtimeControl.effectiveMode(rule, modeResolver)
+                    : staticModes[i];
             if (effectiveMode == Mode.OFF) {
                 continue;
             }

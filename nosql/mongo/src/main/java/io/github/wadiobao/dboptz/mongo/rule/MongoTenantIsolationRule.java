@@ -91,10 +91,21 @@ public final class MongoTenantIsolationRule implements MongoRule {
                 break;
             }
         }
-        // Fail closed on whole-cluster/whole-database change streams when any tenant isolation is configured.
+        // Fail closed on whole-cluster/whole-database change streams, DROP_DATABASE, or opaque bulkWrite commands.
+        boolean anyTenantConfigured = config.enforceAllCollections() || !config.tenantCollections().isEmpty();
+        if (anyTenantConfigured && (op.kind() == MongoOperationKind.DROP_DATABASE
+                || (op.kind() == MongoOperationKind.RUN_COMMAND
+                        && ("dropdatabase".equalsIgnoreCase(op.rawCommandName())
+                                || "bulkwrite".equalsIgnoreCase(op.rawCommandName()))))) {
+            return RuleResult.block(
+                    "Cross-tenant unsafe operation (" + op.kind().name()
+                            + (op.rawCommandName() != null ? ":" + op.rawCommandName() : "")
+                            + ") is forbidden when multi-tenant isolation is enabled",
+                    "Use per-collection tenant-scoped operations or audited @DbOptzBypass");
+        }
         if (op.kind() == MongoOperationKind.WATCH
                 && op.collection().isEmpty()
-                && (config.enforceAllCollections() || !config.tenantCollections().isEmpty())) {
+                && anyTenantConfigured) {
             return RuleResult.block(
                     "Unscoped database/cluster Change Stream watch() is forbidden when multi-tenant isolation is enabled",
                     "Watch a specific collection with a tenant-scoped $match pipeline or use audited @DbOptzBypass");
@@ -182,6 +193,12 @@ public final class MongoTenantIsolationRule implements MongoRule {
                         "Multi-value $in on '" + field + "' is forbidden on collection '" + op.collection()
                                 + "' (allow-multi-tenant-in=false)",
                         "Scope queries to a single '" + field + "' value");
+            }
+            if (state == MongoTenantMatchState.MULTI_VALUE && op.upsert() && !op.upsertSetsVerifiedTenant()) {
+                return RuleResult.block(
+                        "Upsert with multi-value $in on '" + field + "' on collection '" + op.collection()
+                                + "' would insert a document missing '" + field + "'",
+                        "Use a single-value equality predicate on '" + field + "' or set '" + field + "' in $setOnInsert");
             }
             if (config.verifyTenantContext() && OptzTenantContext.isActive()
                     && state == MongoTenantMatchState.PRESENT_UNVERIFIED) {

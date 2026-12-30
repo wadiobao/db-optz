@@ -41,6 +41,7 @@ public record MongoOperationInfo(
         MongoTenantMatchState tenantInsertState,
         boolean tenantFieldTampered,
         boolean upsert,
+        boolean upsertSetsVerifiedTenant,
         boolean hasExplicitProjection,
         boolean isInclusionProjection,
         Set<String> projectedFields,

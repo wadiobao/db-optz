@@ -135,6 +135,32 @@ class DbOptzMongoAutoConfigurationTest {
         }
     }
 
+    @Test
+    void masterDisableSwitchPreventsMongoAutoConfigurationCrashAndEnforceOnDisabledGuardFailsFast() {
+        // SEC-P1-7 (1): db-optz.enabled=false must cleanly skip DbOptzMongoAutoConfiguration without NoSuchBeanDefinitionException
+        try (AnnotationConfigApplicationContext ctx = createContext(
+                Map.of("db-optz.enabled", "false"),
+                new Class<?>[] {
+                        DbOptzKernelAutoConfiguration.class,
+                        DbOptzMongoAutoConfiguration.class,
+                        StubMongoBeansConfig.class
+                })) {
+            MongoClient client = ctx.getBean(MongoClient.class);
+            assertThat(SmartMongoClientProxy.isWrapped(client)).isFalse();
+        }
+
+        // SEC-P1-7 (2): db-optz.rules.MONGO_GUARD_TENANT_ISOLATION=ENFORCE without tenant.enabled=true must fail fast
+        assertThatThrownBy(() -> createContext(
+                Map.of("db-optz.rules.MONGO_GUARD_TENANT_ISOLATION", "ENFORCE"),
+                new Class<?>[] {
+                        DbOptzKernelAutoConfiguration.class,
+                        DbOptzMongoAutoConfiguration.class,
+                        StubMongoBeansConfig.class
+                }))
+                .hasRootCauseInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("db-optz.mongo.tenant.enabled=true");
+    }
+
     private static AnnotationConfigApplicationContext createContext(
             Map<String, Object> properties, Class<?>[] configs) {
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();

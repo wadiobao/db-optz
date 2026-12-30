@@ -33,13 +33,13 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Asynchronous {@code QUERY_PLANNER}-only MongoDB explain pipeline backed by a 5-gate backpressure
- * funnel (shape dedupe cache, probabilistic sampling, lock-free CAS per-minute rate limit,
- * concurrency semaphore, and bounded daemon executor).
+ * funnel (shape dedupe cache, probabilistic sampling, concurrency semaphore, lock-free CAS
+ * per-minute rate limit, and bounded daemon executor).
  *
- * <p>Stateless with respect to {@code MongoClient} to avoid circular Spring dependencies: callers
- * pass the unwrapped raw {@link MongoDatabase} delegate per submission so background explain
- * commands never recurse back through the proxy and never execute queries ({@code queryPlanner}
- * verbosity + explicit {@code maxTimeMS}).
+ * <p>Allocates zero caches, semaphores, or threads when {@code config.enabled()} is {@code false},
+ * evaluates {@code innerCmdSupplier} strictly after all backpressure gates pass, sets
+ * {@code corePoolSize = maxConcurrent} with {@code allowCoreThreadTimeOut(true)} so configured
+ * parallelism actually takes effect, and never poisons the dedupe cache on queue rejection.
  *
  * @since 0.5.0
  */
@@ -80,23 +80,29 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
         this.config = config == null ? MongoExplainConfig.DISABLED : config;
         this.metrics = metrics == null ? ExplainMetrics.NOOP : metrics;
         this.clock = clock == null ? Clock.systemUTC() : clock;
-        OptzCacheFactory cf = cacheFactory == null ? OptzCacheFactory.defaultFactory() : cacheFactory;
-        this.dedupeCache = cf.createSizeBounded(this.config.dedupeMaxEntries(), this.config.dedupeTtl(), false);
-        this.concurrencyGuard = new Semaphore(this.config.maxConcurrent());
-        this.executor = this.config.enabled()
-                ? new ThreadPoolExecutor(
-                        1,
-                        this.config.maxConcurrent(),
-                        30L,
-                        TimeUnit.SECONDS,
-                        new ArrayBlockingQueue<>(this.config.queueCapacity()),
-                        r -> {
-                            Thread t = new Thread(r, "db-optz-mongo-explain");
-                            t.setDaemon(true);
-                            return t;
-                        },
-                        new ThreadPoolExecutor.AbortPolicy())
-                : null;
+        if (this.config.enabled()) {
+            OptzCacheFactory cf = cacheFactory == null ? OptzCacheFactory.defaultFactory() : cacheFactory;
+            this.dedupeCache = cf.createSizeBounded(this.config.dedupeMaxEntries(), this.config.dedupeTtl(), false);
+            this.concurrencyGuard = new Semaphore(this.config.maxConcurrent());
+            ThreadPoolExecutor tpe = new ThreadPoolExecutor(
+                    this.config.maxConcurrent(),
+                    this.config.maxConcurrent(),
+                    30L,
+                    TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(this.config.queueCapacity()),
+                    r -> {
+                        Thread t = new Thread(r, "db-optz-mongo-explain");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new ThreadPoolExecutor.AbortPolicy());
+            tpe.allowCoreThreadTimeOut(true);
+            this.executor = tpe;
+        } else {
+            this.dedupeCache = null;
+            this.concurrencyGuard = null;
+            this.executor = null;
+        }
     }
 
     /** Returns {@code true} when background {@code QUERY_PLANNER} explain analysis is enabled. */
@@ -104,17 +110,7 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
         return config.enabled() && executor != null;
     }
 
-    /**
-     * Submits a {@code find} or read-only {@code aggregate} command for asynchronous
-     * {@code QUERY_PLANNER} inspection if all 5 backpressure gates pass.
-     *
-     * @param rawDatabase unwrapped raw {@link MongoDatabase} delegate (never a proxy)
-     * @param collection  target collection name
-     * @param innerCmd    MongoDB command document ({@code {find: ..., filter: ..., sort: ...}} or
-     *                    {@code {aggregate: ..., pipeline: [...], cursor: {}}})
-     * @param fingerprint literal-free BSON shape fingerprint used for deduplication and findings
-     * @return {@code true} if accepted for background execution, {@code false} if dropped by a gate
-     */
+    /** Submits a pre-built {@code find} or read-only {@code aggregate} command for async explain. */
     public boolean submitIfEligible(
             MongoDatabase rawDatabase,
             String collection,
@@ -127,8 +123,8 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
     }
 
     /**
-     * Zero-allocation-when-dropped overload accepting a lazy {@code innerCmdSupplier} that is only
-     * invoked after the analyzer is confirmed enabled and all backpressure gates have passed.
+     * Zero-allocation-when-dropped overload accepting a lazy {@code innerCmdSupplier} invoked only
+     * after all backpressure gates pass.
      *
      * @since 0.5.0
      */
@@ -150,14 +146,15 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
             metrics.record(Result.DROPPED_SAMPLE);
             return false;
         }
-        // Gate 3: Lock-free CAS per-minute rate limit
-        if (!tryAcquireMinuteToken()) {
-            metrics.record(Result.DROPPED_RATE_LIMIT);
-            return false;
-        }
-        // Gate 4: Concurrency semaphore
+        // Gate 3: Concurrency semaphore (checked BEFORE rate limit so busy drops do not burn quota)
         if (!concurrencyGuard.tryAcquire()) {
             metrics.record(Result.DROPPED_BUSY);
+            return false;
+        }
+        // Gate 4: Lock-free CAS per-minute rate limit
+        if (!tryAcquireMinuteToken()) {
+            concurrencyGuard.release();
+            metrics.record(Result.DROPPED_RATE_LIMIT);
             return false;
         }
         BsonDocument innerCmd;
@@ -171,10 +168,10 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
             concurrencyGuard.release();
             return false;
         }
-        dedupeCache.put(fingerprint, Boolean.TRUE);
-        // Gate 5: Bounded daemon queue
+        // Gate 5: Bounded daemon queue (populate dedupeCache ONLY after executor accepts task)
         try {
             executor.execute(() -> runExplain(rawDatabase, collection, innerCmd, fingerprint));
+            dedupeCache.put(fingerprint, Boolean.TRUE);
             metrics.record(Result.SUBMITTED);
             return true;
         } catch (RejectedExecutionException rejected) {

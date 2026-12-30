@@ -5,6 +5,7 @@ import com.mongodb.client.MongoDatabase;
 import io.github.wadiobao.dboptz.kernel.api.EvaluationMetrics;
 import io.github.wadiobao.dboptz.kernel.api.ExplainMetrics;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.kernel.api.cache.OptzCacheFactory;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
 import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
@@ -17,11 +18,15 @@ import io.github.wadiobao.dboptz.mongo.engine.MongoRuleEngine;
 import io.github.wadiobao.dboptz.mongo.engine.MongoRuleRegistry;
 import io.github.wadiobao.dboptz.mongo.explain.MongoAsyncExplainAnalyzer;
 import io.github.wadiobao.dboptz.mongo.proxy.SmartMongoClientProxy;
+import io.github.wadiobao.dboptz.mongo.rule.MongoAiSandboxRule;
 import io.github.wadiobao.dboptz.mongo.rule.MongoReadOnlyGuardRule;
+import io.github.wadiobao.dboptz.mongo.rule.MongoTenantInsertRequiredRule;
+import io.github.wadiobao.dboptz.mongo.rule.MongoTenantIsolationRule;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import org.slf4j.Logger;
@@ -31,10 +36,12 @@ import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.AllNestedConditions;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.data.mongodb.MongoDatabaseFactory;
 import org.springframework.util.ClassUtils;
 
@@ -55,8 +62,23 @@ import org.springframework.util.ClassUtils;
         "com.mongodb.client.MongoClient",
         "io.github.wadiobao.dboptz.mongo.proxy.SmartMongoClientProxy"
 })
-@ConditionalOnProperty(prefix = "db-optz.mongo", name = "enabled", havingValue = "true", matchIfMissing = true)
+@Conditional(DbOptzMongoAutoConfiguration.MongoEnabledCondition.class)
 public class DbOptzMongoAutoConfiguration {
+
+    static final class MongoEnabledCondition extends AllNestedConditions {
+
+        MongoEnabledCondition() {
+            super(ConfigurationPhase.PARSE_CONFIGURATION);
+        }
+
+        @ConditionalOnProperty(prefix = "db-optz", name = "enabled", havingValue = "true", matchIfMissing = true)
+        static class MasterEnabled {
+        }
+
+        @ConditionalOnProperty(prefix = "db-optz.mongo", name = "enabled", havingValue = "true", matchIfMissing = true)
+        static class MongoAdapterEnabled {
+        }
+    }
 
     private static final Logger LOG = LoggerFactory.getLogger(DbOptzMongoAutoConfiguration.class);
 
@@ -120,7 +142,36 @@ public class DbOptzMongoAutoConfiguration {
             ObjectProvider<MongoRule> customMongoRulesProvider) {
         boolean forceReadOnly = isMongoReadOnlyConfigured(properties, modeResolver);
         List<MongoRule> custom = customMongoRulesProvider.orderedStream().toList();
-        return MongoRuleRegistry.fromConfig(mongoConfig, forceReadOnly, custom);
+        MongoRuleRegistry registry = MongoRuleRegistry.fromConfig(mongoConfig, forceReadOnly, custom);
+
+        // Fail fast if a user explicitly sets ENFORCE on an optional Mongo security guard that is disabled.
+        if (properties.getRules() != null) {
+            for (Map.Entry<String, Mode> entry : properties.getRules().entrySet()) {
+                if (entry.getKey() == null || entry.getValue() != Mode.ENFORCE) {
+                    continue;
+                }
+                String norm = entry.getKey().trim().toUpperCase(Locale.ROOT);
+                if ((MongoTenantIsolationRule.RULE_ID.equals(norm) || MongoTenantInsertRequiredRule.RULE_ID.equals(norm))
+                        && !mongoConfig.tenant().enabled()) {
+                    throw new IllegalStateException(
+                            "db-optz.rules." + norm + "=ENFORCE requires db-optz.mongo.tenant.enabled=true "
+                                    + "(preventing silent fail-open)");
+                }
+                if (MongoAiSandboxRule.RULE_ID.equals(norm) && !mongoConfig.aiSandbox().enabled()) {
+                    throw new IllegalStateException(
+                            "db-optz.rules." + norm + "=ENFORCE requires db-optz.mongo.ai-sandbox.enabled=true "
+                                    + "(preventing silent fail-open)");
+                }
+            }
+        }
+        for (MongoRule rule : registry.mongoRules()) {
+            if (rule.category() == RuleCategory.GUARD && modeResolver.modeOf(rule) != Mode.ENFORCE) {
+                LOG.warn("MongoDB security guard '{}' is registered in {} mode (non-blocking) — "
+                        + "set db-optz.rules.{}=ENFORCE when ready to block",
+                        rule.id(), modeResolver.modeOf(rule), rule.id());
+            }
+        }
+        return registry;
     }
 
     @Bean(destroyMethod = "close")

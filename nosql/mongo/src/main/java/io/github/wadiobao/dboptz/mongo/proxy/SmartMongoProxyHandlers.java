@@ -103,10 +103,10 @@ final class SmartMongoProxyHandlers {
         private final MongoRuleEngine engine;
         private final BsonAnalyzer analyzer;
 
-        MongoClientHandler(MongoCluster delegate, MongoRuleEngine engine) {
+        MongoClientHandler(MongoCluster delegate, MongoRuleEngine engine, BsonAnalyzer analyzer) {
             this.delegate = delegate;
             this.engine = engine;
-            this.analyzer = new BsonAnalyzer(engine.config());
+            this.analyzer = analyzer;
         }
 
         @Override
@@ -129,10 +129,10 @@ final class SmartMongoProxyHandlers {
             }
             Object result = invokeDelegate(delegate, method, args);
             if ("getDatabase".equals(name) && result instanceof MongoDatabase db) {
-                return SmartMongoClientProxy.wrap(db, engine);
+                return SmartMongoClientProxy.wrapDatabase(db, engine, analyzer);
             }
             if (name.startsWith("with") && result instanceof MongoCluster nextCluster) {
-                return SmartMongoClientProxy.wrapCluster(nextCluster, engine);
+                return SmartMongoClientProxy.wrapCluster(nextCluster, engine, analyzer);
             }
             return result;
         }
@@ -147,11 +147,15 @@ final class SmartMongoProxyHandlers {
         private final MongoDatabase delegate;
         private final MongoRuleEngine engine;
         private final BsonAnalyzer analyzer;
+        private final String dbName;
+        private final CodecRegistry codecs;
 
-        MongoDatabaseHandler(MongoDatabase delegate, MongoRuleEngine engine) {
+        MongoDatabaseHandler(MongoDatabase delegate, MongoRuleEngine engine, BsonAnalyzer analyzer) {
             this.delegate = delegate;
             this.engine = engine;
-            this.analyzer = new BsonAnalyzer(engine.config());
+            this.analyzer = analyzer;
+            this.dbName = safeDbName(delegate);
+            this.codecs = safeCodecRegistry(delegate);
         }
 
         @Override
@@ -169,7 +173,7 @@ final class SmartMongoProxyHandlers {
             if ("drop".equals(name)) {
                 ClientSession session = extractSession(args);
                 MongoOperationInfo op = analyzer.analyzeSimpleOp(
-                        MongoOperationKind.DROP_DATABASE, safeDbName(delegate), "");
+                        MongoOperationKind.DROP_DATABASE, dbName, "");
                 engine.evaluate(op, session);
                 return invokeDelegate(delegate, method, args);
             }
@@ -178,7 +182,7 @@ final class SmartMongoProxyHandlers {
                 ClientSession session = extractSession(args);
                 List<? extends Bson> pipeline = extractBsonList(args);
                 MongoOperationInfo op = analyzer.analyzeWatchOp(
-                        safeDbName(delegate), "", pipeline, safeCodecRegistry(delegate));
+                        dbName, "", pipeline, codecs);
                 engine.evaluate(op, session);
                 return invokeDelegate(delegate, method, args);
             }
@@ -187,7 +191,7 @@ final class SmartMongoProxyHandlers {
                 ClientSession session = extractSession(args);
                 String collName = extractStringArg(args, session != null ? 1 : 0);
                 MongoOperationInfo op = analyzer.analyzeDdlOp(
-                        safeDbName(delegate), collName, Set.of(), Set.of(), false, null, safeCodecRegistry(delegate));
+                        dbName, collName, Set.of(), Set.of(), false, null, codecs);
                 engine.evaluate(op, session);
                 return invokeDelegate(delegate, method, args);
             }
@@ -206,7 +210,7 @@ final class SmartMongoProxyHandlers {
                     targets.add(viewOn);
                 }
                 MongoOperationInfo op = analyzer.analyzeDdlOp(
-                        safeDbName(delegate), viewOn, targets, targets, false, pipeline, safeCodecRegistry(delegate));
+                        dbName, viewOn, targets, targets, false, pipeline, codecs);
                 engine.evaluate(op, session);
                 return invokeDelegate(delegate, method, args);
             }
@@ -215,7 +219,7 @@ final class SmartMongoProxyHandlers {
                 ClientSession session = extractSession(args);
                 Bson cmd = extractFirstBson(args);
                 MongoOperationInfo op = analyzer.analyzeRunCommand(
-                        safeDbName(delegate), cmd, safeCodecRegistry(delegate));
+                        dbName, cmd, codecs);
                 engine.evaluate(op, session);
                 return invokeDelegate(delegate, method, args);
             }
@@ -225,18 +229,18 @@ final class SmartMongoProxyHandlers {
                 List<? extends Bson> pipeline = extractBsonList(args);
                 Object result = invokeDelegate(delegate, method, args);
                 if (result instanceof AggregateIterable<?> agg) {
-                    return wrapAggregateIterable(agg, delegate, safeDbName(delegate), "",
-                            pipeline, session, safeCodecRegistry(delegate), engine, analyzer);
+                    return wrapAggregateIterable(agg, delegate, dbName, "",
+                            pipeline, session, codecs, engine, analyzer);
                 }
                 return result;
             }
 
             Object result = invokeDelegate(delegate, method, args);
             if ("getCollection".equals(name) && result instanceof MongoCollection<?> coll) {
-                return SmartMongoClientProxy.wrap(coll, delegate, engine);
+                return SmartMongoClientProxy.wrap(coll, delegate, engine, analyzer);
             }
             if (name.startsWith("with") && result instanceof MongoDatabase nextDb) {
-                return SmartMongoClientProxy.wrap(nextDb, engine);
+                return SmartMongoClientProxy.wrapDatabase(nextDb, engine, analyzer);
             }
             return result;
         }
@@ -252,12 +256,22 @@ final class SmartMongoProxyHandlers {
         private final MongoDatabase rawDatabase;
         private final MongoRuleEngine engine;
         private final BsonAnalyzer analyzer;
+        private final String dbName;
+        private final String collName;
+        private final CodecRegistry codecs;
 
-        MongoCollectionHandler(MongoCollection<T> delegate, MongoDatabase rawDatabase, MongoRuleEngine engine) {
+        MongoCollectionHandler(
+                MongoCollection<T> delegate,
+                MongoDatabase rawDatabase,
+                MongoRuleEngine engine,
+                BsonAnalyzer analyzer) {
             this.delegate = delegate;
             this.rawDatabase = rawDatabase;
             this.engine = engine;
-            this.analyzer = new BsonAnalyzer(engine.config());
+            this.analyzer = analyzer;
+            this.dbName = safeNamespaceDb(delegate);
+            this.collName = safeNamespaceColl(delegate);
+            this.codecs = safeCodecRegistry(delegate);
         }
 
         @Override
@@ -272,10 +286,6 @@ final class SmartMongoProxyHandlers {
                 return invokeObjectMethod(proxy, delegate, method, args);
             }
             String name = method.getName();
-
-            String dbName = safeNamespaceDb(delegate);
-            String collName = safeNamespaceColl(delegate);
-            CodecRegistry codecs = safeCodecRegistry(delegate);
             ClientSession session = extractSession(args);
 
             // Lazy iterables: capture full fluent chain and evaluate on EVERY terminal call.
@@ -469,7 +479,7 @@ final class SmartMongoProxyHandlers {
             // Transitive re-wrapping on all with* mutators so callers can never escape the proxy.
             Object result = invokeDelegate(delegate, method, args);
             if (name.startsWith("with") && result instanceof MongoCollection<?> nextColl) {
-                return SmartMongoClientProxy.wrap(nextColl, rawDatabase, engine);
+                return SmartMongoClientProxy.wrap(nextColl, rawDatabase, engine, analyzer);
             }
             return result;
         }
@@ -616,6 +626,7 @@ final class SmartMongoProxyHandlers {
         private Bson filter;
         private Bson projection;
         private Bson sort;
+        private Bson letVars;
         private Integer limit;
         private Integer skip;
         private boolean hasCollation;
@@ -661,6 +672,8 @@ final class SmartMongoProxyHandlers {
                     this.projection = (Bson) args[0];
                 } else if ("sort".equals(name)) {
                     this.sort = (Bson) args[0];
+                } else if ("let".equals(name)) {
+                    this.letVars = (Bson) args[0];
                 } else if ("limit".equals(name) && args[0] instanceof Integer i) {
                     this.limit = i;
                 } else if ("skip".equals(name) && args[0] instanceof Integer i) {
@@ -694,7 +707,7 @@ final class SmartMongoProxyHandlers {
         private void evaluateCurrent(boolean executionExplain, boolean submitAsyncExplain) {
             MongoOperationInfo op = analyzer.analyzeFilterOp(
                     MongoOperationKind.FIND, dbName, collName,
-                    filter, projection, limit, skip, hasCollation, executionExplain, codecs);
+                    filter, projection, letVars, limit, skip, hasCollation, executionExplain, codecs);
             engine.evaluate(op, session);
             if (submitAsyncExplain) {
                 maybeSubmitFindExplain(op);
@@ -755,6 +768,7 @@ final class SmartMongoProxyHandlers {
         private final BsonAnalyzer analyzer;
 
         private boolean hasCollation;
+        private Bson letVars;
 
         AggregateIterableHandler(
                 AggregateIterable<T> delegate,
@@ -788,8 +802,12 @@ final class SmartMongoProxyHandlers {
                 return invokeObjectMethod(proxy, delegate, method, args);
             }
             String name = method.getName();
-            if ("collation".equals(name) && args != null && args.length == 1) {
-                this.hasCollation = args[0] != null;
+            if (args != null && args.length == 1) {
+                if ("collation".equals(name)) {
+                    this.hasCollation = args[0] != null;
+                } else if ("let".equals(name)) {
+                    this.letVars = (Bson) args[0];
+                }
             }
             if ("map".equals(name)) {
                 Object mapped = invokeDelegate(delegate, method, args);
@@ -811,7 +829,7 @@ final class SmartMongoProxyHandlers {
 
         private void evaluateCurrent(boolean executionExplain, boolean submitAsyncExplain) {
             MongoOperationInfo op = analyzer.analyzeAggregateOp(
-                    dbName, collName, pipeline, hasCollation, executionExplain, codecs);
+                    dbName, collName, pipeline, letVars, hasCollation, executionExplain, codecs);
             engine.evaluate(op, session);
             if (submitAsyncExplain) {
                 maybeSubmitAggregateExplain(op);

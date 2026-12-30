@@ -81,7 +81,8 @@ public final class MongoAiSandboxRule implements MongoRule {
         }
 
         // Collection allowlist / denylist check across primary + $lookup/$unionWith targets.
-        if (op.referencedCollections().isEmpty() && !config.allowedCollections().isEmpty()) {
+        // Always block collection-less db.aggregate / admin commands in AI sandbox even when allowedCollections is empty.
+        if (op.referencedCollections().isEmpty()) {
             return RuleResult.block(
                     "AI sandbox blocked collection-less operation",
                     "Target an explicitly allowlisted collection");
