@@ -90,6 +90,9 @@ public class DbOptzProperties {
     /** Spring Boot Actuator endpoint ({@code /actuator/dboptz}) security settings. */
     private Actuator actuator = new Actuator();
 
+    /** MongoDB NoSQL adapter ({@code db-optz-mongo}) settings. Pure-JDK types only. */
+    private MongoOptions mongo = new MongoOptions();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -240,6 +243,14 @@ public class DbOptzProperties {
 
     public void setActuator(Actuator actuator) {
         this.actuator = actuator;
+    }
+
+    public MongoOptions getMongo() {
+        return mongo;
+    }
+
+    public void setMongo(MongoOptions mongo) {
+        this.mongo = mongo;
     }
 
     public static class Lint {
@@ -608,6 +619,342 @@ public class DbOptzProperties {
 
         public void setAllowWrite(boolean allowWrite) {
             this.allowWrite = allowWrite;
+        }
+    }
+
+    /**
+     * Configuration properties for {@code db-optz.mongo.*} (strictly pure-JDK types so SQL-only
+     * applications without {@code db-optz-mongo} on the classpath never hit {@code NoClassDefFoundError}).
+     */
+    public static class MongoOptions {
+
+        private boolean enabled = true;
+        private boolean readOnly = false;
+        private int maxBsonDepth = 32;
+        private int maxBsonNodes = 2_048;
+        private int largeSkip = 1_000;
+        private int nPlusOneThreshold = 10;
+        private MongoTenant tenant = new MongoTenant();
+        private MongoAiSandbox aiSandbox = new MongoAiSandbox();
+        private MongoExplain explain = new MongoExplain();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isReadOnly() {
+            return readOnly;
+        }
+
+        public void setReadOnly(boolean readOnly) {
+            this.readOnly = readOnly;
+        }
+
+        public int getMaxBsonDepth() {
+            return maxBsonDepth;
+        }
+
+        public void setMaxBsonDepth(int maxBsonDepth) {
+            this.maxBsonDepth = maxBsonDepth;
+        }
+
+        public int getMaxBsonNodes() {
+            return maxBsonNodes;
+        }
+
+        public void setMaxBsonNodes(int maxBsonNodes) {
+            this.maxBsonNodes = maxBsonNodes;
+        }
+
+        public int getLargeSkip() {
+            return largeSkip;
+        }
+
+        public void setLargeSkip(int largeSkip) {
+            this.largeSkip = largeSkip;
+        }
+
+        public int getNPlusOneThreshold() {
+            return nPlusOneThreshold;
+        }
+
+        public void setNPlusOneThreshold(int nPlusOneThreshold) {
+            this.nPlusOneThreshold = nPlusOneThreshold;
+        }
+
+        public MongoTenant getTenant() {
+            return tenant;
+        }
+
+        public void setTenant(MongoTenant tenant) {
+            this.tenant = tenant;
+        }
+
+        public MongoAiSandbox getAiSandbox() {
+            return aiSandbox;
+        }
+
+        public void setAiSandbox(MongoAiSandbox aiSandbox) {
+            this.aiSandbox = aiSandbox;
+        }
+
+        public MongoExplain getExplain() {
+            return explain;
+        }
+
+        public void setExplain(MongoExplain explain) {
+            this.explain = explain;
+        }
+    }
+
+    public static class MongoTenant {
+
+        private boolean enabled = false;
+        private String tenantField = "tenantId";
+        private List<String> tenantCollections = new ArrayList<>();
+        private List<String> exemptCollections = new ArrayList<>();
+        private boolean enforceAllCollections = false;
+        private boolean forbidTenantFieldUpdate = true;
+        private boolean allowMultiTenantIn = true;
+        private boolean verifyTenantContext = true;
+        private boolean requireTenantContext = false;
+        private boolean requireInsertField = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getTenantField() {
+            return tenantField;
+        }
+
+        public void setTenantField(String tenantField) {
+            this.tenantField = tenantField;
+        }
+
+        public List<String> getTenantCollections() {
+            return tenantCollections;
+        }
+
+        public void setTenantCollections(List<String> tenantCollections) {
+            this.tenantCollections = tenantCollections == null ? new ArrayList<>() : tenantCollections;
+        }
+
+        public List<String> getExemptCollections() {
+            return exemptCollections;
+        }
+
+        public void setExemptCollections(List<String> exemptCollections) {
+            this.exemptCollections = exemptCollections == null ? new ArrayList<>() : exemptCollections;
+        }
+
+        public boolean isEnforceAllCollections() {
+            return enforceAllCollections;
+        }
+
+        public void setEnforceAllCollections(boolean enforceAllCollections) {
+            this.enforceAllCollections = enforceAllCollections;
+        }
+
+        public boolean isForbidTenantFieldUpdate() {
+            return forbidTenantFieldUpdate;
+        }
+
+        public void setForbidTenantFieldUpdate(boolean forbidTenantFieldUpdate) {
+            this.forbidTenantFieldUpdate = forbidTenantFieldUpdate;
+        }
+
+        public boolean isAllowMultiTenantIn() {
+            return allowMultiTenantIn;
+        }
+
+        public void setAllowMultiTenantIn(boolean allowMultiTenantIn) {
+            this.allowMultiTenantIn = allowMultiTenantIn;
+        }
+
+        public boolean isVerifyTenantContext() {
+            return verifyTenantContext;
+        }
+
+        public void setVerifyTenantContext(boolean verifyTenantContext) {
+            this.verifyTenantContext = verifyTenantContext;
+        }
+
+        public boolean isRequireTenantContext() {
+            return requireTenantContext;
+        }
+
+        public void setRequireTenantContext(boolean requireTenantContext) {
+            this.requireTenantContext = requireTenantContext;
+        }
+
+        public boolean isRequireInsertField() {
+            return requireInsertField;
+        }
+
+        public void setRequireInsertField(boolean requireInsertField) {
+            this.requireInsertField = requireInsertField;
+        }
+    }
+
+    public static class MongoAiSandbox {
+
+        private boolean enabled = false;
+        private List<String> allowedCollections = new ArrayList<>();
+        private List<String> deniedCollections = new ArrayList<>();
+        private List<String> deniedFields = new ArrayList<>(
+                List.of("passwordHash", "password_hash", "*_secret", "*Secret", "*_token", "*Token"));
+        private int maxRows = 1_000;
+        private int maxSkip = 10_000;
+        private int maxPipelineStages = 10;
+        private int maxLookupStages = 3;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public List<String> getAllowedCollections() {
+            return allowedCollections;
+        }
+
+        public void setAllowedCollections(List<String> allowedCollections) {
+            this.allowedCollections = allowedCollections == null ? new ArrayList<>() : allowedCollections;
+        }
+
+        public List<String> getDeniedCollections() {
+            return deniedCollections;
+        }
+
+        public void setDeniedCollections(List<String> deniedCollections) {
+            this.deniedCollections = deniedCollections == null ? new ArrayList<>() : deniedCollections;
+        }
+
+        public List<String> getDeniedFields() {
+            return deniedFields;
+        }
+
+        public void setDeniedFields(List<String> deniedFields) {
+            this.deniedFields = deniedFields == null ? new ArrayList<>() : deniedFields;
+        }
+
+        public int getMaxRows() {
+            return maxRows;
+        }
+
+        public void setMaxRows(int maxRows) {
+            this.maxRows = maxRows;
+        }
+
+        public int getMaxSkip() {
+            return maxSkip;
+        }
+
+        public void setMaxSkip(int maxSkip) {
+            this.maxSkip = maxSkip;
+        }
+
+        public int getMaxPipelineStages() {
+            return maxPipelineStages;
+        }
+
+        public void setMaxPipelineStages(int maxPipelineStages) {
+            this.maxPipelineStages = maxPipelineStages;
+        }
+
+        public int getMaxLookupStages() {
+            return maxLookupStages;
+        }
+
+        public void setMaxLookupStages(int maxLookupStages) {
+            this.maxLookupStages = maxLookupStages;
+        }
+    }
+
+    public static class MongoExplain {
+
+        private boolean enabled = false;
+        private double sampleRate = 0.1;
+        private int maxPerMinute = 60;
+        private int maxConcurrent = 2;
+        private int queueCapacity = 256;
+        private Duration maxTime = Duration.ofMillis(500);
+        private Duration dedupeTtl = Duration.ofMinutes(5);
+        private long dedupeMaxEntries = 2_000L;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public double getSampleRate() {
+            return sampleRate;
+        }
+
+        public void setSampleRate(double sampleRate) {
+            this.sampleRate = sampleRate;
+        }
+
+        public int getMaxPerMinute() {
+            return maxPerMinute;
+        }
+
+        public void setMaxPerMinute(int maxPerMinute) {
+            this.maxPerMinute = maxPerMinute;
+        }
+
+        public int getMaxConcurrent() {
+            return maxConcurrent;
+        }
+
+        public void setMaxConcurrent(int maxConcurrent) {
+            this.maxConcurrent = maxConcurrent;
+        }
+
+        public int getQueueCapacity() {
+            return queueCapacity;
+        }
+
+        public void setQueueCapacity(int queueCapacity) {
+            this.queueCapacity = queueCapacity;
+        }
+
+        public Duration getMaxTime() {
+            return maxTime;
+        }
+
+        public void setMaxTime(Duration maxTime) {
+            this.maxTime = maxTime;
+        }
+
+        public Duration getDedupeTtl() {
+            return dedupeTtl;
+        }
+
+        public void setDedupeTtl(Duration dedupeTtl) {
+            this.dedupeTtl = dedupeTtl;
+        }
+
+        public long getDedupeMaxEntries() {
+            return dedupeMaxEntries;
+        }
+
+        public void setDedupeMaxEntries(long dedupeMaxEntries) {
+            this.dedupeMaxEntries = dedupeMaxEntries;
         }
     }
 }

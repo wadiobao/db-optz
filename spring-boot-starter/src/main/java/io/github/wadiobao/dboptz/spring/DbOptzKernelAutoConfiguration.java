@@ -1,6 +1,8 @@
 package io.github.wadiobao.dboptz.spring;
 
 import io.github.wadiobao.dboptz.kernel.api.GuardListener;
+import io.github.wadiobao.dboptz.kernel.api.OptzRule;
+import io.github.wadiobao.dboptz.kernel.api.OptzRuleContributor;
 import io.github.wadiobao.dboptz.kernel.api.cache.OptzCacheFactory;
 import io.github.wadiobao.dboptz.kernel.audit.AuditLogListener;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
@@ -8,12 +10,17 @@ import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.kernel.testing.OptzFindingRecorder;
 import io.github.wadiobao.dboptz.metrics.MicrometerOptzMetrics;
+import io.github.wadiobao.dboptz.sql.api.parse.SqlStatementParser;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
 import org.aspectj.lang.annotation.Aspect;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -77,6 +84,71 @@ public class DbOptzKernelAutoConfiguration {
     public OptzFindingRecorder dbOptzFindingRecorder() {
         LOG.warn("db-optz.testing.record-findings=true is enabled; use only in automated test environments");
         return new OptzFindingRecorder();
+    }
+
+    /**
+     * Validates all {@code db-optz.rules.*} overrides against the union of all registered
+     * {@link OptzRuleContributor} adapters (SQL, MongoDB, etc.) to fail fast on typos without
+     * introducing circular dependencies or rejecting valid NoSQL rule IDs in polyglot services.
+     */
+    @Bean
+    InitializingBean dbOptzValidateConfiguredRules(
+            DbOptzProperties properties,
+            ObjectProvider<OptzRuleContributor> contributorsProvider) {
+        return () -> {
+            if (properties.getRules() == null || properties.getRules().isEmpty()) {
+                return;
+            }
+            Set<String> knownRuleIds = new TreeSet<>(DbOptzActuatorEndpoint.LIFECYCLE_RULE_IDS);
+            contributorsProvider.orderedStream().forEach(contributor -> {
+                if (contributor == null) {
+                    return;
+                }
+                for (OptzRule rule : contributor.rules()) {
+                    knownRuleIds.add(rule.id().toUpperCase(Locale.ROOT));
+                }
+                for (String id : contributor.knownRuleIds()) {
+                    if (id != null && !id.isBlank()) {
+                        knownRuleIds.add(id.trim().toUpperCase(Locale.ROOT));
+                    }
+                }
+            });
+            Set<String> unknownRuleIds = new TreeSet<>();
+            for (String configuredId : properties.getRules().keySet()) {
+                String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(Locale.ROOT);
+                if (normalized.isEmpty() || !knownRuleIds.contains(normalized)) {
+                    unknownRuleIds.add(normalized.isEmpty() ? "<blank>" : normalized);
+                }
+            }
+            if (!unknownRuleIds.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Unknown ruleId(s) in db-optz.rules: " + unknownRuleIds
+                                + ". Check for typos to avoid silent fail-open. Known rules: " + knownRuleIds);
+            }
+        };
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.boot.actuate.endpoint.annotation.Endpoint")
+    static class ActuatorConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean
+        DbOptzActuatorEndpoint dbOptzActuatorEndpoint(
+                DbOptzProperties properties,
+                RuntimeControl runtimeControl,
+                ModeResolver modeResolver,
+                ObjectProvider<OptzRuleContributor> contributorsProvider,
+                ObjectProvider<SqlStatementParser> parserProvider,
+                ObjectProvider<FindingPublisher> publisherProvider) {
+            return new DbOptzActuatorEndpoint(
+                    runtimeControl,
+                    contributorsProvider.orderedStream().toList(),
+                    modeResolver,
+                    parserProvider.getIfAvailable(),
+                    publisherProvider.getIfAvailable(),
+                    properties.getActuator().isAllowWrite());
+        }
     }
 
     @Configuration(proxyBeanMethods = false)

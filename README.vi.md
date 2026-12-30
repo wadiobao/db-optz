@@ -180,9 +180,10 @@ Bật `db-optz.metadata.warmup-tagged-tables: true` để tự động nạp tr�
 | `db-optz-sql-core` | Cổng phân tích cú pháp SQL (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), `RuleEngine` fail-closed, bộ luật SQL phổ quát và `SafeSqlRewriter` |
 | `db-optz-jdbc-proxy` | `SmartDataSourceProxy`, `JdbcMetadataExtractor` bất đồng bộ SWR (`MetadataDialect` SPI), `ConnectionTransactionTracker`, và `AsyncExplainAnalyzer` 5 cổng điều áp (`ExplainDialect` SPI) |
 | `db-optz-dialect-postgres` | Provider PostgreSQL cho `SqlDialect`, `MetadataDialect` (`pg_catalog` + nạp trước `@dboptz:*` / `@sqloptz:*`), và `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), tự đăng ký qua `META-INF/services/` |
+| `db-optz-mongo` | Adapter NoSQL bản địa cho MongoDB chỉ phụ thuộc `db-optz-kernel` (`SmartMongoClientProxy`, bộ phân tích BSON zero-literal, chống IDOR với `OptzTenantContext`, AI Sandbox, N+1, và 5-gate async `QUERY_PLANNER` `COLLSCAN` — [nosql/mongo/README.md](nosql/mongo/README.md)) |
 | `db-optz-micrometer` | Adapter Micrometer dùng chung cho mọi DB (`MicrometerOptzMetrics`), chỉ phụ thuộc `db-optz-kernel` |
 | `db-optz-pack-*` | Các gói luật domain (`fintech`, `saas`, `ai-sandbox`) chỉ phụ thuộc duy nhất `db-optz-sql-core` |
-| `db-optz-spring-boot-starter` | Auto-config Spring Boot 3 tách lớp (`DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration`), tự phát hiện `RulePack`, `/actuator/dboptz`, AOP `@DbOptzBypass`, tự unwrap Flyway/Liquibase |
+| `db-optz-spring-boot-starter` | Auto-config Spring Boot 3 tách lớp (`DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration` + `DbOptzMongoAutoConfiguration` tùy chọn), tự phát hiện `RulePack`, `/actuator/dboptz` hợp nhất, AOP `@DbOptzBypass`, tự unwrap Flyway/Liquibase |
 | `db-optz-junit` | JUnit 5 Extension (`@AssertDbOptzClean`) đánh đỏ CI sớm, chỉ phụ thuộc `db-optz-kernel` |
 
 **Các cổng mở rộng SPI (không cần sửa code lõi):**

@@ -180,9 +180,10 @@ Enable `db-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables a
 | `db-optz-sql-core` | Dialect-aware SQL AST parser port (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), fail-closed `RuleEngine`, universal guard/lint rules, and `SafeSqlRewriter` |
 | `db-optz-jdbc-proxy` | Dialect-agnostic `SmartDataSourceProxy`, non-blocking SWR `JdbcMetadataExtractor` (`MetadataDialect` SPI), `ConnectionTransactionTracker`, and 5-gate `AsyncExplainAnalyzer` (`ExplainDialect` SPI) |
 | `db-optz-dialect-postgres` | PostgreSQL provider for `SqlDialect`, `MetadataDialect` (`pg_catalog` + `@dboptz:*` / `@sqloptz:*` bulk warmup), and `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), registered via `META-INF/services/` |
+| `db-optz-mongo` | Native NoSQL MongoDB adapter depending solely on `db-optz-kernel` (`SmartMongoClientProxy`, zero-literal BSON analyzer, Anti-IDOR `OptzTenantContext` verification, AI Sandbox, N+1 tracker, and 5-gate async `QUERY_PLANNER` `COLLSCAN` explain — [nosql/mongo/README.md](nosql/mongo/README.md)) |
 | `db-optz-micrometer` | Engine-agnostic Micrometer metrics adapter (`MicrometerOptzMetrics`) depending solely on `db-optz-kernel` |
 | `db-optz-pack-*` | Domain rule packs (`fintech`, `saas`, `ai-sandbox`) depending solely on `db-optz-sql-core` |
-| `db-optz-spring-boot-starter` | Modular Spring Boot 3 auto-configuration (`DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration`), `RulePack` discovery, `/actuator/dboptz`, AOP `@DbOptzBypass`, Flyway/Liquibase unwrapping |
+| `db-optz-spring-boot-starter` | Modular Spring Boot 3 auto-configuration (`DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration` + optional `DbOptzMongoAutoConfiguration`), `RulePack` discovery, unified `/actuator/dboptz`, AOP `@DbOptzBypass`, Flyway/Liquibase unwrapping |
 | `db-optz-junit` | Engine-agnostic shift-left JUnit 5 extension (`@AssertDbOptzClean`) depending solely on `db-optz-kernel` |
 
 **Built-in Extension Points (zero core modifications):**

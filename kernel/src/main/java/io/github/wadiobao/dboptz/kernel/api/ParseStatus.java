@@ -20,5 +20,8 @@ public enum ParseStatus {
     TIMEOUT,
 
     /** The command exceeded the configured maximum length and was not parsed. */
-    TOO_LONG
+    TOO_LONG,
+
+    /** The command exceeded configured structural complexity budgets (e.g. nesting depth or node count). */
+    TOO_COMPLEX
 }

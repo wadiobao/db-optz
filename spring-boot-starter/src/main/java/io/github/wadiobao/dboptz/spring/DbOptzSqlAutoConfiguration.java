@@ -4,6 +4,8 @@ import io.github.wadiobao.dboptz.jdbc.proxy.SmartDataSourceProxy;
 import io.github.wadiobao.dboptz.kernel.api.EvaluationMetrics;
 import io.github.wadiobao.dboptz.kernel.api.ExplainMetrics;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.kernel.api.OptzRule;
+import io.github.wadiobao.dboptz.kernel.api.OptzRuleContributor;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.kernel.api.cache.OptzCacheFactory;
 import io.github.wadiobao.dboptz.kernel.api.pack.RulePackConfig;
@@ -135,15 +137,9 @@ public class DbOptzSqlAutoConfiguration {
 
         Map<String, RulePack> packs = discoveredRulePacks.packs();
         Map<String, Map<String, Object>> effectivePackConfigs = resolvePackConfigs(properties);
-        Set<String> packKnownRuleIds = new HashSet<>();
         for (Map.Entry<String, RulePack> entry : packs.entrySet()) {
             String packId = entry.getKey();
             RulePack pack = entry.getValue();
-            for (String knownId : pack.knownRuleIds()) {
-                if (knownId != null && !knownId.isBlank()) {
-                    packKnownRuleIds.add(knownId.trim().toUpperCase(Locale.ROOT));
-                }
-            }
             Map<String, Object> rawCfg = effectivePackConfigs.get(packId);
             RulePackConfig cfg = rawCfg == null ? RulePackConfig.EMPTY : new RulePackConfig(rawCfg);
             List<SqlRule> packRules = pack.createRules(cfg);
@@ -170,30 +166,43 @@ public class DbOptzSqlAutoConfiguration {
         }
 
         customRulesProvider.orderedStream().forEach(rule -> byId.put(rule.id(), rule));
+        return new RuleRegistry(new ArrayList<>(byId.values()));
+    }
 
+    @Bean
+    OptzRuleContributor dbOptzSqlRuleContributor(
+            RuleRegistry registry,
+            DiscoveredRulePacks discoveredRulePacks) {
         Set<String> knownRuleIds = new TreeSet<>();
-        for (String id : byId.keySet()) {
-            knownRuleIds.add(id.toUpperCase(Locale.ROOT));
+        for (SqlRule rule : registry.rules()) {
+            knownRuleIds.add(rule.id().toUpperCase(Locale.ROOT));
         }
         knownRuleIds.add(READ_ONLY_RULE_ID);
-        knownRuleIds.addAll(packKnownRuleIds);
-        knownRuleIds.addAll(DbOptzActuatorEndpoint.LIFECYCLE_RULE_IDS);
-
-        if (properties.getRules() != null && !properties.getRules().isEmpty()) {
-            Set<String> unknownRuleIds = new TreeSet<>();
-            for (String configuredId : properties.getRules().keySet()) {
-                String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(Locale.ROOT);
-                if (normalized.isEmpty() || !knownRuleIds.contains(normalized)) {
-                    unknownRuleIds.add(normalized.isEmpty() ? "<blank>" : normalized);
+        for (RulePack pack : discoveredRulePacks.packs().values()) {
+            for (String id : pack.knownRuleIds()) {
+                if (id != null && !id.isBlank()) {
+                    knownRuleIds.add(id.trim().toUpperCase(Locale.ROOT));
                 }
             }
-            if (!unknownRuleIds.isEmpty()) {
-                throw new IllegalArgumentException(
-                        "Unknown ruleId(s) in db-optz.rules: " + unknownRuleIds
-                                + ". Check for typos to avoid silent fail-open. Known rules: " + knownRuleIds);
-            }
         }
-        return new RuleRegistry(new ArrayList<>(byId.values()));
+        List<OptzRule> activeRules = List.copyOf(registry.rules());
+        Set<String> knownCopy = Set.copyOf(knownRuleIds);
+        return new OptzRuleContributor() {
+            @Override
+            public String engine() {
+                return "sql";
+            }
+
+            @Override
+            public List<OptzRule> rules() {
+                return activeRules;
+            }
+
+            @Override
+            public Set<String> knownRuleIds() {
+                return knownCopy;
+            }
+        };
     }
 
     @Bean
@@ -237,31 +246,6 @@ public class DbOptzSqlAutoConfiguration {
                     metrics.bindParserCache(parser);
                 }
             };
-        }
-    }
-
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(name = "org.springframework.boot.actuate.endpoint.annotation.Endpoint")
-    static class ActuatorConfiguration {
-
-        @Bean
-        @ConditionalOnMissingBean
-        DbOptzActuatorEndpoint dbOptzActuatorEndpoint(
-                DbOptzProperties properties,
-                RuntimeControl runtimeControl,
-                RuleRegistry registry,
-                ModeResolver modeResolver,
-                SqlStatementParser parser,
-                ObjectProvider<FindingPublisher> publisherProvider,
-                DiscoveredRulePacks discoveredRulePacks) {
-            Set<String> packRuleIds = new HashSet<>();
-            for (RulePack pack : discoveredRulePacks.packs().values()) {
-                packRuleIds.addAll(pack.knownRuleIds());
-            }
-            return new DbOptzActuatorEndpoint(
-                    runtimeControl, registry, modeResolver, parser,
-                    publisherProvider.getIfAvailable(), packRuleIds,
-                    properties.getActuator().isAllowWrite());
         }
     }
 
