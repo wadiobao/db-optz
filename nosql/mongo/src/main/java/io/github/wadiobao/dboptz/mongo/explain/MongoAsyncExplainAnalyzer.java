@@ -231,10 +231,23 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
         } catch (RuntimeException e) {
             metrics.record(Result.ERROR);
             LOG.debug("Async MongoDB QUERY_PLANNER explain skipped/failed for collection '{}': {}",
-                    collection, e.getMessage());
+                    sanitizeLog(collection), sanitizeLog(e.getMessage()));
         } finally {
             concurrencyGuard.release();
         }
+    }
+
+    private static String sanitizeLog(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        int max = Math.min(raw.length(), 200);
+        StringBuilder sb = new StringBuilder(max);
+        for (int i = 0; i < max; i++) {
+            char c = raw.charAt(i);
+            sb.append((Character.isISOControl(c) || c == '\u2028' || c == '\u2029') ? ' ' : c);
+        }
+        return sb.toString();
     }
 
     private boolean tryAcquireMinuteToken() {

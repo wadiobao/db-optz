@@ -9,22 +9,24 @@ import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.mongo.api.MongoGuardViolationException;
 import io.github.wadiobao.dboptz.mongo.api.MongoOperationInfo;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.time.Instant;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Request- and session-scoped MongoDB N+1 query detector ({@code MONGO_LINT_N_PLUS_ONE}).
  *
- * <p>Because MongoDB sync clients multiplex over a shared pool rather than a per-request JDBC
- * {@code Connection}, callers bind a scope via {@link #openScope()} (for example in an HTTP filter
- * or test method) or execute within a {@link ClientSession} transaction. Repeated identical
- * literal-free BSON shape fingerprints beyond {@code threshold} emit {@code MONGO_LINT_N_PLUS_ONE}
- * findings (automatically recognized by {@code @AssertDbOptzClean}).
+ * <p>Uses identity-based weak references ({@code ==} and {@link System#identityHashCode}) with a
+ * {@link ReferenceQueue} and bounded session map so unrelated {@link ClientSession} instances never
+ * collide on {@code equals()} and concurrent transactional threads avoid coarse global locks. In
+ * {@code ENFORCE} mode, blocks every execution at or above {@code threshold} (preventing call
+ * {@code threshold + 1} from slipping past).
  *
  * @since 0.5.0
  */
@@ -34,14 +36,15 @@ public final class MongoOperationTracker {
     public static final String RULE_ID = "MONGO_LINT_N_PLUS_ONE";
 
     private static final int MAX_TRACKED_SHAPES_PER_SCOPE = 512;
+    private static final int MAX_TRACKED_SESSIONS = 1_024;
     private static final ThreadLocal<ScopeState> ACTIVE_SCOPE = new ThreadLocal<>();
 
     private final int threshold;
     private final ModeResolver modeResolver;
     private final RuntimeControl runtimeControl;
     private final FindingPublisher publisher;
-    private final Map<ClientSession, ScopeState> sessionScopes =
-            Collections.synchronizedMap(new WeakHashMap<>());
+    private final ConcurrentHashMap<IdentityWeakKey, ScopeState> sessionScopes = new ConcurrentHashMap<>();
+    private final ReferenceQueue<ClientSession> refQueue = new ReferenceQueue<>();
 
     public MongoOperationTracker(
             int threshold,
@@ -57,11 +60,7 @@ public final class MongoOperationTracker {
         this.publisher = Objects.requireNonNull(publisher, "publisher");
     }
 
-    /**
-     * Opens a thread-scoped N+1 tracking window (nestable; always use try-with-resources).
-     *
-     * @return closeable handle restoring any enclosing scope
-     */
+    /** Opens a nestable thread-scoped N+1 tracking window (always use try-with-resources). */
     public static Scope openScope() {
         ScopeState previous = ACTIVE_SCOPE.get();
         ACTIVE_SCOPE.set(new ScopeState());
@@ -92,8 +91,9 @@ public final class MongoOperationTracker {
     }
 
     /**
-     * Records a MongoDB operation execution against the active thread scope or {@link ClientSession}
-     * and emits {@value #RULE_ID} once per shape when {@code threshold} is reached.
+     * Records a MongoDB operation execution against the active thread scope or {@link ClientSession}.
+     * Publishes {@value #RULE_ID} when {@code count == threshold}, and blocks every call with
+     * {@code count >= threshold} when running in {@code ENFORCE} mode (non-dry-run).
      */
     public void record(MongoOperationInfo op, ClientSession session) {
         if (threshold <= 0 || op == null || !runtimeControl.isEnabled()) {
@@ -101,8 +101,11 @@ public final class MongoOperationTracker {
         }
         ScopeState scope = ACTIVE_SCOPE.get();
         if (scope == null && session != null) {
-            synchronized (sessionScopes) {
-                scope = sessionScopes.computeIfAbsent(session, k -> new ScopeState());
+            expungeStaleSessions();
+            IdentityWeakKey key = new IdentityWeakKey(session, refQueue);
+            scope = sessionScopes.get(key);
+            if (scope == null && sessionScopes.size() < MAX_TRACKED_SESSIONS) {
+                scope = sessionScopes.computeIfAbsent(key, k -> new ScopeState());
             }
         }
         if (scope == null) {
@@ -119,18 +122,27 @@ public final class MongoOperationTracker {
             }
             count = scope.counts.merge(op.shapeFingerprint(), 1, Integer::sum);
         }
-        if (count == threshold) {
-            String message = "Potential MongoDB N+1 query loop on collection '" + op.collection()
-                    + "': identical " + op.kind().name() + " shape executed " + count + " times in same scope";
-            String suggestion = "Batch lookups with $in / bulkWrite or consolidate with $lookup";
-            Severity sev = (effectiveMode == Mode.ENFORCE && !runtimeControl.isDryRun())
-                    ? Severity.ERROR : Severity.WARN;
-            publisher.publish(List.of(new Finding(
-                    RULE_ID, sev, effectiveMode, op.shapeFingerprint(),
-                    message, suggestion, null, Instant.now(), MongoGuardViolationException.ENGINE)));
-            if (effectiveMode == Mode.ENFORCE && !runtimeControl.isDryRun()) {
-                throw new MongoGuardViolationException(RULE_ID, op.shapeFingerprint(), message);
+        if (count >= threshold) {
+            boolean blocking = effectiveMode == Mode.ENFORCE && !runtimeControl.isDryRun();
+            if (count == threshold || blocking) {
+                String message = "Potential MongoDB N+1 query loop on collection '" + op.collection()
+                        + "': identical " + op.kind().name() + " shape executed " + count + " times in same scope";
+                String suggestion = "Batch lookups with $in / bulkWrite or consolidate with $lookup";
+                Severity sev = blocking ? Severity.ERROR : Severity.WARN;
+                publisher.publish(List.of(new Finding(
+                        RULE_ID, sev, effectiveMode, op.shapeFingerprint(),
+                        message, suggestion, null, Instant.now(), MongoGuardViolationException.ENGINE)));
+                if (blocking) {
+                    throw new MongoGuardViolationException(RULE_ID, op.shapeFingerprint(), message);
+                }
             }
+        }
+    }
+
+    private void expungeStaleSessions() {
+        Reference<? extends ClientSession> ref;
+        while ((ref = refQueue.poll()) != null) {
+            sessionScopes.remove(ref);
         }
     }
 
@@ -145,5 +157,31 @@ public final class MongoOperationTracker {
 
     private static final class ScopeState {
         final Map<String, Integer> counts = new HashMap<>();
+    }
+
+    private static final class IdentityWeakKey extends WeakReference<ClientSession> {
+        private final int identityHash;
+
+        IdentityWeakKey(ClientSession referent, ReferenceQueue<ClientSession> queue) {
+            super(referent, queue);
+            this.identityHash = System.identityHashCode(referent);
+        }
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof IdentityWeakKey other)) {
+                return false;
+            }
+            ClientSession mine = get();
+            return mine != null && mine == other.get();
+        }
     }
 }

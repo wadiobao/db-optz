@@ -29,9 +29,26 @@ public final class MongoGuardViolationException extends RuntimeException impleme
      * @param message     human-readable violation explanation without user literals
      */
     public MongoGuardViolationException(String ruleId, String statementId, String message) {
-        super(Objects.requireNonNull(message, "message"));
+        super(sanitize(Objects.requireNonNull(message, "message")));
         this.ruleId = Objects.requireNonNull(ruleId, "ruleId");
         this.statementId = Objects.requireNonNull(statementId, "statementId");
+    }
+
+    private static String sanitize(String raw) {
+        StringBuilder sb = null;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
+                if (sb == null) {
+                    sb = new StringBuilder(raw.length());
+                    sb.append(raw, 0, i);
+                }
+                sb.append(' ');
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb != null ? sb.toString() : raw;
     }
 
     @Override

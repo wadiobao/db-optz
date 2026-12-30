@@ -27,9 +27,13 @@ public final class MongoTenantIsolationRule implements MongoRule {
     public static final String RULE_ID = "MONGO_GUARD_TENANT_ISOLATION";
 
     private final TenantConfig config;
+    private final java.util.List<String> normalizedTenantCollections;
+    private final java.util.List<String> normalizedExemptCollections;
 
     public MongoTenantIsolationRule(TenantConfig config) {
         this.config = Objects.requireNonNull(config, "config");
+        this.normalizedTenantCollections = GlobMatcher.normalizePatterns(config.tenantCollections());
+        this.normalizedExemptCollections = GlobMatcher.normalizePatterns(config.exemptCollections());
     }
 
     /** Returns the effective tenant configuration shared with {@link MongoTenantInsertRequiredRule}. */
@@ -42,13 +46,13 @@ public final class MongoTenantIsolationRule implements MongoRule {
         if (collection == null || collection.isBlank()) {
             return false;
         }
-        if (GlobMatcher.matchesAny(collection, config.exemptCollections())) {
+        if (GlobMatcher.matchesNormalized(collection, normalizedExemptCollections)) {
             return false;
         }
         if (config.enforceAllCollections()) {
             return true;
         }
-        return GlobMatcher.matchesAny(collection, config.tenantCollections());
+        return GlobMatcher.matchesNormalized(collection, normalizedTenantCollections);
     }
 
     @Override

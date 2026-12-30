@@ -25,9 +25,15 @@ public final class MongoAiSandboxRule implements MongoRule {
     public static final String RULE_ID = "MONGO_GUARD_AI_SANDBOX";
 
     private final AiSandboxConfig config;
+    private final java.util.List<String> normalizedAllowedCollections;
+    private final java.util.List<String> normalizedDeniedCollections;
+    private final java.util.List<String> normalizedDeniedFields;
 
     public MongoAiSandboxRule(AiSandboxConfig config) {
         this.config = Objects.requireNonNull(config, "config");
+        this.normalizedAllowedCollections = GlobMatcher.normalizePatterns(config.allowedCollections());
+        this.normalizedDeniedCollections = GlobMatcher.normalizePatterns(config.deniedCollections());
+        this.normalizedDeniedFields = GlobMatcher.normalizePatterns(config.deniedFields());
     }
 
     @Override
@@ -88,13 +94,13 @@ public final class MongoAiSandboxRule implements MongoRule {
                     "Target an explicitly allowlisted collection");
         }
         for (String coll : op.referencedCollections()) {
-            if (isSystemCollection(coll) || GlobMatcher.matchesAny(coll, config.deniedCollections())) {
+            if (isSystemCollection(coll) || GlobMatcher.matchesNormalized(coll, normalizedDeniedCollections)) {
                 return RuleResult.block(
                         "AI sandbox blocked access to denied/system collection '" + coll + "'",
                         "Query only approved non-sensitive collections");
             }
-            if (!config.allowedCollections().isEmpty()
-                    && !GlobMatcher.matchesAny(coll, config.allowedCollections())) {
+            if (!normalizedAllowedCollections.isEmpty()
+                    && !GlobMatcher.matchesNormalized(coll, normalizedAllowedCollections)) {
                 return RuleResult.block(
                         "AI sandbox blocked access to non-allowlisted collection '" + coll + "'",
                         "Add '" + coll + "' to db-optz.mongo.ai-sandbox.allowed-collections if permitted");
@@ -138,16 +144,16 @@ public final class MongoAiSandboxRule implements MongoRule {
 
         // Denied fields check: covers filters, aggregation $field references, distinct fieldName,
         // projections, AND fails closed when FIND/AGGREGATE omits an explicit inclusion projection.
-        if (!config.deniedFields().isEmpty()) {
+        if (!normalizedDeniedFields.isEmpty()) {
             for (String projected : op.projectedFields()) {
-                if (matchesDeniedField(projected, config.deniedFields())) {
+                if (matchesDeniedField(projected, normalizedDeniedFields)) {
                     return RuleResult.block(
                             "AI sandbox blocked projection of sensitive field '" + projected + "'",
                             "Remove sensitive fields from projection/$project");
                 }
             }
             for (String refField : op.referencedFields()) {
-                if (matchesDeniedField(refField, config.deniedFields())) {
+                if (matchesDeniedField(refField, normalizedDeniedFields)) {
                     return RuleResult.block(
                             "AI sandbox blocked access/reference to sensitive field '" + refField + "'",
                             "Remove sensitive fields from filters, expressions, $project, $group, or distinct");
@@ -165,23 +171,22 @@ public final class MongoAiSandboxRule implements MongoRule {
         return RuleResult.PASS;
     }
 
-    private static boolean matchesDeniedField(String fieldPath, java.util.List<String> patterns) {
+    private static boolean matchesDeniedField(String fieldPath, java.util.List<String> normalizedPatterns) {
         if (fieldPath == null || fieldPath.isEmpty()) {
             return false;
         }
-        if (GlobMatcher.matchesAny(fieldPath, patterns)) {
+        if (GlobMatcher.matchesNormalized(fieldPath, normalizedPatterns)) {
             return true;
         }
-        // Check every dot-separated segment (e.g. "auth.passwordHash" matches "passwordHash").
         int start = 0;
         int dot;
         while ((dot = fieldPath.indexOf('.', start)) >= 0) {
-            if (GlobMatcher.matchesAny(fieldPath.substring(start, dot), patterns)) {
+            if (GlobMatcher.matchesNormalized(fieldPath.substring(start, dot), normalizedPatterns)) {
                 return true;
             }
             start = dot + 1;
         }
-        return start > 0 && GlobMatcher.matchesAny(fieldPath.substring(start), patterns);
+        return start > 0 && GlobMatcher.matchesNormalized(fieldPath.substring(start), normalizedPatterns);
     }
 
     private static boolean isAllowedReadKind(MongoOperationKind kind) {

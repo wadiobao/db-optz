@@ -90,6 +90,48 @@ public final class BsonShapeFingerprinter {
     }
 
     private static void appendBsonDocument(StringBuilder sb, BsonDocument doc, int depth, Budget budget) {
+        int size = doc.size();
+        if (size == 0) {
+            sb.append("{}");
+            return;
+        }
+        if (size == 1) {
+            String key = doc.getFirstKey();
+            if ("$comment".equals(key)) {
+                sb.append("{}");
+                return;
+            }
+            sb.append('{').append(key).append(':');
+            appendCanonical(sb, doc.get(key), depth + 1, budget);
+            sb.append('}');
+            return;
+        }
+        if (size == 2) {
+            java.util.Iterator<String> it = doc.keySet().iterator();
+            String k1 = it.next();
+            String k2 = it.next();
+            if (k1.compareTo(k2) > 0) {
+                String tmp = k1;
+                k1 = k2;
+                k2 = tmp;
+            }
+            sb.append('{');
+            boolean first = true;
+            if (!"$comment".equals(k1)) {
+                sb.append(k1).append(':');
+                appendCanonical(sb, doc.get(k1), depth + 1, budget);
+                first = false;
+            }
+            if (!"$comment".equals(k2) && sb.length() < MAX_SHAPE_CHARS) {
+                if (!first) {
+                    sb.append(',');
+                }
+                sb.append(k2).append(':');
+                appendCanonical(sb, doc.get(k2), depth + 1, budget);
+            }
+            sb.append('}');
+            return;
+        }
         sb.append('{');
         List<String> keys = new ArrayList<>(doc.keySet());
         Collections.sort(keys);

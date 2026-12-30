@@ -44,11 +44,16 @@ public final class BsonAnalyzer {
             "$changeStream", "$changeStreamSplitLargeEvent", "$listCatalog",
             "$queryStats", "$shardedDataDistribution", "$listSearchIndexes");
 
-    private static final Set<String> INFRA_SAFE_COMMANDS = Set.of(
-            "ping", "hello", "ismaster", "buildinfo", "serverstatus", "replsetgetstatus",
-            "hostinfo", "whatsmyuri", "endsessions", "refreshsessions",
+    /** Strictly liveness/session commands safe in BOTH Read-Only and AI Sandbox modes. */
+    private static final Set<String> LIVENESS_SAFE_COMMANDS = Set.of(
+            "ping", "hello", "ismaster", "endsessions", "refreshsessions",
             "committransaction", "aborttransaction", "getlasterror",
-            "saslstart", "saslcontinue", "getmore", "killcursors", "listcollections", "listdatabases");
+            "saslstart", "saslcontinue", "getmore", "killcursors");
+
+    /** Read-only server metadata commands allowed in Read-Only mode, but blocked in AI Sandbox. */
+    private static final Set<String> READ_ONLY_METADATA_COMMANDS = Set.of(
+            "buildinfo", "serverstatus", "replsetgetstatus",
+            "hostinfo", "whatsmyuri", "listcollections", "listdatabases");
 
     private static final Set<String> WRITE_COMMANDS = Set.of(
             "delete", "update", "insert", "findandmodify", "drop", "dropdatabase",
@@ -545,7 +550,8 @@ public final class BsonAnalyzer {
 
             String rawName = cmd.getFirstKey();
             String lower = rawName == null ? "" : rawName.toLowerCase(Locale.ROOT);
-            boolean infraSafe = INFRA_SAFE_COMMANDS.contains(lower);
+            boolean infraSafe = LIVENESS_SAFE_COMMANDS.contains(lower);
+            boolean readOnlyMeta = READ_ONLY_METADATA_COMMANDS.contains(lower);
             boolean isWrite = WRITE_COMMANDS.contains(lower);
             String targetColl = "";
             BsonValue firstVal = cmd.get(rawName);
@@ -565,6 +571,9 @@ public final class BsonAnalyzer {
             boolean hasOutStage = false;
             boolean hasAdminStage = false;
             boolean hasDocumentsStage = false;
+            Integer cmdLimit = null;
+            Integer cmdSkip = null;
+            ProjectionInfo cmdProj = new ProjectionInfo(false, false, Set.of(), Set.of());
             MongoTenantMatchState tenantFilterState = MongoTenantMatchState.NONE;
             MongoTenantMatchState tenantInsertState = MongoTenantMatchState.NONE;
             boolean tenantTampered = false;
@@ -694,6 +703,22 @@ public final class BsonAnalyzer {
                 }
                 emptyFilter = isEffectivelyEmptyFilter(q, 0, scan);
                 tenantFilterState = analyzeTenantFilter(q, tenantField, 0, scan);
+                if ("find".equals(lower)) {
+                    BsonValue limVal = cmd.get("limit");
+                    if (limVal != null && limVal.isNumber()) {
+                        long rawLim = limVal.asNumber().longValue();
+                        cmdLimit = rawLim > Integer.MAX_VALUE ? Integer.MAX_VALUE : (rawLim < 0 ? 0 : (int) rawLim);
+                    }
+                    BsonValue skipVal = cmd.get("skip");
+                    if (skipVal != null && skipVal.isNumber()) {
+                        long rawSkip = skipVal.asNumber().longValue();
+                        cmdSkip = rawSkip > Integer.MAX_VALUE ? Integer.MAX_VALUE : (rawSkip < 0 ? 0 : (int) rawSkip);
+                    }
+                    BsonDocument projDoc = getDocOrNull(cmd, "projection");
+                    if (projDoc != null) {
+                        cmdProj = extractProjection(projDoc);
+                    }
+                }
             } else if ("aggregate".equals(lower)) {
                 BsonArray pipeArr = getArrayOrNull(cmd, "pipeline");
                 if (pipeArr != null) {
@@ -732,7 +757,7 @@ public final class BsonAnalyzer {
                         serverJsReason = innerOp.serverJsReason();
                     }
                 }
-            } else if (!infraSafe) {
+            } else if (!infraSafe && !readOnlyMeta) {
                 isWrite = true;
             }
 
@@ -741,11 +766,12 @@ public final class BsonAnalyzer {
                     emptyFilter,
                     serverJs, serverJsReason,
                     scan.unanchoredRegexDetected, scan.unanchoredRegexReason,
-                    null, null, false,
+                    cmdLimit, cmdSkip, false,
                     0, 0, hasWriteStage, hasOutStage, hasAdminStage, hasDocumentsStage,
                     refs, unscopedRefs, writeTargets,
                     tenantFilterState, tenantInsertState, tenantTampered, upsert, upsertSetsVerifiedTenant,
-                    false, false, Set.of(), Set.of(), scan.referencedFields,
+                    cmdProj.explicit, cmdProj.inclusion && !scan.referencesWholeRoot,
+                    cmdProj.included, cmdProj.excluded, scan.referencedFields,
                     rawName, isWrite, infraSafe, executionExplain);
         } catch (ComplexityExceededException e) {
             return failedOp(MongoOperationKind.RUN_COMMAND, database, "", ParseStatus.TOO_COMPLEX, e.getMessage());

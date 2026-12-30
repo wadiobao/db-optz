@@ -195,6 +195,12 @@ public final class MongoRuleEngine {
                 continue;
             }
             if (bypass != null && bypass.suppresses(rule.id())) {
+                metrics.recordBypass("rule");
+                publisher.publish(List.of(new Finding(
+                        "ENGINE_BYPASS", Severity.WARN, effectiveMode, op.shapeFingerprint(),
+                        "MongoDB rule " + rule.id() + " bypassed on unparsed op (" + op.parseStatus()
+                                + ") via OptzBypass: " + bypass.reason(),
+                        null, null, Instant.now(), MongoGuardViolationException.ENGINE)));
                 continue;
             }
             String message = "Fail-closed block (" + op.parseStatus() + ") on MongoDB " + op.kind().name()
