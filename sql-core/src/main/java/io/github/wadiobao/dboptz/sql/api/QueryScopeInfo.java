@@ -38,6 +38,13 @@ import java.util.Set;
  *                                     predicate against a bound non-negative scalar or parameter
  *                                     ({@code col >= ?}, {@code col > ?}, {@code ? <= col},
  *                                     {@code ? < col}, or {@code col BETWEEN start AND end})
+ * @param conjunctiveBoundValues       literal-free bound parameter indexes and SHA-256 literal
+ *                                     hashes associated with conjunctive equality columns
+ *                                     (including propagated join equalities) for anti-IDOR tenant
+ *                                     verification against {@code OptzTenantContext}
+ * @param insertBoundValues            literal-free bound parameter indexes and SHA-256 literal
+ *                                     hashes assigned to explicit {@code INSERT ... VALUES} target
+ *                                     columns across all inserted rows
  * @since 0.4.0
  */
 public record QueryScopeInfo(
@@ -53,7 +60,9 @@ public record QueryScopeInfo(
         Set<ColumnRef> updateTargetColumns,
         Set<ColumnRef> multiValueEqualityColumns,
         Set<ColumnRef> selfReferencingUpdateColumns,
-        Set<ColumnRef> conjunctiveLowerBoundColumns) {
+        Set<ColumnRef> conjunctiveLowerBoundColumns,
+        Map<ColumnRef, BoundColumnValues> conjunctiveBoundValues,
+        Map<String, BoundColumnValues> insertBoundValues) {
 
     public QueryScopeInfo {
         Objects.requireNonNull(kind, "kind");
@@ -75,6 +84,31 @@ public record QueryScopeInfo(
                 ? Set.of() : Set.copyOf(selfReferencingUpdateColumns);
         conjunctiveLowerBoundColumns = conjunctiveLowerBoundColumns == null || conjunctiveLowerBoundColumns.isEmpty()
                 ? Set.of() : Set.copyOf(conjunctiveLowerBoundColumns);
+        conjunctiveBoundValues = conjunctiveBoundValues == null || conjunctiveBoundValues.isEmpty()
+                ? Map.of() : Map.copyOf(conjunctiveBoundValues);
+        insertBoundValues = insertBoundValues == null || insertBoundValues.isEmpty()
+                ? Map.of() : Map.copyOf(insertBoundValues);
+    }
+
+    /** Backward-compatible 13-arg constructor (v0.5.0). */
+    public QueryScopeInfo(
+            StatementKind kind,
+            Set<String> tables,
+            Map<String, String> tableInstances,
+            Set<ColumnRef> conjunctiveEqualityColumns,
+            Set<ColumnRef> conjunctiveFilterColumns,
+            Set<String> insertTargetColumns,
+            Set<String> insertNullColumns,
+            boolean hasExplicitInsertColumns,
+            boolean hasOuterJoin,
+            Set<ColumnRef> updateTargetColumns,
+            Set<ColumnRef> multiValueEqualityColumns,
+            Set<ColumnRef> selfReferencingUpdateColumns,
+            Set<ColumnRef> conjunctiveLowerBoundColumns) {
+        this(kind, tables, tableInstances, conjunctiveEqualityColumns, conjunctiveFilterColumns,
+                insertTargetColumns, insertNullColumns, hasExplicitInsertColumns, hasOuterJoin,
+                updateTargetColumns, multiValueEqualityColumns, selfReferencingUpdateColumns,
+                conjunctiveLowerBoundColumns, Map.of(), Map.of());
     }
 
     /** Backward-compatible 12-arg constructor. */

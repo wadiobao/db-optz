@@ -51,8 +51,28 @@ db-optz:
       tenant-column: tenant_id
       tenant-tables: [orders, invoices, customers]
       exempt-tables: [plans, currencies, flyway_schema_history]
-      enforce-all-tables: false        # Set true to protect every non-exempt table by default
-      fail-closed-on-unknown-table: false
+      forbid-tenant-column-update: true
+      allow-multi-tenant-in: true
+      verify-tenant-context: true      # Auto-verifies bound tenant values whenever OptzTenantContext is open
+      require-tenant-context: false    # Set true to fail-closed if a request forgot to bind OptzTenantContext
+```
+
+### Runtime Anti-IDOR Verification (`OptzTenantContext`)
+
+AST checks prove that `WHERE tenant_id = ?` exists; `OptzTenantContext` goes one step further and proves that **every bound JDBC parameter (`?`), PostgreSQL `= ANY(?)` array element, and SQL literal matches the authenticated session tenant**—without storing or logging any raw user literals:
+
+```java
+@Component
+public class TenantContextFilter extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        String authenticatedTenantId = resolveFromJwt(req);
+        try (OptzTenantContext.Scope ignored = OptzTenantContext.open(authenticatedTenantId)) {
+            chain.doFilter(req, res);
+        }
+    }
+}
 ```
 
 ### Option 2: PostgreSQL Semantic Tagging (`COMMENT ON TABLE`)
@@ -107,6 +127,8 @@ RuleRegistry registry = new RuleRegistry(List.of(
 | `require-insert-column` | `boolean` | `true` | Register `GUARD_TENANT_INSERT_REQUIRED` alongside `GUARD_TENANT_ISOLATION` |
 | `forbid-tenant-column-update` | `boolean` | `true` | Block `UPDATE ... SET tenant_id = ?` to prevent cross-tenant row hijacking |
 | `allow-multi-tenant-in` | `boolean` | `true` | Allow `tenant_id IN (?, ?)` and `tenant_id = ANY(?)`; set `false` for strict single-tenant queries |
+| `verify-tenant-context` | `boolean` | `true` | When `OptzTenantContext.open(...)` is active on the current thread, verify every SQL literal, JDBC `?` parameter, `= ANY(?)` array element, and `INSERT ... VALUES` row against the active tenant (blocks cross-tenant IDOR) |
+| `require-tenant-context` | `boolean` | `false` | When `true`, block queries on tenant-scoped tables if no `OptzTenantContext` is bound on the current thread |
 
 ---
 

@@ -15,32 +15,62 @@ import java.util.Set;
  *                                    starts with {@code %}; never {@code null}, unmodifiable
  * @param numericParamValues          1-based JDBC parameter indexes bound to integer/long values
  *                                    (used for {@code OFFSET ?}); never {@code null}, unmodifiable
- * @param paramTypes                  1-based JDBC parameter indexes mapped to their coarse
- *                                    {@link ParamType}; never {@code null}, unmodifiable
+ * @param paramTypes                   1-based JDBC parameter indexes mapped to their coarse
+ *                                     {@link ParamType}; never {@code null}, unmodifiable
+ * @param tenantMatchedParamIndexes    1-based JDBC parameter indexes whose bound value matched
+ *                                     {@link io.github.wadiobao.dboptz.kernel.api.OptzTenantContext}
+ *                                     (without storing any raw user literal); never {@code null}, unmodifiable
+ * @param tenantMismatchedParamIndexes 1-based JDBC parameter indexes whose bound value did NOT
+ *                                     match the active {@code OptzTenantContext} (including
+ *                                     {@code NULL} or array elements containing another tenant);
+ *                                     never {@code null}, unmodifiable
  * @since 0.1.0
  */
 public record ParamHints(
         Set<Integer> leadingWildcardParamIndexes,
         Map<Integer, Long> numericParamValues,
-        Map<Integer, ParamType> paramTypes) {
+        Map<Integer, ParamType> paramTypes,
+        Set<Integer> tenantMatchedParamIndexes,
+        Set<Integer> tenantMismatchedParamIndexes) {
 
     /** Shared empty instance for statements without bound parameter hints. */
-    public static final ParamHints EMPTY = new ParamHints(Set.of(), Map.of(), Map.of());
+    public static final ParamHints EMPTY = new ParamHints(Set.of(), Map.of(), Map.of(), Set.of(), Set.of());
 
     public ParamHints {
-        leadingWildcardParamIndexes = Set.copyOf(leadingWildcardParamIndexes);
-        numericParamValues = Map.copyOf(numericParamValues);
-        paramTypes = Map.copyOf(paramTypes);
+        leadingWildcardParamIndexes = leadingWildcardParamIndexes == null || leadingWildcardParamIndexes.isEmpty()
+                ? Set.of() : Set.copyOf(leadingWildcardParamIndexes);
+        numericParamValues = numericParamValues == null || numericParamValues.isEmpty()
+                ? Map.of() : Map.copyOf(numericParamValues);
+        paramTypes = paramTypes == null || paramTypes.isEmpty()
+                ? Map.of() : Map.copyOf(paramTypes);
+        tenantMatchedParamIndexes = tenantMatchedParamIndexes == null || tenantMatchedParamIndexes.isEmpty()
+                ? Set.of() : Set.copyOf(tenantMatchedParamIndexes);
+        tenantMismatchedParamIndexes = tenantMismatchedParamIndexes == null || tenantMismatchedParamIndexes.isEmpty()
+                ? Set.of() : Set.copyOf(tenantMismatchedParamIndexes);
     }
 
     /**
-     * Backward-compatible constructor without parameter type metadata.
+     * Backward-compatible 3-arg constructor without tenant-match metadata.
+     *
+     * @param leadingWildcardParamIndexes 1-based leading-wildcard indexes
+     * @param numericParamValues          1-based numeric values
+     * @param paramTypes                  1-based parameter types
+     */
+    public ParamHints(
+            Set<Integer> leadingWildcardParamIndexes,
+            Map<Integer, Long> numericParamValues,
+            Map<Integer, ParamType> paramTypes) {
+        this(leadingWildcardParamIndexes, numericParamValues, paramTypes, Set.of(), Set.of());
+    }
+
+    /**
+     * Backward-compatible constructor without parameter type or tenant-match metadata.
      *
      * @param leadingWildcardParamIndexes 1-based leading-wildcard indexes
      * @param numericParamValues          1-based numeric values
      */
     public ParamHints(Set<Integer> leadingWildcardParamIndexes, Map<Integer, Long> numericParamValues) {
-        this(leadingWildcardParamIndexes, numericParamValues, Map.of());
+        this(leadingWildcardParamIndexes, numericParamValues, Map.of(), Set.of(), Set.of());
     }
 
     /**
@@ -73,5 +103,29 @@ public record ParamHints(
      */
     public ParamType paramType(int paramIndex) {
         return paramTypes.get(paramIndex);
+    }
+
+    /**
+     * Tells whether the bound parameter at 1-based {@code paramIndex} matched the active
+     * {@link io.github.wadiobao.dboptz.kernel.api.OptzTenantContext}.
+     *
+     * @param paramIndex 1-based JDBC parameter index
+     * @return {@code true} if verified equal to active tenant
+     * @since 0.5.0
+     */
+    public boolean isTenantMatched(int paramIndex) {
+        return tenantMatchedParamIndexes.contains(paramIndex);
+    }
+
+    /**
+     * Tells whether the bound parameter at 1-based {@code paramIndex} explicitly mismatched the
+     * active {@link io.github.wadiobao.dboptz.kernel.api.OptzTenantContext}.
+     *
+     * @param paramIndex 1-based JDBC parameter index
+     * @return {@code true} if verified unequal (or null/unverifiable) against active tenant
+     * @since 0.5.0
+     */
+    public boolean isTenantMismatched(int paramIndex) {
+        return tenantMismatchedParamIndexes.contains(paramIndex);
     }
 }

@@ -1,5 +1,7 @@
 package io.github.wadiobao.dboptz.pack.saas;
 
+import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
+import io.github.wadiobao.dboptz.sql.api.BoundColumnValues;
 import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
@@ -63,6 +65,12 @@ public final class TenantInsertRequiredRule implements SqlRule {
                     if (policy.kind() != PolicyKind.TENANT_SCOPED) {
                         continue;
                     }
+                    if (isolation.requireTenantContext() && !OptzTenantContext.isActive()) {
+                        return RuleResult.block(
+                                "missing active OptzTenantContext for INSERT into tenant-scoped table '"
+                                        + TenantIsolationRule.truncate(table) + "'",
+                                "Bind the authenticated tenant via OptzTenantContext.open(tenantId) before executing INSERT");
+                    }
                     // Bulk COPY ... FROM STDIN streams raw rows whose tenant column values cannot be verified.
                     if (statement.kind() == StatementKind.OTHER) {
                         return RuleResult.block(
@@ -88,8 +96,18 @@ public final class TenantInsertRequiredRule implements SqlRule {
                     if (scope.insertNullColumns().contains(requiredCol)) {
                         return RuleResult.block(
                                 "INSERT into tenant-scoped table '" + TenantIsolationRule.truncate(table)
-                                        + "' binds NULL to required column " + requiredCol,
+                                        + "' binds NULL or non-bound expression to required column " + requiredCol,
                                 "Bind a non-null tenant identifier to " + requiredCol);
+                    }
+                    if (isolation.verifyTenantContext()
+                            && OptzTenantContext.isActive()
+                            && !scope.insertBoundValues().isEmpty()) {
+                        BoundColumnValues bound = scope.insertBoundValues().get(requiredCol);
+                        RuleResult idorViolation = TenantIsolationRule.verifyBoundTenantValues(
+                                table, requiredCol, bound, context.paramHints());
+                        if (idorViolation != null) {
+                            return idorViolation;
+                        }
                     }
                 }
             }

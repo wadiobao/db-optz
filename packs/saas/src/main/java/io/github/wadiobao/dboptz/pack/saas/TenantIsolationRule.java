@@ -1,6 +1,9 @@
 package io.github.wadiobao.dboptz.pack.saas;
 
+import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
+import io.github.wadiobao.dboptz.sql.api.BoundColumnValues;
 import io.github.wadiobao.dboptz.sql.api.ColumnRef;
+import io.github.wadiobao.dboptz.sql.api.ParamHints;
 import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
@@ -69,6 +72,8 @@ public final class TenantIsolationRule implements SqlRule {
     private final boolean failClosedOnUnknownTable;
     private final boolean forbidTenantColumnUpdate;
     private final boolean allowMultiTenantIn;
+    private final boolean verifyTenantContext;
+    private final boolean requireTenantContext;
 
     public TenantIsolationRule(
             String defaultTenantColumn,
@@ -77,12 +82,12 @@ public final class TenantIsolationRule implements SqlRule {
             boolean enforceAllTablesExceptExempt,
             boolean failClosedOnUnknownTable) {
         this(defaultTenantColumn, tenantTables, exemptTables, enforceAllTablesExceptExempt,
-                failClosedOnUnknownTable, true, true);
+                failClosedOnUnknownTable, true, true, true, false);
     }
 
     /**
-     * Full constructor controlling tenant column update protection and multi-tenant {@code IN} /
-     * {@code = ANY(?)} predicates.
+     * Backward-compatible 7-arg constructor with automatic {@link OptzTenantContext} verification
+     * when active and {@code requireTenantContext=false}.
      *
      * @since 0.5.0
      */
@@ -94,6 +99,26 @@ public final class TenantIsolationRule implements SqlRule {
             boolean failClosedOnUnknownTable,
             boolean forbidTenantColumnUpdate,
             boolean allowMultiTenantIn) {
+        this(defaultTenantColumn, tenantTables, exemptTables, enforceAllTablesExceptExempt,
+                failClosedOnUnknownTable, forbidTenantColumnUpdate, allowMultiTenantIn, true, false);
+    }
+
+    /**
+     * Full constructor controlling tenant column update protection, multi-tenant {@code IN} /
+     * {@code = ANY(?)} predicates, and runtime {@link OptzTenantContext} anti-IDOR verification.
+     *
+     * @since 0.5.0
+     */
+    public TenantIsolationRule(
+            String defaultTenantColumn,
+            Collection<String> tenantTables,
+            Collection<String> exemptTables,
+            boolean enforceAllTablesExceptExempt,
+            boolean failClosedOnUnknownTable,
+            boolean forbidTenantColumnUpdate,
+            boolean allowMultiTenantIn,
+            boolean verifyTenantContext,
+            boolean requireTenantContext) {
         String col = defaultTenantColumn == null || defaultTenantColumn.isBlank()
                 ? DEFAULT_TENANT_COLUMN
                 : defaultTenantColumn.trim().toLowerCase(Locale.ROOT);
@@ -106,6 +131,16 @@ public final class TenantIsolationRule implements SqlRule {
         this.failClosedOnUnknownTable = failClosedOnUnknownTable;
         this.forbidTenantColumnUpdate = forbidTenantColumnUpdate;
         this.allowMultiTenantIn = allowMultiTenantIn;
+        this.verifyTenantContext = verifyTenantContext;
+        this.requireTenantContext = requireTenantContext;
+    }
+
+    boolean verifyTenantContext() {
+        return verifyTenantContext;
+    }
+
+    boolean requireTenantContext() {
+        return requireTenantContext;
     }
 
     @Override
@@ -149,7 +184,7 @@ public final class TenantIsolationRule implements SqlRule {
                 if (!instances.isEmpty()) {
                     for (Map.Entry<String, String> entry : instances.entrySet()) {
                         RuleResult violation = checkTableInstance(
-                                scope, entry.getKey(), entry.getValue(), schema);
+                                scope, entry.getKey(), entry.getValue(), schema, context.paramHints());
                         if (violation != null) {
                             return violation;
                         }
@@ -163,7 +198,8 @@ public final class TenantIsolationRule implements SqlRule {
                 } else {
                     for (String table : scope.tables()) {
                         String key = TableColumnAllowlistRule.normalizeIdentifier(table);
-                        RuleResult violation = checkTableInstance(scope, key, table, schema);
+                        RuleResult violation = checkTableInstance(
+                                scope, key, table, schema, context.paramHints());
                         if (violation != null) {
                             return violation;
                         }
@@ -215,7 +251,8 @@ public final class TenantIsolationRule implements SqlRule {
             QueryScopeInfo scope,
             String instanceKey,
             String rawTable,
-            SchemaMetadata schema) {
+            SchemaMetadata schema,
+            ParamHints paramHints) {
         TablePolicy policy = resolvePolicy(rawTable, schema);
         if (policy.kind == PolicyKind.UNKNOWN_FAIL_CLOSED) {
             return RuleResult.block(
@@ -224,6 +261,11 @@ public final class TenantIsolationRule implements SqlRule {
         }
         if (policy.kind != PolicyKind.TENANT_SCOPED) {
             return null;
+        }
+        if (requireTenantContext && !OptzTenantContext.isActive()) {
+            return RuleResult.block(
+                    "missing active OptzTenantContext for tenant-scoped table '" + truncate(rawTable) + "'",
+                    "Bind the authenticated tenant via OptzTenantContext.open(tenantId) before executing queries");
         }
         if (forbidTenantColumnUpdate && scope.kind() == StatementKind.UPDATE
                 && updatesTenantColumn(scope, instanceKey, policy.tenantColumn)) {
@@ -245,6 +287,63 @@ public final class TenantIsolationRule implements SqlRule {
                             + "' uses multi-value IN/ANY on " + policy.tenantColumn
                             + " under strict single-tenant policy",
                     "Use single-tenant equality AND " + policy.tenantColumn + " = ? or set allow-multi-tenant-in=true");
+        }
+        if (verifyTenantContext && OptzTenantContext.isActive()) {
+            BoundColumnValues bound = findConjunctiveBoundValues(scope, instanceKey, policy.tenantColumn);
+            RuleResult idorViolation = verifyBoundTenantValues(rawTable, policy.tenantColumn, bound, paramHints);
+            if (idorViolation != null) {
+                return idorViolation;
+            }
+        }
+        return null;
+    }
+
+    private static BoundColumnValues findConjunctiveBoundValues(
+            QueryScopeInfo scope, String instanceKey, String tenantColumn) {
+        BoundColumnValues merged = BoundColumnValues.EMPTY;
+        for (Map.Entry<ColumnRef, BoundColumnValues> entry : scope.conjunctiveBoundValues().entrySet()) {
+            ColumnRef ref = entry.getKey();
+            if (!ref.column().equalsIgnoreCase(tenantColumn)) {
+                continue;
+            }
+            if (ref.table() == null || ref.table().equals(instanceKey)) {
+                merged = merged.merge(entry.getValue());
+            }
+        }
+        return merged;
+    }
+
+    /**
+     * Verifies that every literal hash and bound JDBC parameter index for {@code tenantColumn}
+     * matches the active {@link OptzTenantContext} (zero-literal anti-IDOR enforcement).
+     */
+    static RuleResult verifyBoundTenantValues(
+            String rawTable,
+            String tenantColumn,
+            BoundColumnValues bound,
+            ParamHints paramHints) {
+        if (bound == null || bound.isEmpty() || bound.hasUnverifiableBinding()) {
+            return RuleResult.block(
+                    "cross-tenant IDOR guard: unable to verify bound value for " + tenantColumn
+                            + " on table '" + truncate(rawTable) + "' against active OptzTenantContext",
+                    "Bind the authenticated tenant value via a positional JDBC parameter (?) or matching scalar literal");
+        }
+        for (String litHash : bound.literalHashes()) {
+            if (!OptzTenantContext.matchesHash(litHash)) {
+                return RuleResult.block(
+                        "cross-tenant IDOR blocked: SQL literal for " + tenantColumn
+                                + " on table '" + truncate(rawTable) + "' does not match active OptzTenantContext",
+                        "Always scope queries to the authenticated tenant from OptzTenantContext.currentTenant()");
+            }
+        }
+        ParamHints hints = paramHints == null ? ParamHints.EMPTY : paramHints;
+        for (Integer paramIdx : bound.paramIndexes()) {
+            if (hints.isTenantMismatched(paramIdx) || !hints.isTenantMatched(paramIdx)) {
+                return RuleResult.block(
+                        "cross-tenant IDOR blocked: bound parameter ?" + paramIdx + " for " + tenantColumn
+                                + " on table '" + truncate(rawTable) + "' does not match active OptzTenantContext",
+                        "Bind parameter ?" + paramIdx + " from the authenticated session tenant rather than user input");
+            }
         }
         return null;
     }

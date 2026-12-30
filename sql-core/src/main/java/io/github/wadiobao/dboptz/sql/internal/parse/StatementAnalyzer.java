@@ -1,5 +1,7 @@
 package io.github.wadiobao.dboptz.sql.internal.parse;
 
+import io.github.wadiobao.dboptz.kernel.engine.Fingerprints;
+import io.github.wadiobao.dboptz.sql.api.BoundColumnValues;
 import io.github.wadiobao.dboptz.sql.api.ColumnComparisonRef;
 import io.github.wadiobao.dboptz.sql.api.ColumnRef;
 import io.github.wadiobao.dboptz.sql.api.Effects;
@@ -355,7 +357,11 @@ final class StatementAnalyzer {
         private record RawLeftJoinEquality(RawColumn a, RawColumn b, String rightInstanceKey) {
         }
 
-        private record RawLeftJoinBound(RawColumn column, String rightInstanceKey, boolean multiValue) {
+        private record RawLeftJoinBound(
+                RawColumn column,
+                String rightInstanceKey,
+                boolean multiValue,
+                BoundColumnValues boundValues) {
         }
 
         private record RawComparison(
@@ -397,6 +403,8 @@ final class StatementAnalyzer {
             final List<RawJoinEquality> innerJoinEqualities = new ArrayList<>();
             final List<RawLeftJoinEquality> leftJoinEqualities = new ArrayList<>();
             final List<RawLeftJoinBound> leftJoinBoundColumns = new ArrayList<>();
+            Map<RawColumn, BoundColumnValues> rawConjunctiveBoundValues;
+            Map<String, BoundColumnValues> insertBoundValues;
             final Set<String> insertTargetColumns = new HashSet<>();
             final Set<String> insertNullColumns = new HashSet<>();
             final Set<String> projectedBareNames = new HashSet<>();
@@ -1283,6 +1291,12 @@ final class StatementAnalyzer {
                 // so tenant columns in INSERT ... VALUES must always be explicit non-null scalars/params.
                 if (!(val instanceof Expression expr) || !isBoundScalarValue(expr)) {
                     scope.insertNullColumns.add(col);
+                } else {
+                    BoundColumnValues bv = extractBoundScalar(expr);
+                    if (scope.insertBoundValues == null) {
+                        scope.insertBoundValues = new HashMap<>(4);
+                    }
+                    scope.insertBoundValues.merge(col, bv, BoundColumnValues::merge);
                 }
             }
         }
@@ -1620,6 +1634,7 @@ final class StatementAnalyzer {
                             scopes.peek().rawConjunctiveFilterColumns.add(raw);
                             if (allBoundScalarValues(list)) {
                                 scopes.peek().rawConjunctiveEqualityColumns.add(raw);
+                                recordRawBoundValues(scopes.peek(), raw, extractBoundList(list));
                                 if (list.size() > 1) {
                                     scopes.peek().rawMultiValueEqualityColumns.add(raw);
                                 } else {
@@ -1692,6 +1707,7 @@ final class StatementAnalyzer {
                                 if (eq) {
                                     scopes.peek().rawConjunctiveEqualityColumns.add(raw);
                                     scopes.peek().rawSingleValueEqualityColumns.add(raw);
+                                    recordRawBoundValues(scopes.peek(), raw, extractBoundScalar(right));
                                 } else if (bin instanceof GreaterThanEquals || bin instanceof GreaterThan) {
                                     recordLowerBound(scopes.peek(), raw, right);
                                 }
@@ -1699,6 +1715,7 @@ final class StatementAnalyzer {
                                 scopes.peek().rawConjunctiveFilterColumns.add(raw);
                                 scopes.peek().rawConjunctiveEqualityColumns.add(raw);
                                 scopes.peek().rawMultiValueEqualityColumns.add(raw);
+                                recordRawBoundValues(scopes.peek(), raw, extractBoundAny(right));
                             }
                         }
                     } else if (right instanceof Column col && isRegularColumn(col)) {
@@ -1710,6 +1727,7 @@ final class StatementAnalyzer {
                                 if (eq) {
                                     scopes.peek().rawConjunctiveEqualityColumns.add(raw);
                                     scopes.peek().rawSingleValueEqualityColumns.add(raw);
+                                    recordRawBoundValues(scopes.peek(), raw, extractBoundScalar(left));
                                 } else if (bin instanceof MinorThanEquals || bin instanceof MinorThan) {
                                     recordLowerBound(scopes.peek(), raw, left);
                                 }
@@ -1717,6 +1735,7 @@ final class StatementAnalyzer {
                                 scopes.peek().rawConjunctiveFilterColumns.add(raw);
                                 scopes.peek().rawConjunctiveEqualityColumns.add(raw);
                                 scopes.peek().rawMultiValueEqualityColumns.add(raw);
+                                recordRawBoundValues(scopes.peek(), raw, extractBoundAny(left));
                             }
                         }
                     }
@@ -1991,10 +2010,20 @@ final class StatementAnalyzer {
                 Set<ColumnRef> scopeEq = new HashSet<>();
                 Set<ColumnRef> singleValEq = new HashSet<>();
                 Set<ColumnRef> multiValSeeds = new HashSet<>();
+                Map<ColumnRef, BoundColumnValues> resolvedBoundValues = null;
                 for (RawColumn raw : closed.rawConjunctiveEqualityColumns) {
                     ColumnRef ref = resolveLocalInstanceColumn(closed, raw, singleInstanceKey);
                     if (ref != null) {
                         scopeEq.add(ref);
+                    }
+                }
+                if (closed.rawConjunctiveBoundValues != null) {
+                    resolvedBoundValues = new HashMap<>(closed.rawConjunctiveBoundValues.size() * 2);
+                    for (Map.Entry<RawColumn, BoundColumnValues> entry : closed.rawConjunctiveBoundValues.entrySet()) {
+                        ColumnRef ref = resolveLocalInstanceColumn(closed, entry.getKey(), singleInstanceKey);
+                        if (ref != null) {
+                            resolvedBoundValues.merge(ref, entry.getValue(), BoundColumnValues::merge);
+                        }
                     }
                 }
                 for (RawColumn raw : closed.rawSingleValueEqualityColumns) {
@@ -2013,6 +2042,12 @@ final class StatementAnalyzer {
                     ColumnRef ref = resolveLocalInstanceColumn(closed, bound.column, singleInstanceKey);
                     if (ref != null && bound.rightInstanceKey.equals(ref.table())) {
                         scopeEq.add(ref);
+                        if (bound.boundValues != null && !bound.boundValues.isEmpty()) {
+                            if (resolvedBoundValues == null) {
+                                resolvedBoundValues = new HashMap<>(4);
+                            }
+                            resolvedBoundValues.merge(ref, bound.boundValues, BoundColumnValues::merge);
+                        }
                         if (bound.multiValue) {
                             multiValSeeds.add(ref);
                         } else {
@@ -2047,10 +2082,21 @@ final class StatementAnalyzer {
                         Deque<ColumnRef> queue = new ArrayDeque<>(scopeEq);
                         while (!queue.isEmpty()) {
                             ColumnRef cur = queue.poll();
+                            BoundColumnValues curBound = resolvedBoundValues != null ? resolvedBoundValues.get(cur) : null;
                             List<ColumnRef> neighbors = adj.get(cur);
                             if (neighbors != null) {
                                 for (ColumnRef next : neighbors) {
-                                    if (scopeEq.add(next)) {
+                                    boolean addedEq = scopeEq.add(next);
+                                    boolean updatedBound = false;
+                                    if (curBound != null && !curBound.isEmpty()) {
+                                        BoundColumnValues prev = resolvedBoundValues.get(next);
+                                        BoundColumnValues merged = prev == null ? curBound : prev.merge(curBound);
+                                        if (!merged.equals(prev)) {
+                                            resolvedBoundValues.put(next, merged);
+                                            updatedBound = true;
+                                        }
+                                    }
+                                    if (addedEq || updatedBound) {
                                         queue.add(next);
                                     }
                                 }
@@ -2194,7 +2240,11 @@ final class StatementAnalyzer {
                         updateTargets,
                         multiOnly,
                         selfRefUpdates,
-                        immutableLowerBounds));
+                        immutableLowerBounds,
+                        resolvedBoundValues == null || resolvedBoundValues.isEmpty()
+                                ? Map.of() : Map.copyOf(resolvedBoundValues),
+                        closed.insertBoundValues == null || closed.insertBoundValues.isEmpty()
+                                ? Map.of() : Map.copyOf(closed.insertBoundValues)));
             }
         }
 
@@ -2310,21 +2360,21 @@ final class StatementAnalyzer {
                     if (isBoundScalarValue(right)) {
                         scope.leftJoinBoundColumns.add(new RawLeftJoinBound(
                                 new RawColumn(qualifierOf(col), normalize(col.getColumnName())),
-                                rightInstanceKey, false));
+                                rightInstanceKey, false, extractBoundScalar(right)));
                     } else if (isBoundAnyArrayValue(right)) {
                         scope.leftJoinBoundColumns.add(new RawLeftJoinBound(
                                 new RawColumn(qualifierOf(col), normalize(col.getColumnName())),
-                                rightInstanceKey, true));
+                                rightInstanceKey, true, extractBoundAny(right)));
                     }
                 } else if (right instanceof Column col && isRegularColumn(col)) {
                     if (isBoundScalarValue(left)) {
                         scope.leftJoinBoundColumns.add(new RawLeftJoinBound(
                                 new RawColumn(qualifierOf(col), normalize(col.getColumnName())),
-                                rightInstanceKey, false));
+                                rightInstanceKey, false, extractBoundScalar(left)));
                     } else if (isBoundAnyArrayValue(left)) {
                         scope.leftJoinBoundColumns.add(new RawLeftJoinBound(
                                 new RawColumn(qualifierOf(col), normalize(col.getColumnName())),
-                                rightInstanceKey, true));
+                                rightInstanceKey, true, extractBoundAny(left)));
                     }
                 }
             } else if (expr instanceof InExpression inExpr && !inExpr.isNot()
@@ -2334,8 +2384,141 @@ final class StatementAnalyzer {
                     && !list.isEmpty() && allBoundScalarValues(list)) {
                 scope.leftJoinBoundColumns.add(new RawLeftJoinBound(
                         new RawColumn(qualifierOf(col), normalize(col.getColumnName())),
-                        rightInstanceKey, list.size() > 1));
+                        rightInstanceKey, list.size() > 1, extractBoundList(list)));
             }
+        }
+
+        private static void recordRawBoundValues(Scope scope, RawColumn raw, BoundColumnValues values) {
+            if (values == null || values.isEmpty()) {
+                return;
+            }
+            if (scope.rawConjunctiveBoundValues == null) {
+                scope.rawConjunctiveBoundValues = new HashMap<>(4);
+            }
+            scope.rawConjunctiveBoundValues.merge(raw, values, BoundColumnValues::merge);
+        }
+
+        private static BoundColumnValues extractBoundScalar(Expression expr) {
+            Expression unwrapped = unwrapParensAndCast(expr);
+            if (unwrapped instanceof JdbcParameter jp && jp.getIndex() != null) {
+                return new BoundColumnValues(Set.of(jp.getIndex()), Set.of(), false);
+            }
+            if (unwrapped instanceof JdbcNamedParameter) {
+                return new BoundColumnValues(Set.of(), Set.of(), true);
+            }
+            String canonical = canonicalLiteralString(unwrapped);
+            if (canonical != null) {
+                return new BoundColumnValues(Set.of(), Set.of(Fingerprints.hash(canonical)), false);
+            }
+            return new BoundColumnValues(Set.of(), Set.of(), true);
+        }
+
+        private static BoundColumnValues extractBoundList(ExpressionList<?> list) {
+            Set<Integer> params = null;
+            Set<String> hashes = null;
+            boolean unverifiable = false;
+            for (Object item : list) {
+                if (item instanceof Expression e) {
+                    BoundColumnValues bv = extractBoundScalar(e);
+                    if (!bv.paramIndexes().isEmpty()) {
+                        if (params == null) {
+                            params = new HashSet<>(2);
+                        }
+                        params.addAll(bv.paramIndexes());
+                    }
+                    if (!bv.literalHashes().isEmpty()) {
+                        if (hashes == null) {
+                            hashes = new HashSet<>(2);
+                        }
+                        hashes.addAll(bv.literalHashes());
+                    }
+                    if (bv.hasUnverifiableBinding()) {
+                        unverifiable = true;
+                    }
+                }
+            }
+            return new BoundColumnValues(
+                    params == null ? Set.of() : params,
+                    hashes == null ? Set.of() : hashes,
+                    unverifiable);
+        }
+
+        private static BoundColumnValues extractBoundAny(Expression expr) {
+            Expression unwrapped = unwrapParensAndCast(expr);
+            if (unwrapped instanceof Function fn && fn.getParameters() != null && fn.getParameters().size() == 1) {
+                Expression argExpr = fn.getParameters().get(0);
+                Expression inner = unwrapParensAndCast(argExpr);
+                if (inner instanceof JdbcParameter jp && jp.getIndex() != null) {
+                    return new BoundColumnValues(Set.of(jp.getIndex()), Set.of(), false);
+                }
+                if (inner instanceof JdbcNamedParameter) {
+                    return new BoundColumnValues(Set.of(), Set.of(), true);
+                }
+                if (inner instanceof net.sf.jsqlparser.expression.ArrayConstructor arr
+                        && arr.getExpressions() != null && !arr.getExpressions().isEmpty()) {
+                    Set<Integer> params = null;
+                    Set<String> hashes = null;
+                    boolean unverifiable = false;
+                    for (Expression elem : arr.getExpressions()) {
+                        BoundColumnValues bv = extractBoundScalar(elem);
+                        if (!bv.paramIndexes().isEmpty()) {
+                            if (params == null) {
+                                params = new HashSet<>(2);
+                            }
+                            params.addAll(bv.paramIndexes());
+                        }
+                        if (!bv.literalHashes().isEmpty()) {
+                            if (hashes == null) {
+                                hashes = new HashSet<>(2);
+                            }
+                            hashes.addAll(bv.literalHashes());
+                        }
+                        if (bv.hasUnverifiableBinding()) {
+                            unverifiable = true;
+                        }
+                    }
+                    return new BoundColumnValues(
+                            params == null ? Set.of() : params,
+                            hashes == null ? Set.of() : hashes,
+                            unverifiable);
+                }
+            }
+            return new BoundColumnValues(Set.of(), Set.of(), true);
+        }
+
+        private static String canonicalLiteralString(Expression expr) {
+            if (expr == null) {
+                return null;
+            }
+            if (expr instanceof StringValue sv) {
+                return sv.getValue() == null ? null : sv.getValue().trim();
+            }
+            if (expr instanceof LongValue lv) {
+                return Long.toString(lv.getValue());
+            }
+            if (expr instanceof DoubleValue dv) {
+                return java.math.BigDecimal.valueOf(dv.getValue()).stripTrailingZeros().toPlainString();
+            }
+            if (expr instanceof BooleanValue bv) {
+                return Boolean.toString(bv.getValue());
+            }
+            if (expr instanceof net.sf.jsqlparser.expression.SignedExpression se) {
+                String inner = canonicalLiteralString(unwrapParensAndCast(se.getExpression()));
+                if (inner == null) {
+                    return null;
+                }
+                return se.getSign() == '-' ? "-" + inner : inner;
+            }
+            if (expr instanceof DateValue dv && dv.getValue() != null) {
+                return dv.getValue().toString();
+            }
+            if (expr instanceof TimeValue tv && tv.getValue() != null) {
+                return tv.getValue().toString();
+            }
+            if (expr instanceof TimestampValue tsv && tsv.getValue() != null) {
+                return tsv.getValue().toString();
+            }
+            return null;
         }
 
         /** Recognises PostgreSQL {@code = ANY(?)} / {@code = ANY(ARRAY[1, 2])} bound array predicates. */

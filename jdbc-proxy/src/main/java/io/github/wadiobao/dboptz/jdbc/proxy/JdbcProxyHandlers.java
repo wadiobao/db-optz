@@ -3,6 +3,7 @@ package io.github.wadiobao.dboptz.jdbc.proxy;
 import io.github.wadiobao.dboptz.sql.api.ParamHints;
 import io.github.wadiobao.dboptz.sql.api.ParamType;
 import io.github.wadiobao.dboptz.kernel.api.OptzBypass;
+import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
 import io.github.wadiobao.dboptz.sql.api.SqlStatementInfo;
 import io.github.wadiobao.dboptz.sql.api.TransactionMonitorConfig;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
@@ -442,6 +443,8 @@ final class JdbcProxyHandlers {
         private Set<Integer> leadingWildcardParams;
         private Map<Integer, Long> numericParams;
         private Map<Integer, ParamType> paramTypes;
+        private Set<Integer> tenantMatchedParams;
+        private Set<Integer> tenantMismatchedParams;
         private ParamHints cachedHints = ParamHints.EMPTY;
         private boolean hintsDirty;
         private boolean batchStatelessClean;
@@ -488,6 +491,12 @@ final class JdbcProxyHandlers {
                 if (paramTypes != null) {
                     paramTypes.clear();
                 }
+                if (tenantMatchedParams != null) {
+                    tenantMatchedParams.clear();
+                }
+                if (tenantMismatchedParams != null) {
+                    tenantMismatchedParams.clear();
+                }
                 cachedHints = ParamHints.EMPTY;
                 hintsDirty = false;
                 return invokeTarget(target, method, args);
@@ -506,7 +515,8 @@ final class JdbcProxyHandlers {
                 } else if (isBatchAdd
                         && batchStatelessClean
                         && batchVerifiedEpoch == engine.runtimeControl().configEpoch()
-                        && OptzBypass.current() == null) {
+                        && OptzBypass.current() == null
+                        && !OptzTenantContext.isActive()) {
                     // Fast path for repeated addBatch() rows on param-insensitive statements (e.g.
                     // bulk INSERT INTO t (...) VALUES (?, ?, ?)): skips ParamHints copy & re-eval.
                 } else {
@@ -516,6 +526,7 @@ final class JdbcProxyHandlers {
                         if (outcome.allowed()
                                 && outcome.findings().isEmpty()
                                 && OptzBypass.current() == null
+                                && !OptzTenantContext.isActive()
                                 && isParamInsensitive(outcome.statementInfo())) {
                             batchStatelessClean = true;
                             batchVerifiedEpoch = engine.runtimeControl().configEpoch();
@@ -543,9 +554,12 @@ final class JdbcProxyHandlers {
             Set<Integer> wc = leadingWildcardParams == null ? Set.of() : leadingWildcardParams;
             Map<Integer, Long> num = numericParams == null ? Map.of() : numericParams;
             Map<Integer, ParamType> types = paramTypes == null ? Map.of() : paramTypes;
-            cachedHints = (wc.isEmpty() && num.isEmpty() && types.isEmpty())
+            Set<Integer> matched = tenantMatchedParams == null ? Set.of() : tenantMatchedParams;
+            Set<Integer> mismatched = tenantMismatchedParams == null ? Set.of() : tenantMismatchedParams;
+            cachedHints = (wc.isEmpty() && num.isEmpty() && types.isEmpty()
+                    && matched.isEmpty() && mismatched.isEmpty())
                     ? ParamHints.EMPTY
-                    : new ParamHints(wc, num, types);
+                    : new ParamHints(wc, num, types, matched, mismatched);
             hintsDirty = false;
             return cachedHints;
         }
@@ -694,12 +708,95 @@ final class JdbcProxyHandlers {
                     removeWildcard(index);
                     removeNumeric(index);
                     removeType(index);
+                    recordTenantMatch(index, null);
+                    hintsDirty = true;
+                }
+                case "setArray" -> {
+                    removeWildcard(index);
+                    removeNumeric(index);
+                    putType(index, ParamType.OTHER);
+                    recordTenantMatch(index, args[1]);
                     hintsDirty = true;
                 }
                 default -> {
                     // Other setters (e.g. setFetchSize) do not affect ParamHints.
                 }
             }
+            if (!"setNull".equals(methodName) && !"setArray".equals(methodName) && hintsDirty) {
+                recordTenantMatch(index, args[1]);
+            }
+        }
+
+        private void recordTenantMatch(Integer index, Object rawValue) {
+            String activeTenant = OptzTenantContext.currentTenant();
+            if (activeTenant == null) {
+                return;
+            }
+            boolean matches = matchesActiveTenant(activeTenant, rawValue);
+            if (matches) {
+                if (tenantMatchedParams == null) {
+                    tenantMatchedParams = new HashSet<>(4);
+                }
+                tenantMatchedParams.add(index);
+                if (tenantMismatchedParams != null) {
+                    tenantMismatchedParams.remove(index);
+                }
+            } else {
+                if (tenantMismatchedParams == null) {
+                    tenantMismatchedParams = new HashSet<>(4);
+                }
+                tenantMismatchedParams.add(index);
+                if (tenantMatchedParams != null) {
+                    tenantMatchedParams.remove(index);
+                }
+            }
+        }
+
+        private static boolean matchesActiveTenant(String activeTenant, Object rawValue) {
+            if (rawValue == null) {
+                return false;
+            }
+            if (rawValue instanceof java.sql.Array sqlArray) {
+                try {
+                    Object arr = sqlArray.getArray();
+                    if (arr == null || !arr.getClass().isArray()) {
+                        return false;
+                    }
+                    int len = java.lang.reflect.Array.getLength(arr);
+                    if (len == 0) {
+                        return false;
+                    }
+                    for (int i = 0; i < len; i++) {
+                        if (!matchesActiveTenant(activeTenant, java.lang.reflect.Array.get(arr, i))) {
+                            return false;
+                        }
+                    }
+                    return true;
+                } catch (SQLException | RuntimeException e) {
+                    return false;
+                }
+            }
+            String canonical = canonicalParamValue(rawValue);
+            return canonical != null && activeTenant.equals(canonical);
+        }
+
+        private static String canonicalParamValue(Object val) {
+            if (val instanceof String s) {
+                return s.trim();
+            }
+            if (val instanceof Integer || val instanceof Long || val instanceof Short || val instanceof Byte) {
+                return Long.toString(((Number) val).longValue());
+            }
+            if (val instanceof BigDecimal bd) {
+                return bd.stripTrailingZeros().toPlainString();
+            }
+            if (val instanceof Double || val instanceof Float) {
+                return BigDecimal.valueOf(((Number) val).doubleValue()).stripTrailingZeros().toPlainString();
+            }
+            if (val instanceof UUID || val instanceof Boolean) {
+                return val.toString();
+            }
+            return null;
         }
 
         private void addWildcard(Integer index) {

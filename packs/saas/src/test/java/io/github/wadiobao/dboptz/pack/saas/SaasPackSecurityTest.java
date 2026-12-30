@@ -3,6 +3,8 @@ package io.github.wadiobao.dboptz.pack.saas;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
+import io.github.wadiobao.dboptz.sql.api.ParamHints;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.metadata.ColumnMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
@@ -403,5 +405,78 @@ class SaasPackSecurityTest {
         RuleEngine enforceAllEng = engine(SchemaMetadata.EMPTY, enforceAll);
         assertThat(enforceAllEng.evaluate("SELECT id FROM mydb.public.plans").allowed()).isTrue();
         assertThat(enforceAllEng.evaluate("SELECT id FROM mydb.public.orders").allowed()).isFalse();
+    }
+
+    @Test
+    void runtimeOptzTenantContextBlocksCrossTenantIdorLiteralsParamsJoinsAndMultiRowInserts() {
+        TenantIsolationRule isolation = new TenantIsolationRule(
+                "tenant_id", List.of("orders", "invoices"), List.of("plans"), false, false);
+        TenantInsertRequiredRule insertRequired = new TenantInsertRequiredRule(isolation);
+        RuleEngine eng = engine(SchemaMetadata.EMPTY, isolation, insertRequired);
+
+        // When OptzTenantContext is inactive and require-tenant-context=false, AST-only mode works as before.
+        assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = 2").allowed()).isTrue();
+
+        try (OptzTenantContext.Scope ignored = OptzTenantContext.open(1L)) {
+            // Matching scalar literal -> allowed
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = 1").allowed()).isTrue();
+            assertThat(eng.evaluate(
+                    "SELECT o.id, i.id FROM orders o LEFT JOIN invoices i "
+                            + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = 1").allowed())
+                    .isTrue();
+
+            // Cross-tenant literal IDOR -> blocked!
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = 2").allowed()).isFalse();
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id IN (1, 2)").allowed()).isFalse();
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ANY(ARRAY[1, 2])").allowed()).isFalse();
+            assertThat(eng.evaluate("UPDATE orders SET status = 'X' WHERE id = 9 AND tenant_id = 2").allowed())
+                    .isFalse();
+            assertThat(eng.evaluate("DELETE FROM orders WHERE id = 9 AND tenant_id = 2").allowed()).isFalse();
+            assertThat(eng.evaluate(
+                    "SELECT o.id, i.id FROM orders o JOIN invoices i "
+                            + "ON o.id = i.order_id AND o.tenant_id = i.tenant_id WHERE o.tenant_id = 2").allowed())
+                    .isFalse();
+
+            // Parameterised queries verified via literal-free ParamHints
+            ParamHints matched1 = new ParamHints(java.util.Set.of(), Map.of(), Map.of(),
+                    java.util.Set.of(1), java.util.Set.of());
+            ParamHints mismatched1 = new ParamHints(java.util.Set.of(), Map.of(), Map.of(),
+                    java.util.Set.of(), java.util.Set.of(1));
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ?", matched1).allowed()).isTrue();
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ?", mismatched1).allowed()).isFalse();
+            // Unverified/unbound parameter fails closed when OptzTenantContext is active
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = ?", ParamHints.EMPTY).allowed()).isFalse();
+            // Named parameter (:tenantId) cannot be verified via positional JDBC hints -> fail closed
+            assertThat(eng.evaluate("SELECT id FROM orders WHERE tenant_id = :tenantId", matched1).allowed()).isFalse();
+
+            // INSERT anti-IDOR: single-row & multi-row VALUES
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (10, 1)").allowed()).isTrue();
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (10, 2)").allowed()).isFalse();
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (10, 1), (11, 2)").allowed()).isFalse();
+
+            ParamHints matched2 = new ParamHints(java.util.Set.of(), Map.of(), Map.of(),
+                    java.util.Set.of(2), java.util.Set.of());
+            ParamHints mismatched2 = new ParamHints(java.util.Set.of(), Map.of(), Map.of(),
+                    java.util.Set.of(), java.util.Set.of(2));
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (?, ?)", matched2).allowed()).isTrue();
+            assertThat(eng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (?, ?)", mismatched2).allowed())
+                    .isFalse();
+
+            // Global/exempt table stays unaffected
+            assertThat(eng.evaluate("SELECT id FROM plans").allowed()).isTrue();
+        }
+
+        // Strict require-tenant-context=true blocks when OptzTenantContext is not bound
+        List<SqlRule> strictRules = new SaasRulePack().createRules(new io.github.wadiobao.dboptz.kernel.api.pack.RulePackConfig(Map.of(
+                "enabled", true,
+                "tenant-tables", List.of("orders"),
+                "require-tenant-context", true)));
+        RuleEngine strictEng = engine(SchemaMetadata.EMPTY, strictRules.toArray(SqlRule[]::new));
+        assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id = 1").allowed()).isFalse();
+        assertThat(strictEng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (1, 1)").allowed()).isFalse();
+        try (OptzTenantContext.Scope ignored = OptzTenantContext.open(1L)) {
+            assertThat(strictEng.evaluate("SELECT id FROM orders WHERE tenant_id = 1").allowed()).isTrue();
+            assertThat(strictEng.evaluate("INSERT INTO orders (id, tenant_id) VALUES (1, 1)").allowed()).isTrue();
+        }
     }
 }
