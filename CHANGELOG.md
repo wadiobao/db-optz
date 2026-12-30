@@ -5,7 +5,24 @@ All notable changes to `db-optz` (formerly `sql-optz`) are documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] / [0.5.0-SNAPSHOT] — Phase 0: Umbrella Rebrand & Multi-Database Kernel Pre-Separation
+## [Unreleased] / [0.5.0-SNAPSHOT] — Polyglot Architecture (PostgreSQL + MongoDB) & Runtime Anti-IDOR
+
+### Added
+- **Runtime Cross-DB Anti-IDOR (`OptzTenantContext` in `db-optz-kernel`, `sql-core`, `jdbc-proxy`, `packs/saas`, `nosql/mongo`)**:
+  - Added nestable LIFO `ThreadLocal` `OptzTenantContext.open(tenantId)` with precomputed SHA-256 hashes for zero-literal in-place tenant verification across both PostgreSQL/JDBC (SQL literals via `BoundColumnValues`, `?` params, `= ANY(?)` arrays, and `addBatch()` fast-path gating) and MongoDB BSON filters/inserts/updates.
+  - Added directed `LEFT JOIN` tenant equivalence propagation (`left → right` only) in `packs/saas`.
+- **Two-Axis Plugin Architecture (Pure-Kernel Starter + Opt-in DB Plugins + Polyglot Domain Packs)**:
+  - Made `db-optz-spring-boot-starter` a **100% pure-kernel starter** (`db-optz-kernel` + `db-optz-micrometer` + `spring-boot-autoconfigure` only; marked `db-optz-jdbc-proxy`, `db-optz-dialect-postgres`, and `db-optz-mongo` as `<optional>true</optional>`). Removed all SQL/JDBC imports from `DbOptzProperties`, `DbOptzActuatorEndpoint`, and `DbOptzKernelAutoConfiguration` (extracted `SqlPropertiesMapper`, tightened `DbOptzSqlAutoConfiguration` `@ConditionalOnClass`, verified by `StarterPluginBoundaryTest` with Reflection & `HidingClassLoader`).
+  - Introduced `MongoRulePack` + `MongoRulePackLoader` SPI (`ServiceLoader`) in `db-optz-mongo`, keeping 8 universal core MongoDB rules in `db-optz-mongo` and moving MongoDB Multi-Tenant Anti-IDOR (`SaasMongoRulePack`) into `db-optz-pack-saas` and MongoDB AI Sandbox (`AiSandboxMongoRulePack`) into `db-optz-pack-ai-sandbox` (both packs declare `<optional>true</optional>` on `db-optz-sql-core` & `db-optz-mongo` so adding a pack never pulls an unused database engine, and startup fails fast if enabled in YAML without the pack JAR).
+- **Native NoSQL MongoDB Adapter (`nosql/mongo` — `db-optz-mongo`)**:
+  - Pure-JDK `db-optz-kernel` integration (zero `java.sql.*`, zero JSqlParser, zero Spring dependencies) with fail-closed 5-tier driver proxy (`MongoClient`/`MongoCluster` → `MongoDatabase` → `MongoCollection` → lazy `FindIterable`/`AggregateIterable`/`DistinctIterable`/`MappedIterable`), transitive `with*()` & `map()` re-wrapping, `ClientSession` offset handling, and idempotent Spring Data `MongoDatabaseFactory` wrapping.
+  - Pre-codec depth (`32`) and visited-node (`2,048`) DoS guard against exponential DAG blowups (`ParseStatus.TOO_COMPLEX`), zero-literal canonical `BsonShapeFingerprinter` (zero-alloc 0/1/2-key fast path), and 8 core universal MongoDB rules (`MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_READ_ONLY`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT`) plus `MongoRulePack` SPI for `MONGO_GUARD_TENANT_ISOLATION`, `MONGO_GUARD_TENANT_INSERT_REQUIRED`, and `MONGO_GUARD_AI_SANDBOX`.
+  - Identity-weakref `MongoOperationTracker` (`WeakReference` + `ReferenceQueue` + `ConcurrentHashMap`) and 5-gate async `QUERY_PLANNER` explain analyzer (`Semaphore` before `RateLimit`, lazy `Supplier` snapshot, `core=max` + `allowCoreThreadTimeOut`) decoding Classic, SBE, Sharded, and Aggregation plans.
+- **Unified Control Plane Security (`OptzRuleContributor` & `db-optz.actuator.allow-write`)**:
+  - Added `OptzRuleContributor` SPI so SQL and MongoDB rules register uniformly with startup validation and `/actuator/dboptz`.
+  - Mutating `POST /actuator/dboptz` calls now require explicit opt-in (`db-optz.actuator.allow-write: true`, default `false`).
+- **Polyglot Interactive Demo (`demo/`)**:
+  - Upgraded workbench to 20 live scenarios across PostgreSQL 16 (Hibernate, Spring Data JPA, Native SQL, Raw JDBC) and MongoDB 7/8 with 1-click quick tours, inline rule mode & `Dry-Run` controls, Before/After impact comparison, live `OptzTenantContext` switcher, and host-DB-first Docker Compose (`DemoDataBootstrap` idempotent auto-seed + optional `docker-compose.local-db.yml`).
 
 ### Changed (Breaking — Pre-1.0 Architectural Foundation)
 - **Umbrella Rebrand (`sql-optz` → `db-optz`)**:

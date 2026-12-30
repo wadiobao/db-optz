@@ -3,6 +3,7 @@ package io.github.wadiobao.dboptz.spring;
 import io.github.wadiobao.dboptz.kernel.api.GuardListener;
 import io.github.wadiobao.dboptz.kernel.api.OptzRule;
 import io.github.wadiobao.dboptz.kernel.api.OptzRuleContributor;
+import io.github.wadiobao.dboptz.kernel.api.cache.CacheStatsProvider;
 import io.github.wadiobao.dboptz.kernel.api.cache.OptzCacheFactory;
 import io.github.wadiobao.dboptz.kernel.audit.AuditLogListener;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
@@ -10,7 +11,6 @@ import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.kernel.testing.OptzFindingRecorder;
 import io.github.wadiobao.dboptz.metrics.MicrometerOptzMetrics;
-import io.github.wadiobao.dboptz.sql.api.parse.SqlStatementParser;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,10 +34,12 @@ import org.springframework.context.annotation.Configuration;
 /**
  * Engine-agnostic Spring Boot auto-configuration for the {@code db-optz-kernel} governance layer
  * ({@link ModeResolver}, {@link RuntimeControl}, {@link FindingPublisher},
- * {@link OptzFindingRecorder}, {@link MicrometerOptzMetrics}, and {@link DbOptzBypassAspect}).
+ * {@link OptzFindingRecorder}, {@link MicrometerOptzMetrics}, {@link DbOptzActuatorEndpoint},
+ * and {@link DbOptzBypassAspect}).
  *
- * <p>Activates regardless of whether relational JDBC, MongoDB, or Redis is on the classpath so
- * polyglot applications share a single kill-switch, SIEM audit pipeline, and Micrometer adapter.
+ * <p>Uses strictly {@code db-optz-kernel} types so SQL-only, MongoDB-only, and polyglot services
+ * share a single kill-switch, SIEM audit pipeline, and Micrometer adapter with zero cross-engine
+ * classpath coupling.
  *
  * @since 0.5.0
  */
@@ -88,21 +90,28 @@ public class DbOptzKernelAutoConfiguration {
 
     /**
      * Validates all {@code db-optz.rules.*} overrides against the union of all registered
-     * {@link OptzRuleContributor} adapters (SQL, MongoDB, etc.) to fail fast on typos without
-     * introducing circular dependencies or rejecting valid NoSQL rule IDs in polyglot services.
+     * {@link OptzRuleContributor} plugins (SQL, MongoDB, etc.) to fail fast on typos without
+     * introducing circular dependencies, and logs a clear warning if zero database plugins are
+     * installed on the classpath.
      */
     @Bean
     InitializingBean dbOptzValidateConfiguredRules(
             DbOptzProperties properties,
             ObjectProvider<OptzRuleContributor> contributorsProvider) {
         return () -> {
+            List<OptzRuleContributor> contributors = contributorsProvider.orderedStream().toList();
+            if (contributors.isEmpty()) {
+                LOG.warn("db-optz-spring-boot-starter is active, but no database plugin was detected on the "
+                        + "classpath. Add io.github.wadiobao:db-optz-dialect-postgres (PostgreSQL/SQL) and/or "
+                        + "io.github.wadiobao:db-optz-mongo (MongoDB) to enable query governance.");
+            }
             if (properties.getRules() == null || properties.getRules().isEmpty()) {
                 return;
             }
             Set<String> knownRuleIds = new TreeSet<>(DbOptzActuatorEndpoint.LIFECYCLE_RULE_IDS);
-            contributorsProvider.orderedStream().forEach(contributor -> {
+            for (OptzRuleContributor contributor : contributors) {
                 if (contributor == null) {
-                    return;
+                    continue;
                 }
                 for (OptzRule rule : contributor.rules()) {
                     knownRuleIds.add(rule.id().toUpperCase(Locale.ROOT));
@@ -112,7 +121,7 @@ public class DbOptzKernelAutoConfiguration {
                         knownRuleIds.add(id.trim().toUpperCase(Locale.ROOT));
                     }
                 }
-            });
+            }
             Set<String> unknownRuleIds = new TreeSet<>();
             for (String configuredId : properties.getRules().keySet()) {
                 String normalized = configuredId == null ? "" : configuredId.trim().toUpperCase(Locale.ROOT);
@@ -123,7 +132,8 @@ public class DbOptzKernelAutoConfiguration {
             if (!unknownRuleIds.isEmpty()) {
                 throw new IllegalArgumentException(
                         "Unknown ruleId(s) in db-optz.rules: " + unknownRuleIds
-                                + ". Check for typos to avoid silent fail-open. Known rules: " + knownRuleIds);
+                                + ". Check for typos or missing database/pack plugins to avoid silent fail-open. "
+                                + "Known rules: " + knownRuleIds);
             }
         };
     }
@@ -139,13 +149,13 @@ public class DbOptzKernelAutoConfiguration {
                 RuntimeControl runtimeControl,
                 ModeResolver modeResolver,
                 ObjectProvider<OptzRuleContributor> contributorsProvider,
-                ObjectProvider<SqlStatementParser> parserProvider,
+                ObjectProvider<CacheStatsProvider> parserCacheStatsProvider,
                 ObjectProvider<FindingPublisher> publisherProvider) {
             return new DbOptzActuatorEndpoint(
                     runtimeControl,
                     contributorsProvider.orderedStream().toList(),
                     modeResolver,
-                    parserProvider.getIfAvailable(),
+                    parserCacheStatsProvider.orderedStream().findFirst().orElse(null),
                     publisherProvider.getIfAvailable(),
                     properties.getActuator().isAllowWrite());
         }

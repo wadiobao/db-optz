@@ -13,14 +13,30 @@
 
   <artifactId>db-optz-pack-saas</artifactId>
   <name>db-optz Pack: Multi-Tenant SaaS</name>
-  <description>Fail-closed multi-tenant SQL isolation guard pack enforcing conjunctive tenant_id predicates across SELECT/UPDATE/DELETE scopes (including CTEs and subqueries) and explicit INSERT tenant columns.</description>
+  <description>Polyglot fail-closed multi-tenant isolation &amp; runtime Anti-IDOR guard pack supporting PostgreSQL/SQL (optional) and MongoDB (optional) via ServiceLoader.</description>
 
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-kernel</artifactId>
+    </dependency>
+    <!-- Optional DB engine adapters: Mongo-only apps pull zero SQL/JSqlParser; SQL-only apps pull zero MongoDB. -->
+    <dependency>
+      <groupId>${project.groupId}</groupId>
       <artifactId>db-optz-sql-core</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-mongo</artifactId>
+      <optional>true</optional>
     </dependency>
 
+    <dependency>
+      <groupId>org.mongodb</groupId>
+      <artifactId>mongodb-driver-sync</artifactId>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

@@ -1,4 +1,4 @@
-package io.github.wadiobao.dboptz.mongo.rule;
+package io.github.wadiobao.dboptz.pack.saas.mongo;
 
 import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;

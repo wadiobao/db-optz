@@ -14,7 +14,6 @@ import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.kernel.testing.OptzFindingRecorder;
 import io.github.wadiobao.dboptz.mongo.api.MongoConfig;
-import io.github.wadiobao.dboptz.mongo.api.MongoConfig.AiSandboxConfig;
 import io.github.wadiobao.dboptz.mongo.api.MongoGuardViolationException;
 import io.github.wadiobao.dboptz.mongo.api.MongoOperationInfo;
 import io.github.wadiobao.dboptz.mongo.api.MongoOperationKind;
@@ -34,7 +33,8 @@ import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
 /**
- * Regression suite covering all 8 Phase P2 audit findings (SEC-P2-1..5 and PERF-P2-1..3).
+ * Core MongoDB Phase P2 audit regression suite (AI Sandbox metadata reconnaissance check
+ * {@code SEC-P2-4} is verified in {@code db-optz-pack-ai-sandbox}).
  */
 class MongoAuditP2HardeningTest {
 
@@ -99,28 +99,11 @@ class MongoAuditP2HardeningTest {
     }
 
     @Test
-    void secP2_4_and_5_and_perfP2_1_metadataCommandsBlockedInAiSandboxAndRunCommandFindParsesSkipAndSmallDocFingerprintsMatch() {
-        AiSandboxConfig ai = new AiSandboxConfig(
-                true, List.of("orders"), List.of(), List.of(), 50, 100, 5, 1);
-        MongoConfig cfg = MongoConfig.defaults().withAiSandbox(ai).withReadOnly(true);
-        OptzFindingRecorder recorder = new OptzFindingRecorder();
-        FindingPublisher publisher = new FindingPublisher(Severity.INFO, Duration.ZERO, List.of(recorder));
-        MongoRuleRegistry registry = MongoRuleRegistry.fromConfig(cfg, false, List.of());
-        MongoRuleEngine engine = new MongoRuleEngine(
-                cfg, registry, new ModeResolver(Mode.ENFORCE, Map.of()),
-                new RuntimeControl(true, false), publisher, EvaluationMetrics.NOOP, null, null);
+    void secP2_5_and_perfP2_1_runCommandFindParsesSkipAndSmallDocFingerprintsMatch() {
+        MongoConfig cfg = MongoConfig.defaults();
         BsonAnalyzer analyzer = new BsonAnalyzer(cfg);
 
-        // SEC-P2-4: ping allowed, listCollections & serverStatus blocked in AI Sandbox!
-        engine.evaluate(analyzer.analyzeRunCommand("app", new Document("ping", 1), null), null);
-        assertThatThrownBy(() -> engine.evaluate(
-                analyzer.analyzeRunCommand("app", new Document("listCollections", 1), null), null))
-                .isInstanceOf(MongoGuardViolationException.class);
-        assertThatThrownBy(() -> engine.evaluate(
-                analyzer.analyzeRunCommand("app", new Document("serverStatus", 1), null), null))
-                .isInstanceOf(MongoGuardViolationException.class);
-
-        // SEC-P2-5: runCommand({find: "orders", skip: 50000}) triggers MONGO_LINT_LARGE_SKIP!
+        // SEC-P2-5: runCommand({find: "orders", skip: 50000}) parses skip & limit
         MongoOperationInfo findCmd = analyzer.analyzeRunCommand(
                 "app", new Document("find", "orders").append("skip", 50_000).append("limit", 10), null);
         assertThat(findCmd.skip()).isEqualTo(50_000);

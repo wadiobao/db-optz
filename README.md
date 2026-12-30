@@ -2,19 +2,20 @@
 
 # db-optz
 
-**Fail-closed SQL security guard, PostgreSQL performance linter, provably-safe SQL rewriter, and async `EXPLAIN (FORMAT JSON)` analyzer for Java 17+ & Spring Boot 3.**
+**Polyglot in-process database firewall, runtime Anti-IDOR guard, performance linter, provably-safe SQL rewriter, and async `EXPLAIN` analyzer for PostgreSQL & MongoDB on Java 17+ / Spring Boot 3.**
 
 [![CI](https://github.com/wadiobao/db-optz/actions/workflows/ci.yml/badge.svg)](https://github.com/wadiobao/db-optz/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.wadiobao/db-optz-spring-boot-starter?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.wadiobao/db-optz-spring-boot-starter)
 [![Javadoc](https://img.shields.io/badge/Javadoc-GitHub%20Pages-0A66C2?logo=openjdk&logoColor=white)](https://wadiobao.github.io/db-optz/)
 [![Java](https://img.shields.io/badge/Java-17%2B-ED8B00?logo=openjdk&logoColor=white)](https://adoptium.net/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![MongoDB](https://img.shields.io/badge/MongoDB-5%20%7C%206%20%7C%207%20%7C%208-00684A?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 **English** | [Tiếng Việt](README.vi.md)
 
-[Quick Start](#quick-start-2-minutes) • [Domain Packs](#pluggable-domain-packs) • [Architecture](#architecture--spi-independence) • [Benchmarks](#performance--memory-footprint) • [Rule Reference](docs/rules.md) • [Demo](#full-stack-demo)
+[Quick Start](#quick-start-2-minutes) • [MongoDB NoSQL](#mongodb-nosql-governance) • [Anti-IDOR](#runtime-anti-idor-across-sql--mongodb) • [Domain Packs](#pluggable-domain-packs) • [Architecture](#architecture--spi-independence) • [Benchmarks](#performance--memory-footprint) • [Rule Reference](docs/rules.md) • [Demo](#full-stack-polyglot-demo)
 
 </div>
 
@@ -22,44 +23,61 @@
 
 ## Why `db-optz`?
 
-Most SQL mistakes slip through code review because ORM-generated queries, bound `?` parameter types, live PostgreSQL indexes, and N+1 loops only exist **at runtime**. `db-optz` wraps your JDBC `DataSource` in-process with **~1.7 µs** overhead and zero network hops:
+Most dangerous database bugs slip past static analysis and code review because ORM-generated SQL, bound JDBC `?` parameter types, MongoDB lazy `FindIterable` pipelines, live indexes, and N+1 loops only exist **at runtime**. `db-optz` intercepts queries in-process at the driver layer (`SmartDataSourceProxy` for JDBC **~1.7 µs**, `SmartMongoClientProxy` for MongoDB) with **zero network hops**:
 
-- **Fail-Closed Security Guards:** Blocks dangerous writes (`DELETE`/`UPDATE` without `WHERE` or tautologies like `1 = 1`), multi-statement injection, non-pure functions (`pg_sleep`, `pg_read_file`), and unparseable SQL *before* reaching PostgreSQL (`SO001`–`SO003`).
-- **JDBC-Exclusive Performance Intelligence:** Catches index-breaking implicit type casts (via bound `PreparedStatement` `ParamType`), composite index leftmost-prefix misses, unindexed foreign keys, unbounded reads, N+1 loops, long/`idle in transaction` sessions, and 5 planner-only `EXPLAIN (FORMAT JSON)` signals (never `ANALYZE`).
-- **Zero-Literal Observability & Live Kill-Switch:** Logs only SHA-256 query fingerprints (PCI-DSS/GDPR safe), ships structured SIEM JSON audit logs (control-plane & bypass events are never throttled), and supports instant runtime overrides via `/actuator/dboptz` and audited `@DbOptzBypass`.
-- **Microkernel + Pluggable Domain Packs:** Add drop-in packs for [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), and [Fintech](packs/fintech/README.md) — configured via YAML or PostgreSQL `COMMENT ON TABLE / COLUMN` (`@dboptz:*`).
-- **Shift-Left CI Gate:** Fail Pull Requests automatically on N+1 queries or lint regressions using `@AssertDbOptzClean` (`db-optz-junit`).
+- **Polyglot Fail-Closed Security (SQL & NoSQL):** Blocks unscoped/tautological writes (`1 = 1`, `$or: [..., {$nor: []}]`), multi-statement SQL injection, MongoDB server-side JS (`$where`, `$function`, `$accumulator`), pre-codec BSON DAG/depth DoS, and unparseable syntax *before* a single byte hits PostgreSQL or MongoDB (`GuardViolation`).
+- **Runtime Cross-DB Anti-IDOR (`OptzTenantContext`):** Bind the authenticated tenant once per HTTP request; `db-optz` verifies bound JDBC `?` parameters (including `addBatch()`), PostgreSQL literals (via SHA-256 hashes), and MongoDB BSON filters/inserts/updates in-place with **zero raw literals logged**.
+- **Driver-Exclusive Performance Intelligence:** Catches JDBC implicit type casts (`ParamType` vs `pg_attribute`), composite index leftmost-prefix misses, unindexed foreign keys, unanchored/`i`/`m` MongoDB `$regex`, deep `OFFSET`/`.skip()`, N+1 loops (both SQL & MongoDB), long/`idle in transaction` sessions, and planner-only async `EXPLAIN` (`EXPLAIN (FORMAT JSON)` on PostgreSQL + 5-gate `QUERY_PLANNER` across Classic/SBE/Sharded/Aggregate on MongoDB 5–8).
+- **Zero-Literal Observability & Unified Live Control Plane:** Emits only SHA-256 query/BSON shape fingerprints (PCI-DSS/GDPR safe), structured SIEM JSON audit streams, and one unified `/actuator/dboptz` kill-switch / dry-run / per-rule override endpoint covering **both SQL and MongoDB** (write mutations disabled by default via `db-optz.actuator.allow-write=false`).
+- **Microkernel + Pluggable Domain Packs:** Drop in [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), [Fintech](packs/fintech/README.md), and [MongoDB NoSQL](nosql/mongo/README.md) — plus Shift-Left CI enforcement with `@AssertDbOptzClean` (`db-optz-junit`).
 
 ```mermaid
 flowchart LR
-    App["Spring Boot / JDBC App"] --> Proxy["SmartDataSourceProxy\n(~1.7 µs hot path)"]
-    Proxy --> Engine["RuleEngine (Fail-Closed Guards + Lints)\n+ Per-Connection N+1 / Tx Monitor"]
-    Engine -->|Blocked: SO001–SO003| Reject["SqlGuardViolationException\n(Before DB)"]
-    Engine -->|Allowed| PG[("PostgreSQL 15–17")]
-    Proxy -.->|Async Non-Blocking| Meta["JdbcMetadataExtractor\n(pg_catalog + @dboptz:* tags)"]
-    Proxy -.->|Async 5-Gate Backpressure| Explain["AsyncExplainAnalyzer\n(Planner-only EXPLAIN JSON)"]
+    App["Spring Boot / Java App\n(OptzTenantContext · OptzBypass)"] --> SQLP["SmartDataSourceProxy\n(JDBC · ~1.7 µs)"]
+    App --> MongoP["SmartMongoClientProxy\n(5-Tier Lazy Gate)"]
+    SQLP --> SQLE["SQL RuleEngine + Packs\n+ Per-Connection N+1 / Tx"]
+    MongoP --> MongoE["MongoRuleEngine (8 Core + Packs)\n+ Pre-Codec DoS + BSON Shape"]
+    SQLE -->|Blocked| Reject["GuardViolation\n(Before DB · 0 I/O)"]
+    MongoE -->|Blocked| Reject
+    SQLE -->|Allowed| PG[("PostgreSQL 15–17")]
+    MongoE -->|Allowed| MG[("MongoDB 5–8")]
+    SQLE -.-> Kernel["db-optz-kernel (Pure JDK)\nRuntimeControl (/actuator/dboptz) · SIEM · Micrometer"]
+    MongoE -.-> Kernel
 ```
 
 ---
 
 ## Quick Start (< 2 Minutes)
 
-### 1. Add the Spring Boot Starter
+### 1. Pick Your Plugins (Two-Axis Plugin Architecture)
 
-Available on **Maven Central** (no extra `<repositories>` required):
+`db-optz-spring-boot-starter` is a **pure-kernel starter** (0 SQL/JSqlParser, 0 MongoDB, 0 Domain Packs). Pick only the **Database Plugin(s)** and optional **Domain Pack(s)** your service uses:
 
-**Maven**
+| Scenario | Dependencies to Add |
+|---|---|
+| **PostgreSQL only** (zero MongoDB) | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` |
+| **MongoDB only** (zero SQL / JSqlParser) | `db-optz-spring-boot-starter` + `db-optz-mongo` |
+| **Polyglot (PostgreSQL + MongoDB)** | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` + `db-optz-mongo` |
+| **+ Optional Domain Packs** (auto-discovered via `ServiceLoader`) | `db-optz-pack-saas` (SQL + Mongo), `db-optz-pack-ai-sandbox` (SQL + Mongo), `db-optz-pack-fintech` (SQL) |
+
+**Maven (PostgreSQL Example)**
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
   <artifactId>db-optz-spring-boot-starter</artifactId>
-  <version>0.4.0</version>
+  <version>0.5.0-SNAPSHOT</version>
+</dependency>
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>db-optz-dialect-postgres</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:db-optz-spring-boot-starter:0.4.0")
+implementation("io.github.wadiobao:db-optz-spring-boot-starter:0.5.0-SNAPSHOT")
+implementation("io.github.wadiobao:db-optz-dialect-postgres:0.5.0-SNAPSHOT")
 ```
 
 ### 2. Enable in `application.yml`
@@ -145,15 +163,84 @@ db-optz:
 
 ---
 
-## Pluggable Domain Packs
+## MongoDB NoSQL Governance
 
-Domain rules live in standalone zero-bloat modules (depending **only** on `db-optz-sql-core`) that self-register via `java.util.ServiceLoader` and bind automatically under `db-optz.packs.<id>.*` (with fail-fast validation on duplicate pack IDs, invalid boolean flags, and a startup `WARN` if any registered `GUARD` pack rule is not in `ENFORCE` mode):
+Add `db-optz-mongo` alongside `db-optz-spring-boot-starter` — **zero SQL, zero `jsqlparser`, zero JDBC** pulled in. Add `db-optz-pack-saas` / `db-optz-pack-ai-sandbox` only if you want Multi-Tenant Anti-IDOR or AI Sandbox guards on MongoDB (auto-discovered via `MongoRulePack` SPI; enabling them in YAML without the pack JAR fails fast at startup):
 
-| Pack | Artifact | Key Rules | Guide |
-|---|---|---|---|
-| **Multi-Tenant SaaS** | `db-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (per-instance CTE/subquery/self-join/join enforcement), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
-| **AI / Text-to-SQL Sandbox** | `db-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (read-only + outer `LIMIT <= maxRows` + DoS function & catalog block), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
-| **Fintech & Banking** | `db-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (incl. `TABLE`, `RETURNING *`, whole-row) | [packs/fintech/README.md](packs/fintech/README.md) |
+```xml
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>db-optz-spring-boot-starter</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
+</dependency>
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>db-optz-mongo</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
+</dependency>
+<!-- Optional polyglot domain packs -->
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>db-optz-pack-saas</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
+</dependency>
+```
+
+```yaml
+db-optz:
+  rules:
+    MONGO_GUARD_EMPTY_FILTER_WRITE: ENFORCE
+    MONGO_GUARD_NO_SERVER_JS: ENFORCE
+    MONGO_GUARD_TENANT_ISOLATION: ENFORCE
+    MONGO_GUARD_AI_SANDBOX: ENFORCE
+  mongo:
+    enabled: true
+    tenant:
+      enabled: true
+      tenant-field: tenantId
+      verify-tenant-context: true
+      tenant-collections: [customer_profiles, orders]
+    ai-sandbox:
+      enabled: true
+      max-rows: 100
+      denied-fields: [passwordHash, apiSecret, "*_secret", "*_token"]
+    explain:
+      enabled: true
+      sample-rate: 0.1           # 5-gate async QUERY_PLANNER (Classic / SBE / Sharded / Aggregate)
+```
+
+See [nosql/mongo/README.md](nosql/mongo/README.md) for the full core MongoDB & `MongoRulePack` SPI reference.
+
+---
+
+## Runtime Anti-IDOR Across SQL & MongoDB
+
+Static/structural checks prove that `WHERE tenant_id = ?` or `{ tenantId: ? }` is present, but cannot stop horizontal IDOR when Tenant A binds Tenant B's ID. Bind `OptzTenantContext` once in your auth filter — it protects **both PostgreSQL and MongoDB simultaneously** without ever logging raw tenant values:
+
+```java
+@Component
+public class TenantContextFilter extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        try (OptzTenantContext.Scope ignored = OptzTenantContext.open(resolveTenantFromJwt(req))) {
+            chain.doFilter(req, res);
+        }
+    }
+}
+```
+
+---
+
+## Pluggable Domain Packs (Polyglot SPI)
+
+Domain rules live in standalone zero-bloat modules (with `<optional>true</optional>` adapters for SQL and/or MongoDB so adding a pack never pulls in an unused database engine). They self-register via `java.util.ServiceLoader` (`RulePack` + `MongoRulePack`) with fail-fast startup checks:
+
+| Pack | Artifact | Engines | Key Rules | Guide |
+|---|---|---|---|---|
+| **Multi-Tenant SaaS** | `db-optz-pack-saas` | SQL + MongoDB | `GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_TENANT_ISOLATION`, `MONGO_GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
+| **AI / Text-to-Query Sandbox** | `db-optz-pack-ai-sandbox` | SQL + MongoDB | `GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`, `MONGO_GUARD_AI_SANDBOX` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
+| **Fintech & Banking** | `db-optz-pack-fintech` | SQL | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS`, `GUARD_BALANCE_ATOMIC_UPDATE`, `GUARD_PII_BULK_EXPORT`, `AUDIT_PII_READ` | [packs/fintech/README.md](packs/fintech/README.md) |
 
 ### PostgreSQL Semantic Tagging (`COMMENT ON TABLE / COLUMN`)
 
@@ -180,10 +267,10 @@ Enable `db-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables a
 | `db-optz-sql-core` | Dialect-aware SQL AST parser port (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), fail-closed `RuleEngine`, universal guard/lint rules, and `SafeSqlRewriter` |
 | `db-optz-jdbc-proxy` | Dialect-agnostic `SmartDataSourceProxy`, non-blocking SWR `JdbcMetadataExtractor` (`MetadataDialect` SPI), `ConnectionTransactionTracker`, and 5-gate `AsyncExplainAnalyzer` (`ExplainDialect` SPI) |
 | `db-optz-dialect-postgres` | PostgreSQL provider for `SqlDialect`, `MetadataDialect` (`pg_catalog` + `@dboptz:*` / `@sqloptz:*` bulk warmup), and `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), registered via `META-INF/services/` |
-| `db-optz-mongo` | Native NoSQL MongoDB adapter depending solely on `db-optz-kernel` (`SmartMongoClientProxy`, zero-literal BSON analyzer, Anti-IDOR `OptzTenantContext` verification, AI Sandbox, N+1 tracker, and 5-gate async `QUERY_PLANNER` `COLLSCAN` explain — [nosql/mongo/README.md](nosql/mongo/README.md)) |
+| `db-optz-mongo` | Native NoSQL MongoDB plugin depending solely on `db-optz-kernel` (`SmartMongoClientProxy`, 8 universal guards/lints, `MongoRulePack` SPI, zero-literal BSON analyzer, N+1 tracker, and 5-gate async `QUERY_PLANNER` `COLLSCAN` explain — [nosql/mongo/README.md](nosql/mongo/README.md)) |
 | `db-optz-micrometer` | Engine-agnostic Micrometer metrics adapter (`MicrometerOptzMetrics`) depending solely on `db-optz-kernel` |
-| `db-optz-pack-*` | Domain rule packs (`fintech`, `saas`, `ai-sandbox`) depending solely on `db-optz-sql-core` |
-| `db-optz-spring-boot-starter` | Modular Spring Boot 3 auto-configuration (`DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration` + optional `DbOptzMongoAutoConfiguration`), `RulePack` discovery, unified `/actuator/dboptz`, AOP `@DbOptzBypass`, Flyway/Liquibase unwrapping |
+| `db-optz-pack-*` | Polyglot domain pack plugins (`saas` SQL+Mongo, `ai-sandbox` SQL+Mongo, `fintech` SQL) using `<optional>true</optional>` engine bridges |
+| `db-optz-spring-boot-starter` | Pure-kernel Spring Boot 3 starter (`db-optz-kernel` + `db-optz-micrometer` only; `DbOptzKernelAutoConfiguration` + optional `DbOptzSqlAutoConfiguration` + optional `DbOptzMongoAutoConfiguration`), `RulePack` / `MongoRulePack` discovery, unified `/actuator/dboptz`, AOP `@DbOptzBypass`, Flyway/Liquibase unwrapping |
 | `db-optz-junit` | Engine-agnostic shift-left JUnit 5 extension (`@AssertDbOptzClean`) depending solely on `db-optz-kernel` |
 
 **Built-in Extension Points (zero core modifications):**
@@ -196,23 +283,29 @@ Enable `db-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables a
 
 ## Core Usage Examples
 
-### Global Error Handling (`@RestControllerAdvice`)
+### Global Error Handling (`@RestControllerAdvice` — Unified SQL + MongoDB)
+
+Both `SqlGuardViolationException` and `MongoGuardViolationException` implement `GuardViolation`:
 
 ```java
 @RestControllerAdvice
-public class SqlGuardExceptionHandler {
+public class DbGuardExceptionHandler {
 
-    @ExceptionHandler(DataAccessException.class)
-    public ResponseEntity<Map<String, Object>> handleSqlGuard(DataAccessException ex) {
-        if (ex.getRootCause() instanceof SqlGuardViolationException v) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
-                    "code", v.getSQLState(),         // SO001 | SO002 | SO003
-                    "rule", v.getRuleId(),
-                    "statementId", v.getStatementId(), // safe SHA-256 prefix, never SQL literals
-                    "message", v.getMessage()
-            ));
+    @ExceptionHandler({DataAccessException.class, MongoGuardViolationException.class})
+    public ResponseEntity<Map<String, Object>> handleDbGuard(Exception ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof GuardViolation v) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                        "engine", v.getEngine(),           // "sql" | "mongodb"
+                        "rule", v.getRuleId(),
+                        "statementId", v.getStatementId(), // safe SHA-256 fingerprint, never literals
+                        "message", cur.getMessage()
+                ));
+            }
+            cur = cur.getCause();
         }
-        throw ex;
+        throw (ex instanceof RuntimeException re) ? re : new RuntimeException(ex);
     }
 }
 ```
@@ -246,7 +339,7 @@ curl -X POST http://localhost:8080/actuator/dboptz -H "Content-Type: application
 ```
 
 > [!WARNING]
-> **Security — Lock down `/actuator/dboptz` in production:** Anyone who can invoke `POST /actuator/dboptz` can disable database guards globally (`{"enabled": false}`) or downgrade rules to `OBSERVE`. Never expose this endpoint on public ingress: restrict it with **Spring Security** (admin/SRE role only, e.g. `EndpointRequest.to("dboptz")`) and/or isolate Actuator on an internal management port (`management.server.port=8081`, `management.server.address=127.0.0.1`).
+> **Security — Lock down `/actuator/dboptz` in production:** Mutating `POST /actuator/dboptz` operations are **disabled by default** (`db-optz.actuator.allow-write: false`) so accidental Actuator exposure never opens a kill-switch. When enabling `allow-write: true`, restrict `/actuator/dboptz` with **Spring Security** (admin/SRE role via `EndpointRequest.to("dboptz")`) and/or isolate Actuator on an internal management port (`management.server.port=8081`, `management.server.address=127.0.0.1`).
 
 ### Shift-Left CI Gate (`db-optz-junit`)
 
@@ -341,21 +434,28 @@ See [docs/rules.md](docs/rules.md) for full rule semantics, modes, and configura
 | **Core Lints (`LINT`)** | `LINT_SELECT_STAR`, `LINT_LEADING_WILDCARD`, `LINT_LARGE_OFFSET`, `LINT_FUNCTION_ON_INDEXED_COLUMN`, `LINT_IMPLICIT_TYPE_CAST`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST` |
 | **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `GUARD_LONG_TRANSACTION` |
 | **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS` |
-| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
+| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
+| **MongoDB NoSQL (`db-optz-mongo`)** | [11 MongoDB Rules](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT` |
 
 ---
 
-## Full-Stack Demo
+## Full-Stack Polyglot Demo
 
-Launch PostgreSQL 16 + Spring Boot 3 backend + Next.js interactive console in one command:
+Interactive bilingual (**VI / EN**) workbench demonstrating **20 live scenarios** across **Hibernate ORM, Spring Data JPA, Native SQL, Raw JDBC, and MongoDB 7/8**, featuring 1-click quick tours, live `OptzTenantContext` Anti-IDOR switching (`Tenant 1 ↔ Tenant 2`), inline rule mode & `Dry-Run` controls, Before/After impact comparison, polyglot Schema Explorer, and `SafeSqlRewriter` Playground.
 
-```bash
-cd demo
-docker compose up --build
-```
+- **Mode 1 — Reuse existing host PostgreSQL & MongoDB (default, 0 new DB Docker images):**
+  ```bash
+  cd demo
+  cp .env.example .env   # set your local DB credentials; auto-seeds schema & collections on first boot
+  docker compose up --build
+  ```
+- **Mode 2 — Self-contained isolated DB containers (`postgres:16-alpine` + `mongo:7`):**
+  ```bash
+  cd demo
+  docker compose -f docker-compose.yml -f docker-compose.local-db.yml up --build
+  ```
 
-- **Dashboard:** http://localhost:3000 (live guard/lint/EXPLAIN scenarios, SQL Playground, `SafeSqlRewriter` diff, real-time Findings & SIEM JSON stream)
-- **Backend API:** http://localhost:8080
+- **Dashboard:** http://localhost:3000 • **Backend API:** http://localhost:8080 • See [demo/README.md](demo/README.md)
 
 ---
 

@@ -16,12 +16,12 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.MongoIterable;
-import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.Filters;
 import io.github.wadiobao.dboptz.kernel.api.EvaluationMetrics;
 import io.github.wadiobao.dboptz.kernel.api.ExplainMetrics;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
-import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
+import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
+import io.github.wadiobao.dboptz.kernel.api.RuleResult;
 import io.github.wadiobao.dboptz.kernel.api.Severity;
 import io.github.wadiobao.dboptz.kernel.api.cache.OptzCacheFactory;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
@@ -29,10 +29,10 @@ import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.kernel.testing.OptzFindingRecorder;
 import io.github.wadiobao.dboptz.mongo.api.MongoConfig;
-import io.github.wadiobao.dboptz.mongo.api.MongoConfig.AiSandboxConfig;
-import io.github.wadiobao.dboptz.mongo.api.MongoConfig.TenantConfig;
 import io.github.wadiobao.dboptz.mongo.api.MongoExplainConfig;
 import io.github.wadiobao.dboptz.mongo.api.MongoGuardViolationException;
+import io.github.wadiobao.dboptz.mongo.api.MongoRule;
+import io.github.wadiobao.dboptz.mongo.api.MongoRuleContext;
 import io.github.wadiobao.dboptz.mongo.engine.MongoRuleEngine;
 import io.github.wadiobao.dboptz.mongo.engine.MongoRuleRegistry;
 import io.github.wadiobao.dboptz.mongo.explain.MongoAsyncExplainAnalyzer;
@@ -51,7 +51,9 @@ import org.bson.conversions.Bson;
 import org.junit.jupiter.api.Test;
 
 /**
- * Regression suite covering all 11 Phase P0 audit findings (SEC-P0-1..10 and PERF-P0-1).
+ * Core MongoDB proxy &amp; engine regression suite covering Phase P0 audit findings
+ * (domain-specific tenant &amp; AI sandbox P0 tests live in {@code db-optz-pack-saas} and
+ * {@code db-optz-pack-ai-sandbox}).
  */
 class MongoAuditP0HardeningTest {
 
@@ -59,7 +61,7 @@ class MongoAuditP0HardeningTest {
     void secP0_1_and_2_mongoClusterWithMutatorsStayWrappedAndNoPublicUnwrapExists() {
         assertThat(DbOptzMongoProxy.class.getDeclaredMethods()).isEmpty();
 
-        MongoRuleEngine engine = createEngine(MongoConfig.defaults(), null);
+        MongoRuleEngine engine = createEngine(MongoConfig.defaults(), null, List.of());
         AtomicInteger calls = new AtomicInteger();
         MongoClient wrapped = SmartMongoClientProxy.wrap(stubClient("app", "orders", calls), engine);
 
@@ -75,171 +77,90 @@ class MongoAuditP0HardeningTest {
 
     @Test
     void secP0_3_lazyIterablesBlockTryCatchRetryPostEvalMutationNullResetAndMappedEscape() {
-        TenantConfig tenant = new TenantConfig(
-                true, "tenantId", List.of("orders"), List.of(),
-                false, true, false, true, true, true);
-        MongoRuleEngine engine = createEngine(MongoConfig.defaults().withTenant(tenant), null);
+        // Custom rule requiring non-empty filter on FIND to prove proxy-level re-evaluation guarantees
+        MongoRule nonEmptyFilterRule = new MongoRule() {
+            @Override
+            public String id() {
+                return "MONGO_GUARD_REQUIRE_NON_EMPTY_FILTER";
+            }
+
+            @Override
+            public RuleCategory category() {
+                return RuleCategory.GUARD;
+            }
+
+            @Override
+            public RuleResult evaluate(MongoRuleContext context) {
+                if (context.operation().effectivelyEmptyFilter()) {
+                    return RuleResult.block("Filter must not be empty", null);
+                }
+                return RuleResult.PASS;
+            }
+        };
+        MongoRuleEngine engine = createEngine(MongoConfig.defaults(), null, List.of(nonEmptyFilterRule));
         MongoClient client = SmartMongoClientProxy.wrap(stubClient("app", "orders", new AtomicInteger()), engine);
         MongoCollection<Document> orders = client.getDatabase("app").getCollection("orders");
 
-        try (OptzTenantContext.Scope ignored = OptzTenantContext.open("t1")) {
-            // 1. Try/catch retry on same FindIterable must STILL block!
-            FindIterable<Document> bad = orders.find(new Document("$where", "true"));
-            assertThatThrownBy(bad::first).isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> bad.into(new ArrayList<>())).isInstanceOf(MongoGuardViolationException.class);
+        // 1. Try/catch retry on same FindIterable must STILL block!
+        FindIterable<Document> bad = orders.find(new Document("$where", "true"));
+        assertThatThrownBy(bad::first).isInstanceOf(MongoGuardViolationException.class);
+        assertThatThrownBy(() -> bad.into(new ArrayList<>())).isInstanceOf(MongoGuardViolationException.class);
 
-            // 2. Post-evaluation mutation after valid first() must re-evaluate and block!
-            FindIterable<Document> mutable = orders.find(Filters.eq("tenantId", "t1"));
-            mutable.first();
-            mutable.filter(new Document());
-            assertThatThrownBy(() -> mutable.into(new ArrayList<>()))
-                    .isInstanceOf(MongoGuardViolationException.class);
+        // 2. Post-evaluation mutation after valid first() must re-evaluate and block!
+        FindIterable<Document> mutable = orders.find(Filters.eq("sku", "A"));
+        mutable.first();
+        mutable.filter(new Document());
+        assertThatThrownBy(() -> mutable.into(new ArrayList<>()))
+                .isInstanceOf(MongoGuardViolationException.class);
 
-            // 3. filter(null) desync must clear captured filter and block!
-            FindIterable<Document> nullReset = orders.find(Filters.eq("tenantId", "t1")).filter(null);
-            assertThatThrownBy(nullReset::first)
-                    .isInstanceOf(MongoGuardViolationException.class);
+        // 3. filter(null) desync must clear captured filter and block!
+        FindIterable<Document> nullReset = orders.find(Filters.eq("sku", "A")).filter(null);
+        assertThatThrownBy(nullReset::first)
+                .isInstanceOf(MongoGuardViolationException.class);
 
-            // 4. map(...) returned MongoIterable must re-evaluate mutated parent!
-            FindIterable<Document> forMap = orders.find(Filters.eq("tenantId", "t1"));
-            MongoIterable<String> mapped = forMap.map(d -> d.toJson());
-            forMap.filter(null);
-            assertThatThrownBy(mapped::first)
-                    .isInstanceOf(MongoGuardViolationException.class);
-        }
+        // 4. map(...) returned MongoIterable must re-evaluate mutated parent!
+        FindIterable<Document> forMap = orders.find(Filters.eq("sku", "A"));
+        MongoIterable<String> mapped = forMap.map(Document::toJson);
+        forMap.filter(null);
+        assertThatThrownBy(mapped::first)
+                .isInstanceOf(MongoGuardViolationException.class);
     }
 
     @Test
-    void secP0_4_and_5_explainWatchAndDdlOperationsAreInterceptedAndBlocked() {
-        TenantConfig tenant = new TenantConfig(
-                true, "tenantId", List.of("orders"), List.of(),
-                false, true, false, true, true, true);
-        AiSandboxConfig ai = new AiSandboxConfig(
-                true, List.of("orders"), List.of(), List.of("passwordHash"), 10, 50, 5, 2);
-        MongoRuleEngine engine = createEngine(
-                MongoConfig.defaults().withTenant(tenant).withAiSandbox(ai).withReadOnly(true), null);
-        MongoClient client = SmartMongoClientProxy.wrap(stubClient("app", "orders", new AtomicInteger()), engine);
+    void secP0_4_5_and_6_explainDdlAndMultiEntryRunCommandDeleteAreIntercepted() {
+        MongoRuleEngine roEngine = createEngine(MongoConfig.defaults().withReadOnly(true), null, List.of());
+        MongoClient client = SmartMongoClientProxy.wrap(stubClient("app", "orders", new AtomicInteger()), roEngine);
         MongoDatabase db = client.getDatabase("app");
         MongoCollection<Document> orders = db.getCollection("orders");
 
-        try (OptzTenantContext.Scope ignored = OptzTenantContext.open("t1")) {
-            // SEC-P0-4: FindIterable.explain() & explain(EXECUTION_STATS) blocked!
-            assertThatThrownBy(() -> orders.find(Filters.eq("tenantId", "t1"))
-                    .projection(new Document("sku", 1)).limit(5).explain())
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> orders.find(new Document("$where", "true"))
-                    .explain(ExplainVerbosity.QUERY_PLANNER))
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> orders.aggregate(List.of(Aggregates.match(Filters.eq("tenantId", "t1"))))
-                    .explain(ExplainVerbosity.EXECUTION_STATS))
-                    .isInstanceOf(MongoGuardViolationException.class);
-
-            // SEC-P0-5: watch(), renameCollection(), createView(), createCollection(), dropIndexes() blocked!
-            assertThatThrownBy(client::watch).isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(db::watch).isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(orders::watch).isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> orders.renameCollection(new MongoNamespace("app", "public_orders")))
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> db.createView("public_view", "orders", List.of()))
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> db.createCollection("new_coll"))
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(orders::dropIndexes).isInstanceOf(MongoGuardViolationException.class);
-        }
-    }
-
-    @Test
-    void secP0_6_7_8_9_runCommandMultiEntryReplacementUpdatePipelineProjectAndOutMergeAreBlocked() {
-        TenantConfig tenant = new TenantConfig(
-                true, "tenantId", List.of("orders"), List.of(),
-                false, true, false, true, true, true);
-        MongoRuleEngine engine = createEngine(MongoConfig.defaults().withTenant(tenant), null);
-        MongoClient client = SmartMongoClientProxy.wrap(stubClient("app", "orders", new AtomicInteger()), engine);
-        MongoDatabase db = client.getDatabase("app");
-        MongoCollection<Document> orders = db.getCollection("orders");
-
-        try (OptzTenantContext.Scope ignored = OptzTenantContext.open("t1")) {
-            // SEC-P0-6: runCommand({delete}) item #1 valid, item #2 unscoped -> MUST BLOCK!
-            Document multiDelete = new Document("delete", "orders")
-                    .append("deletes", List.of(
-                            new Document("q", new Document("tenantId", "t1")).append("limit", 0),
-                            new Document("q", new Document("status", "ACTIVE")).append("limit", 0)));
-            assertThatThrownBy(() -> db.runCommand(multiDelete))
-                    .isInstanceOf(MongoGuardViolationException.class);
-
-            // SEC-P0-7: runCommand({update}) replacement doc & findAndModify pipeline array -> MUST BLOCK!
-            Document replUpdate = new Document("update", "orders")
-                    .append("updates", List.of(new Document("q", new Document("tenantId", "t1"))
-                            .append("u", new Document("tenantId", "t2").append("amount", 1))));
-            assertThatThrownBy(() -> db.runCommand(replUpdate))
-                    .isInstanceOf(MongoGuardViolationException.class);
-
-            Document famPipeline = new Document("findAndModify", "orders")
-                    .append("query", new Document("tenantId", "t1").append("_id", 1))
-                    .append("update", List.of(new Document("$set", new Document("tenantId", "t2"))));
-            assertThatThrownBy(() -> db.runCommand(famPipeline))
-                    .isInstanceOf(MongoGuardViolationException.class);
-
-            // SEC-P0-8: updateOne pipeline $project stripping or hijacking tenantId -> MUST BLOCK!
-            assertThatThrownBy(() -> orders.updateOne(
-                    Filters.eq("tenantId", "t1"),
-                    List.of(new Document("$project", new Document("tenantId", 0)))))
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> orders.updateOne(
-                    Filters.eq("tenantId", "t1"),
-                    List.of(new Document("$project", new Document("tenantId", new Document("$literal", "t2"))))))
-                    .isInstanceOf(MongoGuardViolationException.class);
-
-            // SEC-P0-9: $out & $merge targeting protected 'orders' -> MUST BLOCK!
-            assertThatThrownBy(() -> orders.aggregate(List.of(
-                    Aggregates.match(Filters.eq("tenantId", "t1")),
-                    Aggregates.out("orders"))).toCollection())
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> db.getCollection("public_data").aggregate(List.of(
-                    new Document("$merge", new Document("into", "orders")))).toCollection())
-                    .isInstanceOf(MongoGuardViolationException.class);
-        }
-    }
-
-    @Test
-    void secP0_10_aiSandboxDeniedFieldsBlocksNoProjectionExclusionAliasFilterOracleAndDistinct() {
-        AiSandboxConfig ai = new AiSandboxConfig(
-                true, List.of("users"), List.of(), List.of("passwordHash", "*_secret"), 20, 100, 5, 1);
-        MongoRuleEngine engine = createEngine(MongoConfig.defaults().withAiSandbox(ai), null);
-        MongoClient client = SmartMongoClientProxy.wrap(stubClient("app", "users", new AtomicInteger()), engine);
-        MongoCollection<Document> users = client.getDatabase("app").getCollection("users");
-
-        // 1. No projection -> blocked
-        assertThatThrownBy(() -> users.find(new Document()).limit(5).first())
+        // SEC-P0-4: explain(QUERY_PLANNER) with $where blocked
+        assertThatThrownBy(() -> orders.find(new Document("$where", "true"))
+                .explain(ExplainVerbosity.QUERY_PLANNER))
                 .isInstanceOf(MongoGuardViolationException.class)
-                .hasMessageContaining("inclusion projection");
+                .satisfies(e -> assertThat(((MongoGuardViolationException) e).getRuleId())
+                        .isEqualTo("MONGO_GUARD_NO_SERVER_JS"));
 
-        // 2. Exclusion projection -> blocked
-        assertThatThrownBy(() -> users.find(new Document()).projection(new Document("_id", 0)).limit(5).first())
+        // SEC-P0-5: DDL operations blocked under MONGO_GUARD_READ_ONLY
+        assertThatThrownBy(() -> orders.renameCollection(new MongoNamespace("app", "public_orders")))
+                .isInstanceOf(MongoGuardViolationException.class);
+        assertThatThrownBy(() -> db.createView("public_view", "orders", List.of()))
+                .isInstanceOf(MongoGuardViolationException.class);
+        assertThatThrownBy(() -> db.createCollection("new_coll"))
+                .isInstanceOf(MongoGuardViolationException.class);
+        assertThatThrownBy(orders::dropIndexes).isInstanceOf(MongoGuardViolationException.class);
+
+        // SEC-P0-6: runCommand({delete}) item #1 valid, item #2 empty filter -> MUST BLOCK!
+        MongoRuleEngine rwEngine = createEngine(MongoConfig.defaults(), null, List.of());
+        MongoDatabase rwDb = SmartMongoClientProxy.wrap(stubClient("app", "orders", new AtomicInteger()), rwEngine)
+                .getDatabase("app");
+        Document multiDelete = new Document("delete", "orders")
+                .append("deletes", List.of(
+                        new Document("q", new Document("sku", "A")).append("limit", 0),
+                        new Document("q", new Document()).append("limit", 0)));
+        assertThatThrownBy(() -> rwDb.runCommand(multiDelete))
                 .isInstanceOf(MongoGuardViolationException.class)
-                .hasMessageContaining("inclusion projection");
-
-        // 3. Aggregation $project aliasing "$passwordHash" -> blocked
-        assertThatThrownBy(() -> users.aggregate(List.of(
-                new Document("$project", new Document("safe", "$passwordHash")),
-                Aggregates.limit(5))).first())
-                .isInstanceOf(MongoGuardViolationException.class)
-                .hasMessageContaining("passwordHash");
-
-        // 4. Filter oracle on passwordHash -> blocked
-        assertThatThrownBy(() -> users.find(Filters.eq("passwordHash", "x"))
-                .projection(new Document("name", 1)).limit(5).first())
-                .isInstanceOf(MongoGuardViolationException.class)
-                .hasMessageContaining("passwordHash");
-
-        // 5. distinct("passwordHash") -> blocked
-        DistinctIterable<String> dist = users.distinct("passwordHash", String.class);
-        assertThatThrownBy(dist::first)
-                .isInstanceOf(MongoGuardViolationException.class)
-                .hasMessageContaining("passwordHash");
-
-        // 6. Clean inclusion projection on non-sensitive fields -> allowed!
-        users.find(Filters.eq("active", true)).projection(new Document("name", 1)).limit(5).first();
+                .satisfies(e -> assertThat(((MongoGuardViolationException) e).getRuleId())
+                        .isEqualTo("MONGO_GUARD_EMPTY_FILTER_WRITE"));
     }
 
     @Test
@@ -250,7 +171,7 @@ class MongoAuditP0HardeningTest {
                 publisher, MongoExplainConfig.DISABLED, ExplainMetrics.NOOP, OptzCacheFactory.defaultFactory())) {
             assertThat(disabledExplain.isEnabled()).isFalse();
 
-            MongoRuleEngine engine = createEngine(MongoConfig.defaults(), disabledExplain);
+            MongoRuleEngine engine = createEngine(MongoConfig.defaults(), disabledExplain, List.of());
             MongoClient client = SmartMongoClientProxy.wrap(stubClient("app", "orders", new AtomicInteger()), engine);
             MongoCollection<Document> orders = client.getDatabase("app").getCollection("orders");
 
@@ -270,10 +191,11 @@ class MongoAuditP0HardeningTest {
         }
     }
 
-    private static MongoRuleEngine createEngine(MongoConfig cfg, MongoAsyncExplainAnalyzer explain) {
+    private static MongoRuleEngine createEngine(
+            MongoConfig cfg, MongoAsyncExplainAnalyzer explain, List<MongoRule> customRules) {
         OptzFindingRecorder recorder = new OptzFindingRecorder();
         FindingPublisher publisher = new FindingPublisher(Severity.INFO, Duration.ZERO, List.of(recorder));
-        MongoRuleRegistry registry = MongoRuleRegistry.fromConfig(cfg, false, List.of());
+        MongoRuleRegistry registry = MongoRuleRegistry.fromConfig(cfg, false, customRules);
         return new MongoRuleEngine(
                 cfg, registry, new ModeResolver(Mode.ENFORCE, Map.of()), new RuntimeControl(true, false),
                 publisher, EvaluationMetrics.NOOP, null, explain);

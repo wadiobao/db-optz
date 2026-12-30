@@ -19,14 +19,12 @@ import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.InsertOneModel;
 import io.github.wadiobao.dboptz.kernel.api.EvaluationMetrics;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
-import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
 import io.github.wadiobao.dboptz.kernel.api.Severity;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
 import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.kernel.testing.OptzFindingRecorder;
 import io.github.wadiobao.dboptz.mongo.api.MongoConfig;
-import io.github.wadiobao.dboptz.mongo.api.MongoConfig.TenantConfig;
 import io.github.wadiobao.dboptz.mongo.api.MongoGuardViolationException;
 import io.github.wadiobao.dboptz.mongo.engine.MongoOperationTracker;
 import io.github.wadiobao.dboptz.mongo.engine.MongoRuleEngine;
@@ -72,13 +70,7 @@ class SmartMongoProxyTest {
 
     @Test
     void lazyFindAndAggregateEvaluateAtTerminalCallAndInspectBulkWriteAndClientSession() {
-        TenantConfig tenantCfg = new TenantConfig(
-                true, "tenantId", List.of("orders"), List.of(),
-                false, true, false, true, true, true);
-        MongoConfig cfg = MongoConfig.defaults()
-                .withTenant(tenantCfg)
-                .withAiSandbox(new MongoConfig.AiSandboxConfig(
-                        true, List.of("orders"), List.of(), List.of("passwordHash"), 10, 50, 5, 2));
+        MongoConfig cfg = MongoConfig.defaults().withReadOnly(true);
         OptzFindingRecorder recorder = new OptzFindingRecorder();
         MongoRuleEngine engine = createEngine(cfg, Mode.ENFORCE, recorder);
         AtomicInteger execCalls = new AtomicInteger();
@@ -90,35 +82,43 @@ class SmartMongoProxyTest {
                 new Class<?>[] {ClientSession.class},
                 (p, m, a) -> defaultReturn(m));
 
-        try (OptzTenantContext.Scope ignored = OptzTenantContext.open("t1")) {
-            // Lazy FindIterable captures .projection(...) and .limit(5) chained AFTER find(filter) -> passes!
-            FindIterable<Document> okFind = orders.find(Filters.eq("tenantId", "t1"))
-                    .projection(new Document("sku", 1))
-                    .limit(5);
-            okFind.first();
+        // Lazy FindIterable captures .projection(...), .skip(...) and .limit(5) chained AFTER find(filter)
+        FindIterable<Document> okFind = orders.find(Filters.eq("sku", "BOOK-1"))
+                .projection(new Document("sku", 1))
+                .skip(5000)
+                .limit(5);
+        okFind.first();
+        assertThat(recorder.findings()).anyMatch(f -> "MONGO_LINT_LARGE_SKIP".equals(f.ruleId()));
 
-            // Lazy FindIterable with limit(999) > maxRows(10) -> blocked on terminal .first()!
-            FindIterable<Document> badFind = orders.find(Filters.eq("tenantId", "t1")).limit(999);
-            assertThatThrownBy(badFind::first)
-                    .isInstanceOf(MongoGuardViolationException.class)
-                    .hasMessageContaining("maxRows");
+        // Lazy FindIterable with $where -> blocked on terminal .first()!
+        FindIterable<Document> jsFind = orders.find(new Document("$where", "true")).limit(5);
+        assertThatThrownBy(jsFind::first)
+                .isInstanceOf(MongoGuardViolationException.class)
+                .satisfies(e -> assertThat(((MongoGuardViolationException) e).getRuleId())
+                        .isEqualTo("MONGO_GUARD_NO_SERVER_JS"));
 
-            // AggregateIterable.toCollection() with $out -> blocked!
-            AggregateIterable<Document> writeAgg = orders.aggregate(
-                    List.of(Aggregates.match(Filters.eq("tenantId", "t1")), Aggregates.out("leaked")));
-            assertThatThrownBy(writeAgg::toCollection)
-                    .isInstanceOf(MongoGuardViolationException.class);
+        // AggregateIterable.toCollection() with $out under read-only -> blocked!
+        AggregateIterable<Document> writeAgg = orders.aggregate(
+                List.of(Aggregates.match(Filters.eq("sku", "BOOK-1")), Aggregates.out("leaked")));
+        assertThatThrownBy(writeAgg::toCollection)
+                .isInstanceOf(MongoGuardViolationException.class)
+                .satisfies(e -> assertThat(((MongoGuardViolationException) e).getRuleId())
+                        .isEqualTo("MONGO_GUARD_READ_ONLY"));
 
-            // ClientSession overload deleteMany({}) -> blocked!
-            assertThatThrownBy(() -> orders.deleteMany(stubSession, new Document()))
-                    .isInstanceOf(MongoGuardViolationException.class);
+        // ClientSession overload deleteMany({}) -> blocked!
+        assertThatThrownBy(() -> orders.deleteMany(stubSession, new Document()))
+                .isInstanceOf(MongoGuardViolationException.class);
 
-            // bulkWrite inspects EVERY model (row #1 valid insert, row #2 empty deleteMany -> blocked!)
-            assertThatThrownBy(() -> orders.bulkWrite(List.of(
-                    new InsertOneModel<>(new Document("tenantId", "t1")),
-                    new DeleteManyModel<>(new Document()))))
-                    .isInstanceOf(MongoGuardViolationException.class);
-        }
+        // bulkWrite inspects EVERY model (row #1 valid insert, row #2 empty deleteMany -> blocked!)
+        MongoRuleEngine rwEngine = createEngine(MongoConfig.defaults(), Mode.ENFORCE, recorder);
+        MongoCollection<Document> rwOrders = SmartMongoClientProxy.wrap(stubClient("app", "orders", execCalls), rwEngine)
+                .getDatabase("app").getCollection("orders");
+        assertThatThrownBy(() -> rwOrders.bulkWrite(List.of(
+                new InsertOneModel<>(new Document("sku", "BOOK-1")),
+                new DeleteManyModel<>(new Document()))))
+                .isInstanceOf(MongoGuardViolationException.class)
+                .satisfies(e -> assertThat(((MongoGuardViolationException) e).getRuleId())
+                        .isEqualTo("MONGO_GUARD_EMPTY_FILTER_WRITE"));
     }
 
     @Test

@@ -1,4 +1,4 @@
-package io.github.wadiobao.dboptz.mongo.rule;
+package io.github.wadiobao.dboptz.mongo.api;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -7,16 +7,20 @@ import java.util.Locale;
 
 /**
  * Linear-time wildcard matcher ({@code *} and {@code ?}) avoiding regex compilation and ReDoS on
- * collection/field pattern lists. Supports pre-normalized pattern lists so hot-path checks avoid
- * repeated {@code trim()}/{@code toLowerCase()} allocations.
+ * MongoDB collection and field pattern lists.
+ *
+ * <p>Pre-normalizing patterns once in rule constructors via {@link #normalizePatterns(Collection)}
+ * avoids repeated {@code trim()}/{@code toLowerCase()} allocations on hot query paths.
+ *
+ * @since 0.5.0
  */
-final class GlobMatcher {
+public final class MongoGlobMatcher {
 
-    private GlobMatcher() {
+    private MongoGlobMatcher() {
     }
 
-    /** Pre-normalizes patterns once in rule constructors. */
-    static List<String> normalizePatterns(Collection<String> rawPatterns) {
+    /** Pre-normalizes patterns once (trimmed, lowercased, blank entries removed). */
+    public static List<String> normalizePatterns(Collection<String> rawPatterns) {
         if (rawPatterns == null || rawPatterns.isEmpty()) {
             return List.of();
         }
@@ -30,7 +34,7 @@ final class GlobMatcher {
     }
 
     /** Matches {@code value} against pre-normalized lowercase patterns. */
-    static boolean matchesNormalized(String value, List<String> normalizedPatterns) {
+    public static boolean matchesNormalized(String value, List<String> normalizedPatterns) {
         if (value == null || value.isEmpty() || normalizedPatterns == null || normalizedPatterns.isEmpty()) {
             return false;
         }
@@ -43,7 +47,8 @@ final class GlobMatcher {
         return false;
     }
 
-    static boolean matchesAny(String value, Collection<String> patterns) {
+    /** Matches {@code value} against raw patterns case-insensitively. */
+    public static boolean matchesAny(String value, Collection<String> patterns) {
         if (value == null || value.isEmpty() || patterns == null || patterns.isEmpty()) {
             return false;
         }
@@ -57,7 +62,8 @@ final class GlobMatcher {
         return false;
     }
 
-    static boolean globMatch(String text, String pattern) {
+    /** Linear two-pointer wildcard match supporting {@code *} and {@code ?}. */
+    public static boolean globMatch(String text, String pattern) {
         int ti = 0;
         int pi = 0;
         int starIdx = -1;

@@ -12,11 +12,9 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.Filters;
-import com.mongodb.client.model.UpdateOptions;
 import io.github.wadiobao.dboptz.kernel.api.EvaluationMetrics;
 import io.github.wadiobao.dboptz.kernel.api.ExplainMetrics.Result;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
-import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
 import io.github.wadiobao.dboptz.kernel.api.ParseStatus;
 import io.github.wadiobao.dboptz.kernel.api.Severity;
 import io.github.wadiobao.dboptz.kernel.api.cache.OptzCacheFactory;
@@ -25,8 +23,6 @@ import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.kernel.testing.OptzFindingRecorder;
 import io.github.wadiobao.dboptz.mongo.api.MongoConfig;
-import io.github.wadiobao.dboptz.mongo.api.MongoConfig.AiSandboxConfig;
-import io.github.wadiobao.dboptz.mongo.api.MongoConfig.TenantConfig;
 import io.github.wadiobao.dboptz.mongo.api.MongoExplainConfig;
 import io.github.wadiobao.dboptz.mongo.api.MongoGuardViolationException;
 import io.github.wadiobao.dboptz.mongo.api.MongoOperationInfo;
@@ -44,95 +40,50 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.bson.BsonDocument;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
 /**
- * Regression suite covering Phase P1 security and performance/concurrency audit findings
- * (SEC-P1-1..6 and PERF-P1-1..3; SEC-P1-7 is verified in DbOptzMongoAutoConfigurationTest).
+ * Core MongoDB Phase P1 security &amp; performance regression suite
+ * (domain-specific tenant &amp; AI sandbox P1 tests live in {@code db-optz-pack-saas} and
+ * {@code db-optz-pack-ai-sandbox}).
  */
 class MongoAuditP1HardeningTest {
 
     @Test
-    void secP1_1_and_2_runCommandExplainBlindOracleAndLetVariablesJsAreBlocked() {
-        TenantConfig tenant = new TenantConfig(
-                true, "tenantId", List.of("orders"), List.of(),
-                false, true, false, true, true, true);
-        MongoRuleEngine engine = createEngine(MongoConfig.defaults().withTenant(tenant), null);
+    void secP1_1_and_2_runCommandExplainServerJsAndLetVariablesJsAreBlocked() {
+        MongoRuleEngine engine = createEngine(MongoConfig.defaults(), null);
         MongoClient client = SmartMongoClientProxy.wrap(stubClient("app", "orders"), engine);
         MongoDatabase db = client.getDatabase("app");
         MongoCollection<Document> orders = db.getCollection("orders");
 
-        try (OptzTenantContext.Scope ignored = OptzTenantContext.open("t1")) {
-            // SEC-P1-1: runCommand({explain: {find: "orders", filter: {secret: "x"}}}) omits verbosity & tenantId -> blocked!
-            Document explainCmd = new Document("explain",
-                    new Document("find", "orders").append("filter", new Document("secret", "x")));
-            assertThatThrownBy(() -> db.runCommand(explainCmd))
-                    .isInstanceOf(MongoGuardViolationException.class);
-
-            // SEC-P1-2: FindIterable.let(...) with $function JS -> blocked!
-            assertThatThrownBy(() -> orders.find(Filters.eq("tenantId", "t1"))
-                    .let(new Document("x", new Document("$function", new Document("body", "function(){return 1;}"))))
-                    .first())
-                    .isInstanceOf(MongoGuardViolationException.class)
-                    .satisfies(e -> assertThat(((MongoGuardViolationException) e).getRuleId())
-                            .isEqualTo("MONGO_GUARD_NO_SERVER_JS"));
-
-            // AggregateIterable.let(...) with $accumulator JS -> blocked!
-            assertThatThrownBy(() -> orders.aggregate(List.of(Aggregates.match(Filters.eq("tenantId", "t1"))))
-                    .let(new Document("y", new Document("$accumulator", new Document("init", "..."))))
-                    .first())
-                    .isInstanceOf(MongoGuardViolationException.class);
-        }
-    }
-
-    @Test
-    void secP1_3_aiSandboxBlocks64BitLimitTruncationEarlyLimitAmplificationFacetStageOverflowAndCollectionlessAgg() {
-        AiSandboxConfig ai = new AiSandboxConfig(
-                true, List.of("orders"), List.of(), List.of(), 100, 500, 3, 2);
-        MongoConfig cfg = MongoConfig.defaults().withAiSandbox(ai);
-        MongoRuleEngine engine = createEngine(cfg, null);
-        BsonAnalyzer analyzer = new BsonAnalyzer(cfg);
-
-        // 1. 64-bit $limit: 4294967297L must NOT truncate to 1!
-        assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeAggregateOp(
-                "app", "orders", List.of(new Document("$limit", 4294967297L)), false, null), null))
+        // SEC-P1-1: runCommand({explain: {find: "orders", filter: {$where: "true"}}}) -> blocked!
+        Document explainCmd = new Document("explain",
+                new Document("find", "orders").append("filter", new Document("$where", "true")));
+        assertThatThrownBy(() -> db.runCommand(explainCmd))
                 .isInstanceOf(MongoGuardViolationException.class)
-                .hasMessageContaining("maxRows");
+                .satisfies(e -> assertThat(((MongoGuardViolationException) e).getRuleId())
+                        .isEqualTo("MONGO_GUARD_NO_SERVER_JS"));
 
-        // 2. Early $limit followed by $unwind invalidates limit -> blocked!
-        assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeAggregateOp(
-                "app", "orders", List.of(Aggregates.limit(1), new Document("$unwind", "$items")), false, null), null))
+        // SEC-P1-2: FindIterable.let(...) with $function JS -> blocked!
+        assertThatThrownBy(() -> orders.find(Filters.eq("sku", "A"))
+                .let(new Document("x", new Document("$function", new Document("body", "function(){return 1;}"))))
+                .first())
                 .isInstanceOf(MongoGuardViolationException.class)
-                .hasMessageContaining("limit");
+                .satisfies(e -> assertThat(((MongoGuardViolationException) e).getRuleId())
+                        .isEqualTo("MONGO_GUARD_NO_SERVER_JS"));
 
-        // 3. $facet hiding 4 inner stages exceeds maxPipelineStages=3 -> blocked!
-        assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeAggregateOp(
-                "app", "orders", List.of(
-                        new Document("$facet", new Document("a", List.of(
-                                Aggregates.limit(5), Aggregates.limit(5), Aggregates.limit(5), Aggregates.limit(5)))),
-                        Aggregates.limit(5)), false, null), null))
-                .isInstanceOf(MongoGuardViolationException.class)
-                .hasMessageContaining("stages");
-
-        // 4. Collection-less db.aggregate with $changeStream or empty allowedCollections -> blocked!
-        MongoConfig openAi = MongoConfig.defaults().withAiSandbox(
-                new AiSandboxConfig(true, List.of(), List.of(), List.of(), 100, 500, 5, 2));
-        MongoRuleEngine openEngine = createEngine(openAi, null);
-        BsonAnalyzer openAnalyzer = new BsonAnalyzer(openAi);
-        assertThatThrownBy(() -> openEngine.evaluate(openAnalyzer.analyzeAggregateOp(
-                "app", "", List.of(new Document("$listCatalog", new Document()), Aggregates.limit(5)), false, null), null))
+        // AggregateIterable.let(...) with $accumulator JS -> blocked!
+        assertThatThrownBy(() -> orders.aggregate(List.of(Aggregates.match(Filters.eq("sku", "A"))))
+                .let(new Document("y", new Document("$accumulator", new Document("init", "..."))))
+                .first())
                 .isInstanceOf(MongoGuardViolationException.class);
     }
 
     @Test
-    void secP1_4_5_6_multiKeyTautologiesNestedTenantUpsertInDropDbAndPreCodecDagBudget() {
-        TenantConfig nestedTenant = new TenantConfig(
-                true, "meta.tenantId", List.of("orders"), List.of(),
-                false, true, true, true, true, true);
-        MongoConfig cfg = MongoConfig.defaults().withTenant(nestedTenant);
+    void secP1_4_and_6_multiKeyTautologiesAndPreCodecDagBudget() {
+        MongoConfig cfg = MongoConfig.defaults();
         MongoRuleEngine engine = createEngine(cfg, null);
         BsonAnalyzer analyzer = new BsonAnalyzer(cfg);
 
@@ -148,45 +99,6 @@ class MongoAuditP1HardeningTest {
             assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeFilterOp(
                     MongoOperationKind.DELETE_MANY, "app", "other", t, null, null, null, false, null), null))
                     .as("Expected tautology to be blocked: %s", t.toJson())
-                    .isInstanceOf(MongoGuardViolationException.class);
-        }
-
-        try (OptzTenantContext.Scope ignored = OptzTenantContext.open("t1")) {
-            // SEC-P1-5 (1): nested tenantField "meta.tenantId" parent overwrite "$set: {meta: ...}" blocked!
-            assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeUpdateOp(
-                    MongoOperationKind.UPDATE_ONE, "app", "orders",
-                    Filters.eq("meta.tenantId", "t1"),
-                    new Document("$set", new Document("meta", new Document("tenantId", "t2"))),
-                    null, null, false, false, null), null))
-                    .isInstanceOf(MongoGuardViolationException.class)
-                    .hasMessageContaining("tampering");
-
-            // Nested document insert with matching meta.tenantId allowed; mismatched blocked
-            engine.evaluate(analyzer.analyzeInsertOp(MongoOperationKind.INSERT_ONE, "app", "orders",
-                    List.of(new Document("meta", new Document("tenantId", "t1"))), null), null);
-            assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeInsertOp(
-                    MongoOperationKind.INSERT_ONE, "app", "orders",
-                    List.of(new Document("meta", new Document("tenantId", "t2"))), null), null))
-                    .isInstanceOf(MongoGuardViolationException.class);
-
-            // SEC-P1-5 (2): upsert=true with $in filter without $setOnInsert -> blocked!
-            assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeUpdateOp(
-                    MongoOperationKind.UPDATE_ONE, "app", "orders",
-                    Filters.in("meta.tenantId", "t1", "t1"),
-                    new Document("$set", new Document("status", "NEW")),
-                    null, null, true, false, null), null))
-                    .isInstanceOf(MongoGuardViolationException.class)
-                    .hasMessageContaining("Upsert");
-
-            // SEC-P1-5 (3 & 4): DROP_DATABASE, runCommand({renameCollection:"app.orders"}), runCommand({bulkWrite:1}) -> blocked!
-            assertThatThrownBy(() -> engine.evaluate(
-                    analyzer.analyzeSimpleOp(MongoOperationKind.DROP_DATABASE, "app", ""), null))
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeRunCommand(
-                    "app", new Document("renameCollection", "app.orders").append("to", "app.public_orders"), null), null))
-                    .isInstanceOf(MongoGuardViolationException.class);
-            assertThatThrownBy(() -> engine.evaluate(analyzer.analyzeRunCommand(
-                    "app", new Document("bulkWrite", 1).append("ops", List.of()), null), null))
                     .isInstanceOf(MongoGuardViolationException.class);
         }
 

@@ -1,14 +1,16 @@
-package io.github.wadiobao.dboptz.mongo.rule;
+package io.github.wadiobao.dboptz.pack.saas.mongo;
 
 import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.kernel.api.RuleResult;
 import io.github.wadiobao.dboptz.mongo.api.MongoConfig.TenantConfig;
+import io.github.wadiobao.dboptz.mongo.api.MongoGlobMatcher;
 import io.github.wadiobao.dboptz.mongo.api.MongoOperationInfo;
 import io.github.wadiobao.dboptz.mongo.api.MongoOperationKind;
 import io.github.wadiobao.dboptz.mongo.api.MongoRule;
 import io.github.wadiobao.dboptz.mongo.api.MongoRuleContext;
 import io.github.wadiobao.dboptz.mongo.api.MongoTenantMatchState;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -27,13 +29,13 @@ public final class MongoTenantIsolationRule implements MongoRule {
     public static final String RULE_ID = "MONGO_GUARD_TENANT_ISOLATION";
 
     private final TenantConfig config;
-    private final java.util.List<String> normalizedTenantCollections;
-    private final java.util.List<String> normalizedExemptCollections;
+    private final List<String> normalizedTenantCollections;
+    private final List<String> normalizedExemptCollections;
 
     public MongoTenantIsolationRule(TenantConfig config) {
         this.config = Objects.requireNonNull(config, "config");
-        this.normalizedTenantCollections = GlobMatcher.normalizePatterns(config.tenantCollections());
-        this.normalizedExemptCollections = GlobMatcher.normalizePatterns(config.exemptCollections());
+        this.normalizedTenantCollections = MongoGlobMatcher.normalizePatterns(config.tenantCollections());
+        this.normalizedExemptCollections = MongoGlobMatcher.normalizePatterns(config.exemptCollections());
     }
 
     /** Returns the effective tenant configuration shared with {@link MongoTenantInsertRequiredRule}. */
@@ -46,13 +48,13 @@ public final class MongoTenantIsolationRule implements MongoRule {
         if (collection == null || collection.isBlank()) {
             return false;
         }
-        if (GlobMatcher.matchesNormalized(collection, normalizedExemptCollections)) {
+        if (MongoGlobMatcher.matchesNormalized(collection, normalizedExemptCollections)) {
             return false;
         }
         if (config.enforceAllCollections()) {
             return true;
         }
-        return GlobMatcher.matchesNormalized(collection, normalizedTenantCollections);
+        return MongoGlobMatcher.matchesNormalized(collection, normalizedTenantCollections);
     }
 
     @Override
@@ -77,7 +79,6 @@ public final class MongoTenantIsolationRule implements MongoRule {
             return RuleResult.PASS;
         }
         if (op.kind() == MongoOperationKind.INSERT_ONE || op.kind() == MongoOperationKind.INSERT_MANY) {
-            // Inserts are enforced by MongoTenantInsertRequiredRule.
             return RuleResult.PASS;
         }
 
@@ -95,7 +96,6 @@ public final class MongoTenantIsolationRule implements MongoRule {
                 break;
             }
         }
-        // Fail closed on whole-cluster/whole-database change streams, DROP_DATABASE, or opaque bulkWrite commands.
         boolean anyTenantConfigured = config.enforceAllCollections() || !config.tenantCollections().isEmpty();
         if (anyTenantConfigured && (op.kind() == MongoOperationKind.DROP_DATABASE
                 || (op.kind() == MongoOperationKind.RUN_COMMAND
@@ -120,14 +120,12 @@ public final class MongoTenantIsolationRule implements MongoRule {
 
         String field = config.tenantField();
 
-        // 1. Fail closed when require-tenant-context=true and no OptzTenantContext is bound.
         if (config.requireTenantContext() && !OptzTenantContext.isActive()) {
             return RuleResult.block(
                     "Missing active OptzTenantContext on tenant-protected MongoDB collection '" + op.collection() + "'",
                     "Bind the authenticated tenant via OptzTenantContext.open(tenantId) before executing MongoDB queries");
         }
 
-        // 2. Block destructive/cross-tenant writes targeting any protected collection ($out, $merge, renameCollection, createView).
         for (String target : op.writeTargetCollections()) {
             if (isProtectedCollection(target)) {
                 return RuleResult.block(
@@ -137,7 +135,6 @@ public final class MongoTenantIsolationRule implements MongoRule {
             }
         }
 
-        // 3. Block collection-level Change Streams on protected collections unless explicitly tenant-scoped.
         if (op.kind() == MongoOperationKind.WATCH && primaryProtected) {
             return RuleResult.block(
                     "Change Stream watch() on tenant-protected collection '" + op.collection()
@@ -145,14 +142,12 @@ public final class MongoTenantIsolationRule implements MongoRule {
                     "Ensure change stream consumers isolate events strictly by '" + field + "'");
         }
 
-        // 4. estimatedDocumentCount() always returns global cross-tenant totals.
         if (op.kind() == MongoOperationKind.ESTIMATED_COUNT && primaryProtected) {
             return RuleResult.block(
                     "Unscoped estimatedDocumentCount() is forbidden on tenant-protected collection '" + op.collection() + "'",
                     "Use countDocuments(Filters.eq(\"" + field + "\", currentTenant)) instead");
         }
 
-        // 3. Block tenant field tampering on update / upsert / replace.
         if (primaryProtected && config.forbidTenantFieldUpdate() && op.tenantFieldTampered()) {
             return RuleResult.block(
                     "Cross-tenant field tampering blocked: operation modifies '" + field
@@ -160,7 +155,6 @@ public final class MongoTenantIsolationRule implements MongoRule {
                     "Never mutate '" + field + "' inside update/upsert/replace statements");
         }
 
-        // 4. Verify unscoped $lookup / $unionWith / $graphLookup against protected collections.
         for (String unscopedRef : op.unscopedReferencedCollections()) {
             if (isProtectedCollection(unscopedRef)) {
                 return RuleResult.block(
@@ -170,7 +164,6 @@ public final class MongoTenantIsolationRule implements MongoRule {
             }
         }
 
-        // 5. Verify primary collection conjunctive tenant filter + runtime Anti-IDOR match.
         if (primaryProtected) {
             MongoTenantMatchState state = op.tenantFilterState();
             if (state == MongoTenantMatchState.MISMATCHED) {

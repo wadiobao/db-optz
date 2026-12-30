@@ -5,13 +5,11 @@ import io.github.wadiobao.dboptz.kernel.api.Mode;
 import io.github.wadiobao.dboptz.kernel.api.OptzRule;
 import io.github.wadiobao.dboptz.kernel.api.OptzRuleContributor;
 import io.github.wadiobao.dboptz.kernel.api.Severity;
+import io.github.wadiobao.dboptz.kernel.api.cache.CacheStatsProvider;
 import io.github.wadiobao.dboptz.kernel.api.cache.CacheStatsSnapshot;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
 import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
-import io.github.wadiobao.dboptz.sql.api.SqlRule;
-import io.github.wadiobao.dboptz.sql.api.parse.SqlStatementParser;
-import io.github.wadiobao.dboptz.sql.engine.RuleRegistry;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -29,14 +27,12 @@ import org.springframework.boot.actuate.endpoint.annotation.WriteOperation;
 import org.springframework.lang.Nullable;
 
 /**
- * Spring Boot Actuator endpoint ({@code /actuator/dboptz}) exposing live {@code db-optz} status
- * and an emergency runtime kill-switch (disable enforcement, enable {@code dryRun}, or downgrade
- * individual rules without restarting the application).
+ * Engine-agnostic Spring Boot Actuator endpoint ({@code /actuator/dboptz}) exposing live
+ * {@code db-optz} status across all active database plugins and an emergency runtime kill-switch
+ * (disable enforcement, enable {@code dryRun}, or override individual rules without restarting).
  *
- * <p>Validates {@code ruleId} against registered rules and proxy lifecycle monitors to prevent
- * unbounded override-map growth, strips control characters before logging, and publishes a
- * {@code Severity.ERROR} {@code ENGINE_CONTROL_CHANGE} audit event through
- * {@link FindingPublisher} so SIEM logs always capture runtime guard mutations.
+ * <p>Uses only {@code db-optz-kernel} types so both SQL-only, MongoDB-only, and polyglot services
+ * share a single Actuator surface with zero cross-engine classpath coupling.
  *
  * @since 0.2.0
  */
@@ -55,58 +51,14 @@ public final class DbOptzActuatorEndpoint {
     private final RuntimeControl runtimeControl;
     private final List<OptzRuleContributor> contributors;
     private final ModeResolver baseModeResolver;
-    private final @Nullable SqlStatementParser parser;
-    private final FindingPublisher publisher;
+    private final @Nullable CacheStatsProvider parserCacheStats;
+    private final @Nullable FindingPublisher publisher;
     private final Set<String> allowedRuleIds;
     private final boolean allowWrite;
 
-    public DbOptzActuatorEndpoint(
-            RuntimeControl runtimeControl,
-            RuleRegistry registry,
-            ModeResolver baseModeResolver,
-            SqlStatementParser parser) {
-        this(runtimeControl, registry, baseModeResolver, parser, null, Set.of(), false);
-    }
-
-    public DbOptzActuatorEndpoint(
-            RuntimeControl runtimeControl,
-            RuleRegistry registry,
-            ModeResolver baseModeResolver,
-            SqlStatementParser parser,
-            @Nullable FindingPublisher publisher) {
-        this(runtimeControl, registry, baseModeResolver, parser, publisher, Set.of(), false);
-    }
-
-    public DbOptzActuatorEndpoint(
-            RuntimeControl runtimeControl,
-            RuleRegistry registry,
-            ModeResolver baseModeResolver,
-            SqlStatementParser parser,
-            @Nullable FindingPublisher publisher,
-            Set<String> extraKnownRuleIds) {
-        this(runtimeControl, registry, baseModeResolver, parser, publisher, extraKnownRuleIds, false);
-    }
-
-    public DbOptzActuatorEndpoint(
-            RuntimeControl runtimeControl,
-            RuleRegistry registry,
-            ModeResolver baseModeResolver,
-            SqlStatementParser parser,
-            @Nullable FindingPublisher publisher,
-            Set<String> extraKnownRuleIds,
-            boolean allowWrite) {
-        this(
-                runtimeControl,
-                List.of(sqlContributor(Objects.requireNonNull(registry, "registry"), extraKnownRuleIds)),
-                baseModeResolver,
-                Objects.requireNonNull(parser, "parser"),
-                publisher,
-                allowWrite);
-    }
-
     /**
      * Polyglot constructor supporting any combination of SQL and NoSQL {@link OptzRuleContributor}
-     * adapters (including MongoDB-only services without a {@link SqlStatementParser}).
+     * adapters (including MongoDB-only services without an SQL parser cache).
      *
      * @since 0.5.0
      */
@@ -114,13 +66,13 @@ public final class DbOptzActuatorEndpoint {
             RuntimeControl runtimeControl,
             List<OptzRuleContributor> contributors,
             ModeResolver baseModeResolver,
-            @Nullable SqlStatementParser parser,
+            @Nullable CacheStatsProvider parserCacheStats,
             @Nullable FindingPublisher publisher,
             boolean allowWrite) {
         this.runtimeControl = Objects.requireNonNull(runtimeControl, "runtimeControl");
         this.contributors = contributors == null ? List.of() : List.copyOf(contributors);
         this.baseModeResolver = Objects.requireNonNull(baseModeResolver, "baseModeResolver");
-        this.parser = parser;
+        this.parserCacheStats = parserCacheStats;
         this.publisher = publisher;
         this.allowWrite = allowWrite;
         Set<String> known = new HashSet<>(LIFECYCLE_RULE_IDS);
@@ -133,38 +85,6 @@ public final class DbOptzActuatorEndpoint {
             }
         }
         this.allowedRuleIds = Set.copyOf(known);
-    }
-
-    private static OptzRuleContributor sqlContributor(RuleRegistry registry, Set<String> extraKnownRuleIds) {
-        Set<String> known = new HashSet<>();
-        for (SqlRule rule : registry.rules()) {
-            known.add(rule.id().toUpperCase(Locale.ROOT));
-        }
-        if (extraKnownRuleIds != null) {
-            for (String id : extraKnownRuleIds) {
-                if (id != null && !id.isBlank()) {
-                    known.add(id.trim().toUpperCase(Locale.ROOT));
-                }
-            }
-        }
-        List<OptzRule> active = List.copyOf(registry.rules());
-        Set<String> knownCopy = Set.copyOf(known);
-        return new OptzRuleContributor() {
-            @Override
-            public String engine() {
-                return "sql";
-            }
-
-            @Override
-            public List<OptzRule> rules() {
-                return active;
-            }
-
-            @Override
-            public Set<String> knownRuleIds() {
-                return knownCopy;
-            }
-        };
     }
 
     /** Returns live status, effective per-rule modes across all active engines, and optional SQL parser cache stats. */
@@ -192,14 +112,16 @@ public final class DbOptzActuatorEndpoint {
         out.put("allowWrite", allowWrite);
         out.put("modeOverrides", runtimeControl.modeOverrides());
         out.put("rules", rules);
-        if (parser != null) {
-            CacheStatsSnapshot stats = parser.cacheStats();
-            Map<String, Object> cache = new LinkedHashMap<>();
-            cache.put("hitCount", stats.hitCount());
-            cache.put("missCount", stats.missCount());
-            cache.put("evictionCount", stats.evictionCount());
-            cache.put("hitRate", stats.hitRate());
-            out.put("parserCache", cache);
+        if (parserCacheStats != null) {
+            CacheStatsSnapshot stats = parserCacheStats.cacheStats();
+            if (stats != null) {
+                Map<String, Object> cache = new LinkedHashMap<>();
+                cache.put("hitCount", stats.hitCount());
+                cache.put("missCount", stats.missCount());
+                cache.put("evictionCount", stats.evictionCount());
+                cache.put("hitRate", stats.hitRate());
+                out.put("parserCache", cache);
+            }
         }
         return out;
     }

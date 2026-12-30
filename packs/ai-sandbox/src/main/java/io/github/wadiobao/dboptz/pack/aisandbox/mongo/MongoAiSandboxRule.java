@@ -1,12 +1,14 @@
-package io.github.wadiobao.dboptz.mongo.rule;
+package io.github.wadiobao.dboptz.pack.aisandbox.mongo;
 
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.kernel.api.RuleResult;
 import io.github.wadiobao.dboptz.mongo.api.MongoConfig.AiSandboxConfig;
+import io.github.wadiobao.dboptz.mongo.api.MongoGlobMatcher;
 import io.github.wadiobao.dboptz.mongo.api.MongoOperationInfo;
 import io.github.wadiobao.dboptz.mongo.api.MongoOperationKind;
 import io.github.wadiobao.dboptz.mongo.api.MongoRule;
 import io.github.wadiobao.dboptz.mongo.api.MongoRuleContext;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -25,15 +27,15 @@ public final class MongoAiSandboxRule implements MongoRule {
     public static final String RULE_ID = "MONGO_GUARD_AI_SANDBOX";
 
     private final AiSandboxConfig config;
-    private final java.util.List<String> normalizedAllowedCollections;
-    private final java.util.List<String> normalizedDeniedCollections;
-    private final java.util.List<String> normalizedDeniedFields;
+    private final List<String> normalizedAllowedCollections;
+    private final List<String> normalizedDeniedCollections;
+    private final List<String> normalizedDeniedFields;
 
     public MongoAiSandboxRule(AiSandboxConfig config) {
         this.config = Objects.requireNonNull(config, "config");
-        this.normalizedAllowedCollections = GlobMatcher.normalizePatterns(config.allowedCollections());
-        this.normalizedDeniedCollections = GlobMatcher.normalizePatterns(config.deniedCollections());
-        this.normalizedDeniedFields = GlobMatcher.normalizePatterns(config.deniedFields());
+        this.normalizedAllowedCollections = MongoGlobMatcher.normalizePatterns(config.allowedCollections());
+        this.normalizedDeniedCollections = MongoGlobMatcher.normalizePatterns(config.deniedCollections());
+        this.normalizedDeniedFields = MongoGlobMatcher.normalizePatterns(config.deniedFields());
     }
 
     @Override
@@ -86,28 +88,25 @@ public final class MongoAiSandboxRule implements MongoRule {
                     "Query allowlisted collections directly");
         }
 
-        // Collection allowlist / denylist check across primary + $lookup/$unionWith targets.
-        // Always block collection-less db.aggregate / admin commands in AI sandbox even when allowedCollections is empty.
         if (op.referencedCollections().isEmpty()) {
             return RuleResult.block(
                     "AI sandbox blocked collection-less operation",
                     "Target an explicitly allowlisted collection");
         }
         for (String coll : op.referencedCollections()) {
-            if (isSystemCollection(coll) || GlobMatcher.matchesNormalized(coll, normalizedDeniedCollections)) {
+            if (isSystemCollection(coll) || MongoGlobMatcher.matchesNormalized(coll, normalizedDeniedCollections)) {
                 return RuleResult.block(
                         "AI sandbox blocked access to denied/system collection '" + coll + "'",
                         "Query only approved non-sensitive collections");
             }
             if (!normalizedAllowedCollections.isEmpty()
-                    && !GlobMatcher.matchesNormalized(coll, normalizedAllowedCollections)) {
+                    && !MongoGlobMatcher.matchesNormalized(coll, normalizedAllowedCollections)) {
                 return RuleResult.block(
                         "AI sandbox blocked access to non-allowlisted collection '" + coll + "'",
                         "Add '" + coll + "' to db-optz.mongo.ai-sandbox.allowed-collections if permitted");
             }
         }
 
-        // Limit & Skip bounds on FIND and AGGREGATE.
         if (op.kind() == MongoOperationKind.FIND || op.kind() == MongoOperationKind.AGGREGATE) {
             if (op.limit() == null || op.limit() <= 0) {
                 return RuleResult.block(
@@ -142,8 +141,6 @@ public final class MongoAiSandboxRule implements MongoRule {
             }
         }
 
-        // Denied fields check: covers filters, aggregation $field references, distinct fieldName,
-        // projections, AND fails closed when FIND/AGGREGATE omits an explicit inclusion projection.
         if (!normalizedDeniedFields.isEmpty()) {
             for (String projected : op.projectedFields()) {
                 if (matchesDeniedField(projected, normalizedDeniedFields)) {
@@ -171,22 +168,22 @@ public final class MongoAiSandboxRule implements MongoRule {
         return RuleResult.PASS;
     }
 
-    private static boolean matchesDeniedField(String fieldPath, java.util.List<String> normalizedPatterns) {
+    private static boolean matchesDeniedField(String fieldPath, List<String> normalizedPatterns) {
         if (fieldPath == null || fieldPath.isEmpty()) {
             return false;
         }
-        if (GlobMatcher.matchesNormalized(fieldPath, normalizedPatterns)) {
+        if (MongoGlobMatcher.matchesNormalized(fieldPath, normalizedPatterns)) {
             return true;
         }
         int start = 0;
         int dot;
         while ((dot = fieldPath.indexOf('.', start)) >= 0) {
-            if (GlobMatcher.matchesNormalized(fieldPath.substring(start, dot), normalizedPatterns)) {
+            if (MongoGlobMatcher.matchesNormalized(fieldPath.substring(start, dot), normalizedPatterns)) {
                 return true;
             }
             start = dot + 1;
         }
-        return start > 0 && GlobMatcher.matchesNormalized(fieldPath.substring(start), normalizedPatterns);
+        return start > 0 && MongoGlobMatcher.matchesNormalized(fieldPath.substring(start), normalizedPatterns);
     }
 
     private static boolean isAllowedReadKind(MongoOperationKind kind) {

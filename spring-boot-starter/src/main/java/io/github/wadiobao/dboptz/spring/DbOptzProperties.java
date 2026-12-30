@@ -1,14 +1,7 @@
 package io.github.wadiobao.dboptz.spring;
 
-import io.github.wadiobao.dboptz.jdbc.metadata.JdbcMetadataExtractor;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
 import io.github.wadiobao.dboptz.kernel.api.Severity;
-import io.github.wadiobao.dboptz.sql.api.TransactionMonitorConfig;
-import io.github.wadiobao.dboptz.sql.api.explain.ExplainConfig;
-import io.github.wadiobao.dboptz.sql.api.parse.ParserConfig;
-import io.github.wadiobao.dboptz.sql.rule.lint.LargeInListRule;
-import io.github.wadiobao.dboptz.sql.rule.lint.LargeOffsetRule;
-import io.github.wadiobao.dboptz.sql.rule.lint.UnboundedSelectRule;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -66,8 +59,8 @@ public class DbOptzProperties {
     private Explain explain = new Explain();
 
     /**
-     * Unified configuration map for pluggable {@link io.github.wadiobao.dboptz.sql.api.pack.RulePack}
-     * modules keyed by pack ID (for example {@code db-optz.packs.saas.*},
+     * Unified configuration map for pluggable {@code RulePack} / {@code MongoRulePack} modules
+     * keyed by pack ID (for example {@code db-optz.packs.saas.*},
      * {@code db-optz.packs.ai-sandbox.*}, {@code db-optz.packs.fintech.*}).
      */
     private Map<String, Map<String, Object>> packs = new LinkedHashMap<>();
@@ -255,9 +248,9 @@ public class DbOptzProperties {
 
     public static class Lint {
 
-        private long largeOffset = LargeOffsetRule.DEFAULT_MAX_OFFSET;
-        private long unboundedSelectRows = UnboundedSelectRule.DEFAULT_MIN_ESTIMATED_ROWS;
-        private int largeInList = LargeInListRule.DEFAULT_MAX_ITEMS;
+        private long largeOffset = 1_000L;
+        private long unboundedSelectRows = 100_000L;
+        private int largeInList = 100;
 
         public long getLargeOffset() {
             return largeOffset;
@@ -287,8 +280,8 @@ public class DbOptzProperties {
     public static class Metadata {
 
         private boolean enabled = true;
-        private Duration cacheTtl = JdbcMetadataExtractor.DEFAULT_CACHE_TTL;
-        private long maxCacheSize = JdbcMetadataExtractor.DEFAULT_MAX_CACHE_SIZE;
+        private Duration cacheTtl = Duration.ofMinutes(5);
+        private long maxCacheSize = 1_000L;
         private boolean warmupTaggedTables = false;
 
         public boolean isEnabled() {
@@ -326,18 +319,16 @@ public class DbOptzProperties {
 
     public static class Explain {
 
-        private static final ExplainConfig DEFAULTS = ExplainConfig.defaults();
-
-        private boolean enabled = DEFAULTS.enabled();
-        private int maxConcurrency = DEFAULTS.maxConcurrency();
-        private double sampleRate = DEFAULTS.sampleRate();
-        private int maxPerMinute = DEFAULTS.maxPerMinute();
-        private Duration dedupeTtl = DEFAULTS.dedupeTtl();
-        private long minRowsThreshold = DEFAULTS.minRowsThreshold();
-        private Duration statementTimeout = DEFAULTS.statementTimeout();
-        private double highCostSortThreshold = DEFAULTS.highCostSortThreshold();
-        private long nestedLoopMinRows = DEFAULTS.nestedLoopMinRows();
-        private double staleStatsDriftFactor = DEFAULTS.staleStatsDriftFactor();
+        private boolean enabled = false;
+        private int maxConcurrency = 2;
+        private double sampleRate = 0.10;
+        private int maxPerMinute = 30;
+        private Duration dedupeTtl = Duration.ofMinutes(10);
+        private long minRowsThreshold = 1_000L;
+        private Duration statementTimeout = Duration.ofMillis(500);
+        private double highCostSortThreshold = 500.0;
+        private long nestedLoopMinRows = 10_000L;
+        private double staleStatsDriftFactor = 10.0;
 
         public boolean isEnabled() {
             return enabled;
@@ -418,20 +409,6 @@ public class DbOptzProperties {
         public void setStaleStatsDriftFactor(double staleStatsDriftFactor) {
             this.staleStatsDriftFactor = staleStatsDriftFactor;
         }
-
-        public ExplainConfig toExplainConfig() {
-            return new ExplainConfig(
-                    enabled,
-                    maxConcurrency,
-                    sampleRate,
-                    maxPerMinute,
-                    dedupeTtl,
-                    minRowsThreshold,
-                    statementTimeout,
-                    highCostSortThreshold,
-                    nestedLoopMinRows,
-                    staleStatsDriftFactor);
-        }
     }
 
     public static class Audit {
@@ -458,12 +435,10 @@ public class DbOptzProperties {
 
     public static class Parser {
 
-        private static final ParserConfig DEFAULTS = ParserConfig.defaults();
-
-        private int maxSqlLength = DEFAULTS.maxSqlLength();
-        private Duration parseTimeout = DEFAULTS.parseTimeout();
-        private long cacheMaxWeight = DEFAULTS.cacheMaxWeight();
-        private Duration cacheExpireAfterAccess = DEFAULTS.cacheExpireAfterAccess();
+        private int maxSqlLength = 100_000;
+        private Duration parseTimeout = Duration.ofSeconds(2);
+        private long cacheMaxWeight = 8_000_000L;
+        private Duration cacheExpireAfterAccess = Duration.ofHours(1);
         private List<String> pureFunctions = new ArrayList<>();
 
         public int getMaxSqlLength() {
@@ -505,12 +480,6 @@ public class DbOptzProperties {
         public void setPureFunctions(List<String> pureFunctions) {
             this.pureFunctions = pureFunctions;
         }
-
-        public ParserConfig toParserConfig() {
-            ParserConfig base = new ParserConfig(
-                    maxSqlLength, parseTimeout, cacheMaxWeight, cacheExpireAfterAccess);
-            return pureFunctions.isEmpty() ? base : base.withPureFunctions(pureFunctions);
-        }
     }
 
     public static class DataSourceOptions {
@@ -547,12 +516,10 @@ public class DbOptzProperties {
 
     public static class Transaction {
 
-        private static final TransactionMonitorConfig DEFAULTS = TransactionMonitorConfig.defaults();
-
-        private boolean enabled = DEFAULTS.enabled();
-        private int nPlusOneThreshold = DEFAULTS.nPlusOneThreshold();
-        private Duration maxDuration = DEFAULTS.maxTransactionDuration();
-        private int maxStatements = DEFAULTS.maxStatementsPerTransaction();
+        private boolean enabled = true;
+        private int nPlusOneThreshold = 10;
+        private Duration maxDuration = Duration.ofSeconds(5);
+        private int maxStatements = 100;
 
         public boolean isEnabled() {
             return enabled;
@@ -584,10 +551,6 @@ public class DbOptzProperties {
 
         public void setMaxStatements(int maxStatements) {
             this.maxStatements = maxStatements;
-        }
-
-        public TransactionMonitorConfig toTransactionMonitorConfig() {
-            return new TransactionMonitorConfig(enabled, nPlusOneThreshold, maxDuration, maxStatements);
         }
     }
 

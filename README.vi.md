@@ -2,19 +2,20 @@
 
 # db-optz
 
-**Thư viện bảo vệ SQL theo nguyên tắc fail-closed, kiểm tra anti-pattern hiệu năng PostgreSQL, rewrite SQL có chứng minh an toàn và phân tích `EXPLAIN (FORMAT JSON)` bất đồng bộ cho Java 17+ & Spring Boot 3.**
+**Tường lửa bảo mật CSDL đa mô hình (PostgreSQL & MongoDB), phòng thủ Anti-IDOR thời gian thực, linter hiệu năng, bộ rewrite SQL an toàn và phân tích `EXPLAIN` bất đồng bộ cho Java 17+ & Spring Boot 3.**
 
 [![CI](https://github.com/wadiobao/db-optz/actions/workflows/ci.yml/badge.svg)](https://github.com/wadiobao/db-optz/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.wadiobao/db-optz-spring-boot-starter?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.wadiobao/db-optz-spring-boot-starter)
 [![Javadoc](https://img.shields.io/badge/Javadoc-GitHub%20Pages-0A66C2?logo=openjdk&logoColor=white)](https://wadiobao.github.io/db-optz/)
 [![Java](https://img.shields.io/badge/Java-17%2B-ED8B00?logo=openjdk&logoColor=white)](https://adoptium.net/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![MongoDB](https://img.shields.io/badge/MongoDB-5%20%7C%206%20%7C%207%20%7C%208-00684A?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 [English](README.md) | **Tiếng Việt**
 
-[Bắt đầu nhanh](#bắt-đầu-nhanh-2-phút) • [Domain Packs](#các-gói-luật-đa-domain-rule-packs) • [Kiến trúc & SPI](#kiến-trúc--độc-lập-spi) • [Benchmark](#hiệu-năng--bộ-nhớ) • [Danh sách Rule](docs/rules.md) • [Demo](#chạy-demo-full-stack)
+[Bắt đầu nhanh](#bắt-đầu-nhanh-2-phút) • [MongoDB NoSQL](#quản-trị-nosql-mongodb) • [Anti-IDOR](#phòng-thủ-anti-idor-xuyên-sql--mongodb) • [Domain Packs](#các-gói-luật-đa-domain-rule-packs) • [Kiến trúc & SPI](#kiến-trúc--độc-lập-spi) • [Benchmark](#hiệu-năng--bộ-nhớ) • [Danh sách Rule](docs/rules.md) • [Demo](#chạy-demo-polyglot-full-stack)
 
 </div>
 
@@ -22,44 +23,61 @@
 
 ## Tại sao chọn `db-optz`?
 
-Phần lớn sự cố SQL nghiêm trọng lọt qua code review vì truy vấn do ORM tự sinh, kiểu dữ liệu thật của tham số `?`, cấu trúc chỉ mục trên PostgreSQL và vòng lặp N+1 chỉ xuất hiện **lúc chạy thật (runtime)**. `db-optz` bọc trực tiếp JDBC `DataSource` trong tiến trình với chi phí **~1.7 µs** và không thêm bước nhảy mạng:
+Phần lớn sự cố CSDL nghiêm trọng lọt qua phân tích tĩnh và code review vì truy vấn ORM tự sinh, kiểu tham số JDBC `?`, pipeline lười `FindIterable` của MongoDB, chỉ mục thật và vòng lặp N+1 chỉ xuất hiện **lúc chạy thật (runtime)**. `db-optz` chặn trực tiếp trong tiến trình tại tầng driver (`SmartDataSourceProxy` **~1.7 µs** cho JDBC, `SmartMongoClientProxy` cho MongoDB) với **0 bước nhảy mạng**:
 
-- **Bảo vệ Fail-Closed trước khi chạm DB:** Chặn `DELETE`/`UPDATE` thiếu `WHERE` hoặc dùng hằng đúng (`1 = 1`, `NOT false`), multi-statement injection, hàm nguy hiểm (`pg_sleep`, `pg_read_file`) và SQL không phân tích được (`SO001`–`SO003`).
-- **Trí tuệ hiệu năng độc quyền tầng JDBC:** Phát hiện ép kiểu ngầm làm hỏng B-Tree index (đối chiếu `ParamType` của `PreparedStatement` với catalog PostgreSQL), vi phạm cột dẫn đầu composite index, khóa ngoại thiếu index, `SELECT` không giới hạn, vòng lặp N+1, transaction mở quá lâu / `idle in transaction`, và 5 tín hiệu từ `EXPLAIN (FORMAT JSON)` (tuyệt đối không chạy `ANALYZE`).
-- **Giám sát Zero-Literal & Kill-Switch tức thì:** Chỉ ghi mã băm SHA-256 (an toàn PCI-DSS/GDPR), xuất JSON audit cho SIEM (sự kiện thay đổi cấu hình và bypass không bao giờ bị tiết lưu log), cho phép tắt khẩn cấp hoặc hạ bậc từng luật trong < 1 giây qua `/actuator/dboptz` và `@DbOptzBypass` có kiểm toán.
-- **Microkernel + Domain Rule Packs cắm-là-chạy:** Dễ dàng gắn thêm gói cho [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md) và [Fintech](packs/fintech/README.md) — cấu hình qua YAML hoặc thẻ ngữ nghĩa PostgreSQL `COMMENT ON TABLE / COLUMN` (`@dboptz:*`).
-- **Chặn lỗi ngay trên CI (Shift-Left):** Đánh đỏ Pull Request tự động khi test phát sinh N+1 hoặc ép kiểu ngầm với `@AssertDbOptzClean` (`db-optz-junit`).
+- **Bảo vệ Fail-Closed đa mô hình (SQL & NoSQL):** Chặn xóa/sửa thiếu điều kiện hoặc hằng đúng (`1 = 1`, `$or: [..., {$nor: []}]`), SQL multi-statement injection, JavaScript phía server trên MongoDB (`$where`, `$function`, `$accumulator`), tấn công DoS BSON DAG/độ sâu trước Codec, và cú pháp bất định *trước khi* chạm PostgreSQL/MongoDB (`GuardViolation`).
+- **Phòng thủ Anti-IDOR thời gian thực xuyên CSDL (`OptzTenantContext`):** Gắn tenant đã xác thực 1 lần ở tầng Filter; `db-optz` tự đối chiếu tham số JDBC `?` (gồm cả `addBatch()`), literal SQL (qua SHA-256), và bộ lọc/ghi BSON trên MongoDB **tại chỗ trong RAM mà tuyệt đối không ghi dữ liệu thật ra log**.
+- **Trí tuệ hiệu năng độc quyền tầng Driver:** Phát hiện ép kiểu ngầm JDBC (`ParamType` vs `pg_attribute`), vi phạm cột dẫn đầu composite index, khóa ngoại thiếu index, `$regex` không neo/`i`/`m` trên MongoDB, `OFFSET`/`.skip()` sâu, vòng lặp N+1 (cả SQL & MongoDB), giao dịch mở quá lâu / `idle in transaction`, và phân tích `EXPLAIN` nền không thực thi thật (`EXPLAIN (FORMAT JSON)` trên PostgreSQL + phễu 5 cổng `QUERY_PLANNER` cho Classic/SBE/Sharded/Aggregate trên MongoDB 5–8).
+- **Giám sát Zero-Literal & Mặt phẳng Điều khiển hợp nhất:** Chỉ ghi dấu vân tay SHA-256 (an toàn PCI-DSS/GDPR), xuất JSON audit SIEM, và dùng chung **1 endpoint `/actuator/dboptz`** điều khiển sống Kill-Switch / Dry-Run / chế độ từng luật cho **cả SQL lẫn MongoDB** (mặc định khóa thao tác ghi bằng `db-optz.actuator.allow-write=false`).
+- **Microkernel + Domain Rule Packs cắm-là-chạy:** Cắm thêm gói [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), [Fintech](packs/fintech/README.md) và [MongoDB NoSQL](nosql/mongo/README.md) — kèm cổng CI `@AssertDbOptzClean` (`db-optz-junit`).
 
 ```mermaid
 flowchart LR
-    App["Ứng dụng Spring Boot / JDBC"] --> Proxy["SmartDataSourceProxy\n(~1.7 µs hot path)"]
-    Proxy --> Engine["RuleEngine (Fail-Closed Guards + Lints)\n+ Giám sát N+1 / Transaction theo Connection"]
-    Engine -->|Chặn: SO001–SO003| Reject["SqlGuardViolationException\n(Chưa chạm DB)"]
-    Engine -->|Hợp lệ| PG[("PostgreSQL 15–17")]
-    Proxy -.->|Nền Bất đồng bộ| Meta["JdbcMetadataExtractor\n(pg_catalog + thẻ @dboptz:*)"]
-    Proxy -.->|Phễu 5 cổng Backpressure| Explain["AsyncExplainAnalyzer\n(Chỉ EXPLAIN JSON, không ANALYZE)"]
+    App["Ứng dụng Spring Boot / Java\n(OptzTenantContext · OptzBypass)"] --> SQLP["SmartDataSourceProxy\n(JDBC · ~1.7 µs)"]
+    App --> MongoP["SmartMongoClientProxy\n(Proxy 5 tầng Lazy Gate)"]
+    SQLP --> SQLE["SQL RuleEngine + Packs\n+ N+1 / Transaction theo Connection"]
+    MongoP --> MongoE["MongoRuleEngine (8 Luật lõi + Packs)\n+ Pre-Codec DoS + BSON Shape"]
+    SQLE -->|Chặn| Reject["GuardViolation\n(Chưa chạm DB · 0 I/O)"]
+    MongoE -->|Chặn| Reject
+    SQLE -->|Hợp lệ| PG[("PostgreSQL 15–17")]
+    MongoE -->|Hợp lệ| MG[("MongoDB 5–8")]
+    SQLE -.-> Kernel["db-optz-kernel (Thuần JDK)\nRuntimeControl (/actuator/dboptz) · SIEM · Micrometer"]
+    MongoE -.-> Kernel
 ```
 
 ---
 
 ## Bắt đầu nhanh (< 2 phút)
 
-### 1. Thêm Spring Boot Starter
+### 1. Chọn Plugin theo Kiến trúc 2 Trục (Two-Axis Plugin Architecture)
 
-Đã phát hành trên **Maven Central** (không cần khai báo `<repositories>`):
+`db-optz-spring-boot-starter` là **starter thuần kernel** (0 SQL/JSqlParser, 0 MongoDB, 0 Domain Pack). Chỉ cần cắm thêm **Plugin Database** và **Domain Pack** đúng với hệ thống của bạn:
 
-**Maven**
+| Nhu cầu dự án | Dependencies cần thêm |
+|---|---|
+| **Chỉ dùng PostgreSQL** (0 MongoDB) | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` |
+| **Chỉ dùng MongoDB** (0 SQL / JSqlParser) | `db-optz-spring-boot-starter` + `db-optz-mongo` |
+| **Đa DB (PostgreSQL + MongoDB)** | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` + `db-optz-mongo` |
+| **+ Domain Packs tùy chọn** (tự nhận qua `ServiceLoader`) | `db-optz-pack-saas` (SQL + Mongo), `db-optz-pack-ai-sandbox` (SQL + Mongo), `db-optz-pack-fintech` (SQL) |
+
+**Maven (Ví dụ PostgreSQL)**
 ```xml
 <dependency>
   <groupId>io.github.wadiobao</groupId>
   <artifactId>db-optz-spring-boot-starter</artifactId>
-  <version>0.4.0</version>
+  <version>0.5.0-SNAPSHOT</version>
+</dependency>
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>db-optz-dialect-postgres</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
 </dependency>
 ```
 
 **Gradle (Kotlin DSL)**
 ```kotlin
-implementation("io.github.wadiobao:db-optz-spring-boot-starter:0.4.0")
+implementation("io.github.wadiobao:db-optz-spring-boot-starter:0.5.0-SNAPSHOT")
+implementation("io.github.wadiobao:db-optz-dialect-postgres:0.5.0-SNAPSHOT")
 ```
 
 ### 2. Cấu hình tối thiểu trong `application.yml`
@@ -145,15 +163,84 @@ db-optz:
 
 ---
 
-## Các Gói luật Đa Domain (Rule Packs)
+## Quản trị NoSQL MongoDB
 
-Các luật nghiệp vụ chuyên ngành được tách thành từng module độc lập (chỉ phụ thuộc duy nhất `db-optz-sql-core`), tự đăng ký qua `java.util.ServiceLoader` và cấu hình đồng nhất dưới `db-optz.packs.<id>.*` (kiểm tra fail-fast khi trùng mã gói hoặc sai cờ boolean, kèm log `WARN` lúc khởi động nếu luật `GUARD` chưa đặt chế độ `ENFORCE`):
+Chỉ cần thêm `db-optz-mongo` cùng `db-optz-spring-boot-starter` — **0 SQL, 0 `jsqlparser`, 0 JDBC** bị kéo vào dự án. Chỉ thêm `db-optz-pack-saas` hoặc `db-optz-pack-ai-sandbox` nếu bạn cần Multi-Tenant Anti-IDOR hoặc AI Sandbox trên MongoDB (tự phát hiện qua `MongoRulePack` SPI; nếu bật trong YAML mà thiếu JAR pack thì hệ thống fail-fast ngay lúc khởi động):
 
-| Gói Domain | Artifact | Luật cốt lõi | Tài liệu chi tiết |
-|---|---|---|---|
-| **Multi-Tenant SaaS** | `db-optz-pack-saas` | `GUARD_TENANT_ISOLATION` (kiểm tra từng thực thể bảng trong CTE/subquery/self-join/join), `GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
-| **AI / Text-to-SQL Sandbox** | `db-optz-pack-ai-sandbox` | `GUARD_AI_SANDBOX` (chỉ đọc + ép `LIMIT <= maxRows` tầng ngoài + chặn hàm DoS & system catalog), `GUARD_COMPLEXITY_BUDGET` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
-| **Fintech & Banking** | `db-optz-pack-fintech` | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS` (gồm `TABLE`, `RETURNING *`, chiếu nguyên dòng) | [packs/fintech/README.md](packs/fintech/README.md) |
+```xml
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>db-optz-spring-boot-starter</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
+</dependency>
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>db-optz-mongo</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
+</dependency>
+<!-- Tùy chọn thêm Domain Pack đa-DB -->
+<dependency>
+  <groupId>io.github.wadiobao</groupId>
+  <artifactId>db-optz-pack-saas</artifactId>
+  <version>0.5.0-SNAPSHOT</version>
+</dependency>
+```
+
+```yaml
+db-optz:
+  rules:
+    MONGO_GUARD_EMPTY_FILTER_WRITE: ENFORCE
+    MONGO_GUARD_NO_SERVER_JS: ENFORCE
+    MONGO_GUARD_TENANT_ISOLATION: ENFORCE
+    MONGO_GUARD_AI_SANDBOX: ENFORCE
+  mongo:
+    enabled: true
+    tenant:
+      enabled: true
+      tenant-field: tenantId
+      verify-tenant-context: true
+      tenant-collections: [customer_profiles, orders]
+    ai-sandbox:
+      enabled: true
+      max-rows: 100
+      denied-fields: [passwordHash, apiSecret, "*_secret", "*_token"]
+    explain:
+      enabled: true
+      sample-rate: 0.1           # Phễu 5 cổng QUERY_PLANNER (Classic / SBE / Sharded / Aggregate)
+```
+
+Xem chi tiết bộ luật lõi MongoDB & `MongoRulePack` SPI tại [nosql/mongo/README.md](nosql/mongo/README.md).
+
+---
+
+## Phòng thủ Anti-IDOR xuyên SQL & MongoDB
+
+Kiểm tra cấu trúc chỉ chứng minh được câu lệnh *có viết* `WHERE tenant_id = ?` hoặc `{ tenantId: ? }`, nhưng không ngăn được tấn công IDOR ngang khi Tenant A cố tình truyền mã của Tenant B. Gắn `OptzTenantContext` 1 lần ở Filter xác thực để bảo vệ đồng thời **cả PostgreSQL lẫn MongoDB** mà không ghi giá trị thật ra log:
+
+```java
+@Component
+public class TenantContextFilter extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        try (OptzTenantContext.Scope ignored = OptzTenantContext.open(resolveTenantFromJwt(req))) {
+            chain.doFilter(req, res);
+        }
+    }
+}
+```
+
+---
+
+## Các Gói luật Đa Domain (Polyglot Rule Packs)
+
+Các luật nghiệp vụ chuyên ngành được đóng gói độc lập với dependency `<optional>true</optional>` cho từng engine DB (thêm pack không bao giờ kéo nhầm engine DB bạn không dùng), tự đăng ký qua `java.util.ServiceLoader` (`RulePack` + `MongoRulePack`) với cơ chế fail-fast khi khởi động:
+
+| Gói Domain | Artifact | Hỗ trợ DB | Luật cốt lõi | Tài liệu chi tiết |
+|---|---|---|---|---|
+| **Multi-Tenant SaaS** | `db-optz-pack-saas` | SQL + MongoDB | `GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_TENANT_ISOLATION`, `MONGO_GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
+| **AI / Text-to-Query Sandbox** | `db-optz-pack-ai-sandbox` | SQL + MongoDB | `GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`, `MONGO_GUARD_AI_SANDBOX` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
+| **Fintech & Banking** | `db-optz-pack-fintech` | SQL | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS`, `GUARD_BALANCE_ATOMIC_UPDATE`, `GUARD_PII_BULK_EXPORT`, `AUDIT_PII_READ` | [packs/fintech/README.md](packs/fintech/README.md) |
 
 ### Gắn thẻ Ngữ nghĩa trực tiếp trên PostgreSQL (`COMMENT ON TABLE / COLUMN`)
 
@@ -180,10 +267,10 @@ Bật `db-optz.metadata.warmup-tagged-tables: true` để tự động nạp tr�
 | `db-optz-sql-core` | Cổng phân tích cú pháp SQL (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), `RuleEngine` fail-closed, bộ luật SQL phổ quát và `SafeSqlRewriter` |
 | `db-optz-jdbc-proxy` | `SmartDataSourceProxy`, `JdbcMetadataExtractor` bất đồng bộ SWR (`MetadataDialect` SPI), `ConnectionTransactionTracker`, và `AsyncExplainAnalyzer` 5 cổng điều áp (`ExplainDialect` SPI) |
 | `db-optz-dialect-postgres` | Provider PostgreSQL cho `SqlDialect`, `MetadataDialect` (`pg_catalog` + nạp trước `@dboptz:*` / `@sqloptz:*`), và `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), tự đăng ký qua `META-INF/services/` |
-| `db-optz-mongo` | Adapter NoSQL bản địa cho MongoDB chỉ phụ thuộc `db-optz-kernel` (`SmartMongoClientProxy`, bộ phân tích BSON zero-literal, chống IDOR với `OptzTenantContext`, AI Sandbox, N+1, và 5-gate async `QUERY_PLANNER` `COLLSCAN` — [nosql/mongo/README.md](nosql/mongo/README.md)) |
+| `db-optz-mongo` | Plugin NoSQL bản địa cho MongoDB chỉ phụ thuộc `db-optz-kernel` (`SmartMongoClientProxy`, 8 luật phổ quát, `MongoRulePack` SPI, phân tích BSON zero-literal, N+1, và 5-gate async `QUERY_PLANNER` `COLLSCAN` — [nosql/mongo/README.md](nosql/mongo/README.md)) |
 | `db-optz-micrometer` | Adapter Micrometer dùng chung cho mọi DB (`MicrometerOptzMetrics`), chỉ phụ thuộc `db-optz-kernel` |
-| `db-optz-pack-*` | Các gói luật domain (`fintech`, `saas`, `ai-sandbox`) chỉ phụ thuộc duy nhất `db-optz-sql-core` |
-| `db-optz-spring-boot-starter` | Auto-config Spring Boot 3 tách lớp (`DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration` + `DbOptzMongoAutoConfiguration` tùy chọn), tự phát hiện `RulePack`, `/actuator/dboptz` hợp nhất, AOP `@DbOptzBypass`, tự unwrap Flyway/Liquibase |
+| `db-optz-pack-*` | Các plugin gói luật domain đa-DB (`saas` SQL+Mongo, `ai-sandbox` SQL+Mongo, `fintech` SQL) dùng dependency `<optional>true</optional>` cho từng engine |
+| `db-optz-spring-boot-starter` | Starter Spring Boot 3 thuần kernel (`db-optz-kernel` + `db-optz-micrometer`; `DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration` tùy chọn + `DbOptzMongoAutoConfiguration` tùy chọn), tự phát hiện `RulePack`/`MongoRulePack`, `/actuator/dboptz` hợp nhất, AOP `@DbOptzBypass`, tự unwrap Flyway/Liquibase |
 | `db-optz-junit` | JUnit 5 Extension (`@AssertDbOptzClean`) đánh đỏ CI sớm, chỉ phụ thuộc `db-optz-kernel` |
 
 **Các cổng mở rộng SPI (không cần sửa code lõi):**
@@ -196,23 +283,29 @@ Bật `db-optz.metadata.warmup-tagged-tables: true` để tự động nạp tr�
 
 ## Ví dụ sử dụng cốt lõi
 
-### Bắt lỗi truy vấn bị chặn tập trung (`@RestControllerAdvice`)
+### Bắt lỗi truy vấn bị chặn tập trung (`@RestControllerAdvice` — Dùng chung SQL + MongoDB)
+
+Cả `SqlGuardViolationException` và `MongoGuardViolationException` đều triển khai `GuardViolation`:
 
 ```java
 @RestControllerAdvice
-public class SqlGuardExceptionHandler {
+public class DbGuardExceptionHandler {
 
-    @ExceptionHandler(DataAccessException.class)
-    public ResponseEntity<Map<String, Object>> handleSqlGuard(DataAccessException ex) {
-        if (ex.getRootCause() instanceof SqlGuardViolationException v) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
-                    "code", v.getSQLState(),         // SO001 | SO002 | SO003
-                    "rule", v.getRuleId(),
-                    "statementId", v.getStatementId(), // mã băm SHA-256 an toàn, không lộ SQL
-                    "message", v.getMessage()
-            ));
+    @ExceptionHandler({DataAccessException.class, MongoGuardViolationException.class})
+    public ResponseEntity<Map<String, Object>> handleDbGuard(Exception ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof GuardViolation v) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                        "engine", v.getEngine(),           // "sql" | "mongodb"
+                        "rule", v.getRuleId(),
+                        "statementId", v.getStatementId(), // mã băm SHA-256 an toàn, không lộ dữ liệu thật
+                        "message", cur.getMessage()
+                ));
+            }
+            cur = cur.getCause();
         }
-        throw ex;
+        throw (ex instanceof RuntimeException re) ? re : new RuntimeException(ex);
     }
 }
 ```
@@ -246,7 +339,7 @@ curl -X POST http://localhost:8080/actuator/dboptz -H "Content-Type: application
 ```
 
 > [!WARNING]
-> **Bảo mật — Bắt buộc khóa chặt `/actuator/dboptz` trên production:** Bất kỳ ai gọi được `POST /actuator/dboptz` đều có thể tắt toàn bộ lớp bảo vệ database (`{"enabled": false}`) hoặc hạ bậc luật về `OBSERVE`. Tuyệt đối không mở endpoint này ra Internet công khai: hãy khóa bằng **Spring Security** (chỉ cho role quản trị/SRE qua `EndpointRequest.to("dboptz")`) và/hoặc cô lập Actuator trên cổng management nội bộ (`management.server.port=8081`, `management.server.address=127.0.0.1`).
+> **Bảo mật — Bắt buộc khóa chặt `/actuator/dboptz` trên production:** Thao tác ghi `POST /actuator/dboptz` mặc định **được tắt sẵn** (`db-optz.actuator.allow-write: false`) để tránh mở kill-switch ngoài ý muốn. Khi bật `allow-write: true`, hãy khóa chặt endpoint bằng **Spring Security** (chỉ role quản trị/SRE qua `EndpointRequest.to("dboptz")`) và/hoặc cô lập Actuator trên cổng management nội bộ (`management.server.port=8081`, `management.server.address=127.0.0.1`).
 
 ### Cổng chất lượng trên CI (`db-optz-junit`)
 
@@ -341,21 +434,28 @@ Xem chi tiết từng luật, mức độ và cấu hình tại [docs/rules.md](
 | **Core Lints (`LINT`)** | `LINT_SELECT_STAR`, `LINT_LEADING_WILDCARD`, `LINT_LARGE_OFFSET`, `LINT_FUNCTION_ON_INDEXED_COLUMN`, `LINT_IMPLICIT_TYPE_CAST`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST` |
 | **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `GUARD_LONG_TRANSACTION` |
 | **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS` |
-| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
+| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
+| **MongoDB NoSQL (`db-optz-mongo`)** | [11 Luật MongoDB](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT` |
 
 ---
 
-## Chạy Demo Full-Stack
+## Chạy Demo Polyglot Full-Stack
 
-Khởi chạy trọn bộ PostgreSQL 16 + Backend Spring Boot 3 + Giao diện Next.js chỉ bằng 1 lệnh:
+Giao diện tương tác song ngữ (**VI / EN**) trình diễn **20 kịch bản thực tế** trên **Hibernate ORM, Spring Data JPA, Native SQL, Raw JDBC và MongoDB 7/8**, hỗ trợ thử nhanh 1-click, đổi ngữ cảnh `OptzTenantContext` Anti-IDOR (`Tenant 1 ↔ Tenant 2`), bật/tắt chế độ luật & `Dry-Run` ngay tại chỗ, đối chiếu Không/Có `db-optz`, soi lược đồ PG/Mongo và `SafeSqlRewriter` Playground.
 
-```bash
-cd demo
-docker compose up --build
-```
+- **Cách 1 — Dùng DB PostgreSQL & MongoDB sẵn có trên máy (mặc định, 0 image DB mới):**
+  ```bash
+  cd demo
+  cp .env.example .env   # điền user/pass DB máy bạn; tự động seed schema & collection lần đầu
+  docker compose up --build
+  ```
+- **Cách 2 — Tự dựng container DB cô lập (`postgres:16-alpine` + `mongo:7`):**
+  ```bash
+  cd demo
+  docker compose -f docker-compose.yml -f docker-compose.local-db.yml up --build
+  ```
 
-- **Dashboard:** http://localhost:3000 (kịch bản Guard/Lint/EXPLAIN một chạm, SQL Playground, xem trước `SafeSqlRewriter`, luồng Findings & SIEM JSON trực tiếp)
-- **Backend API:** http://localhost:8080
+- **Dashboard:** http://localhost:3000 • **Backend API:** http://localhost:8080 • Xem [demo/README.md](demo/README.md)
 
 ---
 

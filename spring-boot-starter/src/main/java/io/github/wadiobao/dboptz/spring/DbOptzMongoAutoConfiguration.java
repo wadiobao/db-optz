@@ -7,24 +7,25 @@ import io.github.wadiobao.dboptz.kernel.api.ExplainMetrics;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.kernel.api.cache.OptzCacheFactory;
+import io.github.wadiobao.dboptz.kernel.api.pack.RulePackConfig;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
 import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
 import io.github.wadiobao.dboptz.mongo.api.MongoConfig;
 import io.github.wadiobao.dboptz.mongo.api.MongoExplainConfig;
 import io.github.wadiobao.dboptz.mongo.api.MongoRule;
+import io.github.wadiobao.dboptz.mongo.api.pack.MongoRulePack;
+import io.github.wadiobao.dboptz.mongo.api.pack.MongoRulePackLoader;
 import io.github.wadiobao.dboptz.mongo.engine.MongoOperationTracker;
 import io.github.wadiobao.dboptz.mongo.engine.MongoRuleEngine;
 import io.github.wadiobao.dboptz.mongo.engine.MongoRuleRegistry;
 import io.github.wadiobao.dboptz.mongo.explain.MongoAsyncExplainAnalyzer;
 import io.github.wadiobao.dboptz.mongo.proxy.SmartMongoClientProxy;
-import io.github.wadiobao.dboptz.mongo.rule.MongoAiSandboxRule;
 import io.github.wadiobao.dboptz.mongo.rule.MongoReadOnlyGuardRule;
-import io.github.wadiobao.dboptz.mongo.rule.MongoTenantInsertRequiredRule;
-import io.github.wadiobao.dboptz.mongo.rule.MongoTenantIsolationRule;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -50,10 +51,11 @@ import org.springframework.util.ClassUtils;
  *
  * <p>Activates strictly when BOTH {@code com.mongodb.client.MongoClient} and
  * {@code io.github.wadiobao.dboptz.mongo.proxy.SmartMongoClientProxy} are present on the
- * classpath, wiring {@link MongoRuleRegistry} (contributing Mongo rules to shared validation and
- * {@code /actuator/dboptz}), {@link MongoAsyncExplainAnalyzer}, {@link MongoOperationTracker},
- * {@link MongoRuleEngine}, and an idempotent {@link BeanPostProcessor} wrapping {@link MongoClient}
- * (plus Spring Data {@link MongoDatabaseFactory} when present).
+ * classpath, wiring core MongoDB guards/lints, auto-discovered {@link MongoRulePack} plugins
+ * ({@code db-optz-pack-saas}, {@code db-optz-pack-ai-sandbox}), {@link MongoAsyncExplainAnalyzer},
+ * {@link MongoOperationTracker}, {@link MongoRuleEngine}, and an idempotent
+ * {@link BeanPostProcessor} wrapping {@link MongoClient} (plus Spring Data
+ * {@link MongoDatabaseFactory} when present).
  *
  * @since 0.5.0
  */
@@ -64,6 +66,12 @@ import org.springframework.util.ClassUtils;
 })
 @Conditional(DbOptzMongoAutoConfiguration.MongoEnabledCondition.class)
 public class DbOptzMongoAutoConfiguration {
+
+    static final String RULE_TENANT_ISOLATION = "MONGO_GUARD_TENANT_ISOLATION";
+    static final String RULE_TENANT_INSERT_REQUIRED = "MONGO_GUARD_TENANT_INSERT_REQUIRED";
+    static final String RULE_AI_SANDBOX = "MONGO_GUARD_AI_SANDBOX";
+    static final String PACK_SAAS_ID = "saas";
+    static final String PACK_AI_SANDBOX_ID = "ai-sandbox";
 
     static final class MongoEnabledCondition extends AllNestedConditions {
 
@@ -139,30 +147,64 @@ public class DbOptzMongoAutoConfiguration {
             DbOptzProperties properties,
             MongoConfig mongoConfig,
             ModeResolver modeResolver,
+            ObjectProvider<MongoRulePack> mongoRulePacksProvider,
             ObjectProvider<MongoRule> customMongoRulesProvider) {
-        boolean forceReadOnly = isMongoReadOnlyConfigured(properties, modeResolver);
-        List<MongoRule> custom = customMongoRulesProvider.orderedStream().toList();
-        MongoRuleRegistry registry = MongoRuleRegistry.fromConfig(mongoConfig, forceReadOnly, custom);
+        Map<String, MongoRulePack> packs = discoverMongoPacks(mongoRulePacksProvider);
 
-        // Fail fast if a user explicitly sets ENFORCE on an optional Mongo security guard that is disabled.
+        // Fail fast if a domain security pack is enabled in YAML but its plugin JAR is missing (prevents silent fail-open).
+        if (mongoConfig.tenant().enabled() && !packs.containsKey(PACK_SAAS_ID)) {
+            throw new IllegalStateException(
+                    "db-optz.mongo.tenant.enabled=true requires the SaaS pack plugin on the classpath "
+                            + "(add io.github.wadiobao:db-optz-pack-saas) to prevent silent fail-open");
+        }
+        if (mongoConfig.aiSandbox().enabled() && !packs.containsKey(PACK_AI_SANDBOX_ID)) {
+            throw new IllegalStateException(
+                    "db-optz.mongo.ai-sandbox.enabled=true requires the AI Sandbox pack plugin on the classpath "
+                            + "(add io.github.wadiobao:db-optz-pack-ai-sandbox) to prevent silent fail-open");
+        }
+
+        // Fail fast if a user explicitly sets ENFORCE on an optional Mongo security guard that is disabled or missing its pack.
         if (properties.getRules() != null) {
             for (Map.Entry<String, Mode> entry : properties.getRules().entrySet()) {
                 if (entry.getKey() == null || entry.getValue() != Mode.ENFORCE) {
                     continue;
                 }
                 String norm = entry.getKey().trim().toUpperCase(Locale.ROOT);
-                if ((MongoTenantIsolationRule.RULE_ID.equals(norm) || MongoTenantInsertRequiredRule.RULE_ID.equals(norm))
-                        && !mongoConfig.tenant().enabled()) {
-                    throw new IllegalStateException(
-                            "db-optz.rules." + norm + "=ENFORCE requires db-optz.mongo.tenant.enabled=true "
-                                    + "(preventing silent fail-open)");
+                if (RULE_TENANT_ISOLATION.equals(norm) || RULE_TENANT_INSERT_REQUIRED.equals(norm)) {
+                    if (!packs.containsKey(PACK_SAAS_ID)) {
+                        throw new IllegalStateException(
+                                "db-optz.rules." + norm + "=ENFORCE requires io.github.wadiobao:db-optz-pack-saas "
+                                        + "on the classpath (preventing silent fail-open)");
+                    }
+                    if (!mongoConfig.tenant().enabled()) {
+                        throw new IllegalStateException(
+                                "db-optz.rules." + norm + "=ENFORCE requires db-optz.mongo.tenant.enabled=true "
+                                        + "(preventing silent fail-open)");
+                    }
                 }
-                if (MongoAiSandboxRule.RULE_ID.equals(norm) && !mongoConfig.aiSandbox().enabled()) {
-                    throw new IllegalStateException(
-                            "db-optz.rules." + norm + "=ENFORCE requires db-optz.mongo.ai-sandbox.enabled=true "
-                                    + "(preventing silent fail-open)");
+                if (RULE_AI_SANDBOX.equals(norm)) {
+                    if (!packs.containsKey(PACK_AI_SANDBOX_ID)) {
+                        throw new IllegalStateException(
+                                "db-optz.rules." + norm + "=ENFORCE requires io.github.wadiobao:db-optz-pack-ai-sandbox "
+                                        + "on the classpath (preventing silent fail-open)");
+                    }
+                    if (!mongoConfig.aiSandbox().enabled()) {
+                        throw new IllegalStateException(
+                                "db-optz.rules." + norm + "=ENFORCE requires db-optz.mongo.ai-sandbox.enabled=true "
+                                        + "(preventing silent fail-open)");
+                    }
                 }
             }
+        }
+
+        Map<String, RulePackConfig> packConfigs = resolvePackConfigs(properties);
+        boolean forceReadOnly = isMongoReadOnlyConfigured(properties, modeResolver);
+        List<MongoRule> custom = customMongoRulesProvider.orderedStream().toList();
+        MongoRuleRegistry registry = MongoRuleRegistry.fromConfig(
+                mongoConfig, forceReadOnly, new ArrayList<>(packs.values()), packConfigs, custom);
+
+        for (MongoRulePack pack : packs.values()) {
+            LOG.info("discovered db-optz MongoDB pack '{}' ({})", pack.id(), pack.displayName());
         }
         for (MongoRule rule : registry.mongoRules()) {
             if (rule.category() == RuleCategory.GUARD && modeResolver.modeOf(rule) != Mode.ENFORCE) {
@@ -225,6 +267,34 @@ public class DbOptzMongoAutoConfiguration {
     public static DbOptzMongoBeanPostProcessor dbOptzMongoBeanPostProcessor(
             ObjectProvider<MongoRuleEngine> engineProvider) {
         return new DbOptzMongoBeanPostProcessor(engineProvider);
+    }
+
+    private static Map<String, MongoRulePack> discoverMongoPacks(
+            ObjectProvider<MongoRulePack> mongoRulePacksProvider) {
+        Map<String, MongoRulePack> packs = new LinkedHashMap<>();
+        for (MongoRulePack pack : MongoRulePackLoader.discover()) {
+            packs.put(pack.id().toLowerCase(Locale.ROOT), pack);
+        }
+        mongoRulePacksProvider.orderedStream().forEach(pack -> {
+            if (pack != null && pack.id() != null && !pack.id().isBlank()) {
+                packs.put(pack.id().toLowerCase(Locale.ROOT), pack);
+            }
+        });
+        return packs;
+    }
+
+    private static Map<String, RulePackConfig> resolvePackConfigs(DbOptzProperties properties) {
+        Map<String, RulePackConfig> configs = new LinkedHashMap<>();
+        if (properties.getPacks() != null) {
+            for (Map.Entry<String, Map<String, Object>> entry : properties.getPacks().entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    configs.put(
+                            entry.getKey().trim().toLowerCase(Locale.ROOT),
+                            new RulePackConfig(new LinkedHashMap<>(entry.getValue())));
+                }
+            }
+        }
+        return configs;
     }
 
     /**

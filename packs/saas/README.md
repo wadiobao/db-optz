@@ -1,8 +1,8 @@
 # `db-optz-pack-saas`
 
-**Fail-closed multi-tenant SQL isolation guard for PostgreSQL & Spring Boot 3 — prevents cross-tenant data leaks without the operational complexity of RLS.**
+**Polyglot fail-closed multi-tenant isolation & runtime Anti-IDOR guard for PostgreSQL (SQL) & MongoDB (NoSQL) on Java 17+ / Spring Boot 3.**
 
-> Part of [`db-optz`](../../README.md) • Zero extra runtime dependencies beyond `db-optz-sql-core` • Auto-discovered via `java.util.ServiceLoader`
+> Part of [`db-optz`](../../README.md) • Polyglot Domain Pack (`<optional>true</optional>` on both `db-optz-sql-core` & `db-optz-mongo` — never pulls an unused DB engine!) • Auto-discovered via `java.util.ServiceLoader` (`RulePack` + `MongoRulePack`)
 
 ---
 
@@ -107,10 +107,12 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 ## Rules Included
 
-| Rule ID | Category | Order | What It Enforces |
-|---|---|---|---|
-| `GUARD_TENANT_ISOLATION` | `GUARD` | `35` | Requires a bound top-level conjunctive (`AND`) equality (`=` or non-negated literal/param `IN`) on the tenant column for **every table instance** across `SELECT`, `TABLE <tbl>`, `COPY ... TO`, `UPDATE`, `DELETE`, CTEs, subqueries, self-joins, and joins; unconditionally blocks unscoped mutations (`TRUNCATE`, `MERGE`, `DROP`, `COPY ... FROM`, `INSERT ... ON CONFLICT DO UPDATE`, even alongside sibling writable CTEs) and 3-part `catalog.schema.table` references on tenant tables |
-| `GUARD_TENANT_INSERT_REQUIRED` | `GUARD` | `36` | Requires every `INSERT` into a tenant-scoped table to declare an explicit column list containing the tenant column, rejects literal `NULL` for the tenant column, blocks unverified `COPY ... FROM STDIN` bulk loads, and honors `fail-closed-on-unknown-table` |
+| Rule ID | Engine | Category | Order | What It Enforces |
+|---|---|---|---|---|
+| `GUARD_TENANT_ISOLATION` | SQL | `GUARD` | `35` | Requires a bound top-level conjunctive (`AND`) equality (`=` or non-negated literal/param `IN`) on the tenant column for **every table instance** across `SELECT`, `TABLE <tbl>`, `COPY ... TO`, `UPDATE`, `DELETE`, CTEs, subqueries, self-joins, and joins; verifies bound `?`/literals against `OptzTenantContext` (Anti-IDOR); blocks unscoped mutations (`TRUNCATE`, `MERGE`, `DROP`, `COPY ... FROM`, `INSERT ... ON CONFLICT DO UPDATE`) |
+| `GUARD_TENANT_INSERT_REQUIRED` | SQL | `GUARD` | `36` | Requires every `INSERT` into a tenant-scoped table to declare an explicit column list containing the tenant column matching `OptzTenantContext`, rejects literal `NULL`, blocks unverified `COPY ... FROM STDIN` |
+| `MONGO_GUARD_TENANT_ISOLATION` | MongoDB | `GUARD` | `20` | Requires conjunctive `tenantId` equality on protected collections across `find`/`update`/`delete`/`replace`/`count`/`distinct`/`aggregate` (including `$lookup`/`$unionWith`/`$graphLookup`), blocks tenant field tampering, `watch()`, `renameCollection`, `estimatedDocumentCount()`, and verifies bound values against `OptzTenantContext` (Anti-IDOR) |
+| `MONGO_GUARD_TENANT_INSERT_REQUIRED` | MongoDB | `GUARD` | `21` | Requires non-null `tenantId` matching active `OptzTenantContext` on `insertOne`, `insertMany`, `bulkWrite(InsertOneModel)`, `replaceOne`, and `findOneAndReplace` |
 
 ---
 

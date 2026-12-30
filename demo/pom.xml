@@ -24,11 +24,24 @@
   </properties>
 
   <dependencies>
+    <!-- Pure-kernel Spring Boot Starter -->
     <dependency>
       <groupId>io.github.wadiobao</groupId>
       <artifactId>db-optz-spring-boot-starter</artifactId>
       <version>${db-optz.version}</version>
     </dependency>
+    <!-- Axis 1: Opt-in Database Plugins (PostgreSQL + MongoDB) -->
+    <dependency>
+      <groupId>io.github.wadiobao</groupId>
+      <artifactId>db-optz-dialect-postgres</artifactId>
+      <version>${db-optz.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.github.wadiobao</groupId>
+      <artifactId>db-optz-mongo</artifactId>
+      <version>${db-optz.version}</version>
+    </dependency>
+    <!-- Axis 2: Opt-in Polyglot Domain Pack Plugins -->
     <dependency>
       <groupId>io.github.wadiobao</groupId>
       <artifactId>db-optz-pack-fintech</artifactId>
@@ -42,11 +55,6 @@
     <dependency>
       <groupId>io.github.wadiobao</groupId>
       <artifactId>db-optz-pack-ai-sandbox</artifactId>
-      <version>${db-optz.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>io.github.wadiobao</groupId>
-      <artifactId>db-optz-mongo</artifactId>
       <version>${db-optz.version}</version>
     </dependency>
     <dependency>

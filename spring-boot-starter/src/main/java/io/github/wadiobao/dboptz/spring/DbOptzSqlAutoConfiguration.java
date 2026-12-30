@@ -71,7 +71,11 @@ import org.springframework.context.annotation.Configuration;
  * @since 0.5.0
  */
 @AutoConfiguration(after = DbOptzKernelAutoConfiguration.class)
-@ConditionalOnClass(DataSource.class)
+@ConditionalOnClass(name = {
+        "javax.sql.DataSource",
+        "io.github.wadiobao.dboptz.jdbc.proxy.SmartDataSourceProxy",
+        "io.github.wadiobao.dboptz.sql.engine.RuleEngine"
+})
 @ConditionalOnProperty(prefix = "db-optz", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class DbOptzSqlAutoConfiguration {
 
@@ -82,7 +86,7 @@ public class DbOptzSqlAutoConfiguration {
     @ConditionalOnMissingBean
     public ParserConfig dbOptzParserConfig(DbOptzProperties properties) {
         SqlDialect sqlDialect = resolveSqlDialect(properties.getDialect());
-        return properties.getParser().toParserConfig().withDialect(sqlDialect);
+        return SqlPropertiesMapper.toParserConfig(properties.getParser()).withDialect(sqlDialect);
     }
 
     private static SqlDialect resolveSqlDialect(String configuredDialect) {
