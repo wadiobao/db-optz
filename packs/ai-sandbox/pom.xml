@@ -12,15 +12,31 @@
   </parent>
 
   <artifactId>db-optz-pack-ai-sandbox</artifactId>
-  <name>db-optz Pack: AI / Text-to-SQL Sandbox</name>
-  <description>Fail-closed guard pack for LLM-generated and BI SQL queries: strict read-only execution, mandatory row limits, system-catalog blocking, and query complexity budgets.</description>
+  <name>db-optz Pack: AI / Text-to-SQL &amp; Text-to-MQL Sandbox</name>
+  <description>Polyglot fail-closed guard pack for LLM-generated SQL and MongoDB queries (strict read-only, bounded limits, denied PII fields, DoS &amp; complexity budgets).</description>
 
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-kernel</artifactId>
+    </dependency>
+    <!-- Optional DB engine adapters: Mongo-only apps pull zero SQL/JSqlParser; SQL-only apps pull zero MongoDB. -->
+    <dependency>
+      <groupId>${project.groupId}</groupId>
       <artifactId>db-optz-sql-core</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-mongo</artifactId>
+      <optional>true</optional>
     </dependency>
 
+    <dependency>
+      <groupId>org.mongodb</groupId>
+      <artifactId>mongodb-driver-sync</artifactId>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

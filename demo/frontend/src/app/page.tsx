@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, AlertTriangle } from "lucide-react";
 import { ExecutionLab } from "@/components/ExecutionLab";
 import { SchemaExplorer } from "@/components/SchemaExplorer";
@@ -10,17 +10,20 @@ import { getDictionary, type Locale } from "@/components/i18n";
 import type {
   AccessLayer,
   ConfigPayload,
+  DbEngine,
   MetricsPayload,
   ScenarioExecutionResult,
   ScenarioMeta,
   SchemaPayload,
+  TenantContextChoice,
 } from "@/components/types";
 
 type WorkbenchTab = "lab" | "schema" | "yaml" | "playground";
 
 /**
- * Bilingual (VI / EN) architectural engineering workbench demonstrating db-optz across
- * Hibernate, Spring Data JPA, Native SQL, and Raw JDBC with live PostgreSQL schema and YAML views.
+ * Bilingual (VI / EN) polyglot architectural workbench demonstrating db-optz across PostgreSQL 16
+ * (Hibernate, Spring Data JPA, Native SQL, Raw JDBC) and MongoDB 7 (NoSQL) with interactive
+ * OptzTenantContext Anti-IDOR switching, live schema inspection, and unified RuntimeControl.
  */
 export default function DemoWorkbenchPage() {
   const [locale, setLocale] = useState<Locale>("vi");
@@ -28,11 +31,14 @@ export default function DemoWorkbenchPage() {
   const [scenarios, setScenarios] = useState<ScenarioMeta[]>([]);
   const [activeLayer, setActiveLayer] = useState<AccessLayer>("hibernate");
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>("hibernate-n-plus-one");
+  const [activeTenant, setActiveTenant] = useState<TenantContextChoice>("1");
   const [lastResult, setLastResult] = useState<ScenarioExecutionResult | null>(null);
   const [running, setRunning] = useState<boolean>(false);
 
   const [schema, setSchema] = useState<SchemaPayload | null>(null);
+  const [schemaEngine, setSchemaEngine] = useState<DbEngine>("postgresql");
   const [selectedTable, setSelectedTable] = useState<string>("customers");
+  const [selectedCollection, setSelectedCollection] = useState<string>("customer_profiles");
 
   const [config, setConfig] = useState<ConfigPayload | null>(null);
   const [highlightedYamlKeys, setHighlightedYamlKeys] = useState<string[]>([]);
@@ -40,6 +46,7 @@ export default function DemoWorkbenchPage() {
 
   const [metrics, setMetrics] = useState<MetricsPayload | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const autoRanRef = useRef<boolean>(false);
 
   const dict = getDictionary(locale);
 
@@ -113,20 +120,47 @@ export default function DemoWorkbenchPage() {
     }
   };
 
-  const handleRunScenario = async (id: string) => {
-    setRunning(true);
-    try {
-      const res = await fetch(`/api/demo/scenarios/${id}`, { method: "POST" });
-      const data = (await res.json()) as ScenarioExecutionResult;
-      setLastResult(data);
-      setErrorBanner(null);
-      await refreshMetrics();
-      setTimeout(() => void refreshMetrics(), 700);
-    } catch {
-      setErrorBanner(dict.metrics.runFailed(id));
-    } finally {
-      setRunning(false);
+  const handleRunScenario = useCallback(
+    async (id: string, tenantOverride?: TenantContextChoice) => {
+      setRunning(true);
+      try {
+        const effectiveTenant = tenantOverride ?? activeTenant;
+        const params = new URLSearchParams();
+        params.set("activeTenant", effectiveTenant);
+        const res = await fetch(`/api/demo/scenarios/${id}?${params.toString()}`, {
+          method: "POST",
+        });
+        const data = (await res.json()) as ScenarioExecutionResult;
+        setLastResult(data);
+        setErrorBanner(null);
+        await refreshMetrics();
+        setTimeout(() => void refreshMetrics(), 700);
+      } catch {
+        setErrorBanner(dict.metrics.runFailed(id));
+      } finally {
+        setRunning(false);
+      }
+    },
+    [activeTenant, dict.metrics, refreshMetrics]
+  );
+
+  // P0: Auto-run the default non-mutating scenario on first load so the right stage is immediately alive
+  useEffect(() => {
+    if (!autoRanRef.current && scenarios.length > 0) {
+      autoRanRef.current = true;
+      void handleRunScenario("hibernate-n-plus-one", "1");
     }
+  }, [scenarios, handleRunScenario]);
+
+  const handleQuickTour = (
+    layer: AccessLayer,
+    scenarioId: string,
+    tenant: TenantContextChoice
+  ) => {
+    setActiveLayer(layer);
+    setSelectedScenarioId(scenarioId);
+    setActiveTenant(tenant);
+    void handleRunScenario(scenarioId, tenant);
   };
 
   const handleUpdateControl = async (patch: Record<string, unknown>) => {
@@ -254,15 +288,26 @@ export default function DemoWorkbenchPage() {
           <ExecutionLab
             dict={dict}
             scenarios={scenarios}
+            config={config}
             activeLayer={activeLayer}
             selectedScenarioId={selectedScenarioId}
+            activeTenant={activeTenant}
             result={lastResult}
             running={running}
+            updatingConfig={updatingConfig}
             onLayerChange={handleLayerChange}
             onSelectScenario={setSelectedScenarioId}
-            onRunScenario={(id) => void handleRunScenario(id)}
-            onInspectTable={(tableName) => {
-              setSelectedTable(tableName);
+            onTenantChange={setActiveTenant}
+            onRunScenario={(id, tenantOverride) => void handleRunScenario(id, tenantOverride)}
+            onQuickTour={handleQuickTour}
+            onUpdateControl={handleUpdateControl}
+            onInspectDb={(target, engine) => {
+              setSchemaEngine(engine);
+              if (engine === "mongodb") {
+                setSelectedCollection(target);
+              } else {
+                setSelectedTable(target);
+              }
               setActiveTab("schema");
             }}
             onInspectYaml={(yamlKeys) => {
@@ -276,8 +321,12 @@ export default function DemoWorkbenchPage() {
           <SchemaExplorer
             dict={dict}
             schema={schema}
+            engine={schemaEngine}
             selectedTable={selectedTable}
+            selectedCollection={selectedCollection}
+            onEngineChange={setSchemaEngine}
             onSelectTable={setSelectedTable}
+            onSelectCollection={setSelectedCollection}
           />
         )}
 
@@ -291,7 +340,13 @@ export default function DemoWorkbenchPage() {
           />
         )}
 
-        {activeTab === "playground" && <SqlPlayground dict={dict} />}
+        {activeTab === "playground" && (
+          <SqlPlayground
+            dict={dict}
+            activeTenant={activeTenant}
+            onTenantChange={setActiveTenant}
+          />
+        )}
       </main>
     </div>
   );

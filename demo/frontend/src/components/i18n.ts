@@ -1,11 +1,14 @@
-import type { AccessLayer } from "./types";
+import type { AccessLayer, TenantContextChoice } from "./types";
 
 export type Locale = "vi" | "en";
 
 export interface ScenarioCopy {
   title: string;
   summary: string;
+  withoutOptz: string;
 }
+
+export type IntentFilter = "layer" | "security" | "performance" | "nosql-ai";
 
 export interface Dictionary {
   nav: {
@@ -13,6 +16,33 @@ export interface Dictionary {
     schema: string;
     yaml: string;
     playground: string;
+  };
+  intro: {
+    headline: string;
+    subline: string;
+    dismiss: string;
+    tryLabel: string;
+    tourIdor: string;
+    tourNPlusOne: string;
+    tourMongo: string;
+  };
+  intents: {
+    byLayer: string;
+    security: string;
+    performance: string;
+    nosqlAi: string;
+  };
+  inlineControl: {
+    title: string;
+    ruleModeLabel: string;
+    rerunAfterChange: string;
+    switchTenant2Cta: string;
+    switchTenant1Cta: string;
+    withoutLabel: string;
+    withLabel: string;
+    withBlockedSummary: (ms: number, rule: string, dbLabel: string) => string;
+    withWarnSummary: (ms: number, count: number) => string;
+    withCleanSummary: (ms: number, rows: number, isMongo: boolean) => string;
   };
   metrics: {
     allowed: string;
@@ -22,6 +52,12 @@ export interface Dictionary {
     refreshAria: string;
     backendError: string;
     runFailed: (id: string) => string;
+  };
+  tenantContext: {
+    label: string;
+    hint: string;
+    badge: string;
+    options: Record<TenantContextChoice, string>;
   };
   layers: Record<AccessLayer, { label: string; detail: string }>;
   lab: {
@@ -35,29 +71,35 @@ export interface Dictionary {
     activeYaml: string;
     openYaml: string;
     pgSchema: string;
+    mongoSchema: string;
     inspectDb: string;
+    inspectMongo: string;
     readyHeading: string;
     readyBodyPrefix: string;
     readyBodyMid: string;
     readyBodyEnd: string;
-    blockedBeforePg: (sqlState: string, rule: string) => string;
+    blockedBeforeDb: (code: string, rule: string, dbLabel: string) => string;
     allowedWithFindings: (count: number) => string;
     allowedCleanly: string;
-    sqlIntercepted: (count: number) => string;
+    opsIntercepted: (count: number, isMongo: boolean) => string;
     dryRunActive: string;
     killSwitchOff: string;
-    stageEmit: string;
-    stageCapture: string;
+    stageEmitJdbc: string;
+    stageEmitMongo: string;
+    stageCaptureJdbc: string;
+    stageCaptureMongo: string;
     stagePassedAll: string;
     stageAdvisory: (count: number) => string;
     stageNeverReached: string;
-    stageRowsReturned: (count: number) => string;
-    actualSqlTitle: (count: number) => string;
+    stageRowsReturned: (count: number, isMongo: boolean) => string;
+    actualSqlTitle: (count: number, isMongo: boolean) => string;
     paramTypesOnly: string;
+    bsonSafeMetadata: string;
     paramsLabel: string;
+    metaLabel: string;
     tabFindings: (count: number) => string;
     tabAudit: (count: number) => string;
-    tabRows: (count: number) => string;
+    tabRows: (count: number, isMongo: boolean) => string;
     noFindings: string;
     noAudit: string;
     blockedNoRows: string;
@@ -68,9 +110,14 @@ export interface Dictionary {
     heading: string;
     subheadingPrefix: string;
     subheadingAnd: string;
+    enginePg: (count: number) => string;
+    engineMongo: (count: number) => string;
     tablesTitle: (count: number) => string;
+    collectionsTitle: (count: number) => string;
     rowsSuffix: string;
+    docsSuffix: string;
     summaryCounts: (cols: number, idx: number, fks: number, rows: string) => string;
+    mongoSummaryCounts: (fields: number, idx: number, docs: string) => string;
     columnsTitle: string;
     colName: string;
     colType: string;
@@ -78,6 +125,7 @@ export interface Dictionary {
     colKeyRef: string;
     colTagComment: string;
     indexesTitle: (count: number) => string;
+    mongoIndexesTitle: (count: number) => string;
     idxPrimary: string;
     idxUnique: string;
     idxNonUnique: string;
@@ -86,6 +134,11 @@ export interface Dictionary {
     fkIndexed: string;
     fkUnindexed: string;
     sampleRowsTitle: string;
+    sampleDocsTitle: string;
+    mongoUnavailable: string;
+    mongoFieldsTitle: string;
+    mongoDeniedAiTitle: string;
+    mongoNoDeniedAi: string;
   };
   yaml: {
     loading: string;
@@ -99,7 +152,11 @@ export interface Dictionary {
     highlightingHint: string;
     registeredRules: (count: number) => string;
     defaultFallback: string;
+    filterAll: string;
+    filterPg: string;
+    filterMongo: string;
     colRuleId: string;
+    colEngine: string;
     colSource: string;
     colCategory: string;
     colYamlMode: string;
@@ -130,77 +187,129 @@ export interface Dictionary {
 const VI: Dictionary = {
   nav: {
     lab: "Phòng thực thi",
-    schema: "Lược đồ PostgreSQL",
+    schema: "Lược đồ PG & Mongo",
     yaml: "Cấu hình YAML & Luật",
     playground: "SQL Playground",
+  },
+  intro: {
+    headline: "Thử nhanh:",
+    subline: "",
+    dismiss: "Ẩn",
+    tryLabel: "Thử nhanh:",
+    tourIdor: "Anti-IDOR (PG)",
+    tourNPlusOne: "N+1 (Hibernate)",
+    tourMongo: "Anti-IDOR (Mongo)",
+  },
+  intents: {
+    byLayer: "Theo tầng",
+    security: "Bảo mật",
+    performance: "Hiệu năng",
+    nosqlAi: "NoSQL / AI",
+  },
+  inlineControl: {
+    title: "Luật:",
+    ruleModeLabel: "Luật:",
+    rerunAfterChange: "Chạy lại",
+    switchTenant2Cta: "Thử Tenant 2 →",
+    switchTenant1Cta: "Về Tenant 1 →",
+    withoutLabel: "Không có db-optz",
+    withLabel: "Có db-optz",
+    withBlockedSummary: (ms, rule, dbLabel) =>
+      `Chặn trong ${ms} ms trước ${dbLabel} · 0 DB I/O (${rule})`,
+    withWarnSummary: (ms, count) =>
+      `Cho qua (${ms} ms) · ${count} cảnh báo + log SIEM`,
+    withCleanSummary: (ms, rows, isMongo) =>
+      `Hợp lệ (${ms} ms) · ${rows} ${isMongo ? "doc" : "dòng"}`,
   },
   metrics: {
     allowed: "Cho qua",
     blocked: "Đã chặn",
-    seqScans: "Seq Scan",
+    seqScans: "Scan / COLLSCAN",
     cache: "Cache",
     refreshAria: "Làm mới thông số và siêu dữ liệu",
     backendError:
       "Không thể kết nối backend ở cổng :8080. Hãy khởi chạy bằng lệnh docker compose up --build.",
     runFailed: (id) => `Không thể thực thi kịch bản ${id}.`,
   },
+  tenantContext: {
+    label: "OptzTenantContext (Anti-IDOR):",
+    hint: "Đổi ngữ cảnh xác thực luồng để kiểm chứng Anti-IDOR trực tiếp trên cả PostgreSQL lẫn MongoDB",
+    badge: "Anti-IDOR động",
+    options: {
+      "1": "Tenant 1 (Acme)",
+      "2": "Tenant 2 (External)",
+      off: "Tắt ngữ cảnh",
+    },
+  },
   layers: {
     hibernate: { label: "Hibernate ORM", detail: "EntityManager / HQL / Vòng lặp N+1" },
     "spring-jpa": { label: "Spring Data JPA", detail: "JpaRepository / IgnoreCase / Pageable" },
-    "native-sql": { label: "Native SQL", detail: "@Query(nativeQuery = true)" },
-    jdbc: { label: "Raw JDBC", detail: "PreparedStatement / Statement" },
+    "native-sql": { label: "Native SQL", detail: "@Query / AI Sandbox / BFS" },
+    jdbc: { label: "Raw JDBC", detail: "PreparedStatement / Anti-IDOR" },
+    mongodb: { label: "MongoDB 7", detail: "SmartMongoClientProxy / BSON / ESR" },
   },
   lab: {
-    heading: "Chặn và phân tích truy vấn trực tiếp qua mọi tầng truy cập dữ liệu Java",
-    subheadingPrefix:
-      "Chọn tầng truy cập, chạy mã Java thật trên PostgreSQL 16 và quan sát chính xác từng câu SQL đi qua ",
-    subheadingSuffix: ".",
-    scenariosTitle: (layerLabel) => `Kịch bản ${layerLabel}`,
-    executedJava: "Mã Java được thực thi",
-    runScenario: "Chạy kịch bản",
+    heading: "Phòng thực thi Polyglot",
+    subheadingPrefix: "Chặn trực tiếp tại ",
+    subheadingSuffix: " trước khi chạm DB.",
+    scenariosTitle: (layerLabel) => `${layerLabel}`,
+    executedJava: "Mã thực thi",
+    runScenario: "Chạy",
     executing: "Đang chạy...",
-    activeYaml: "Cấu hình YAML áp dụng",
-    openYaml: "Mở YAML",
-    pgSchema: "Đối tượng DB liên quan",
-    inspectDb: "Soi bảng DB",
-    readyHeading: "Sẵn sàng ghi nhận luồng thực thi trực tiếp",
+    activeYaml: "YAML",
+    openYaml: "Xem YAML",
+    pgSchema: "Bảng PG",
+    mongoSchema: "Collection",
+    inspectDb: "Soi bảng",
+    inspectMongo: "Soi collection",
+    readyHeading: "Chọn kịch bản để chạy",
     readyBodyPrefix: "Nhấn ",
-    readyBodyMid: " để chạy kịch bản ",
-    readyBodyEnd:
-      " trên PostgreSQL 16 thật. Màn hình sẽ hiển thị đúng câu SQL do tầng truy cập sinh ra, kiểu tham số JDBC (không lộ giá trị thật), quyết định chặn/cho qua của SmartDataSourceProxy và toàn bộ cảnh báo kèm gợi ý sửa.",
-    blockedBeforePg: (sqlState, rule) => `Đã chặn trước khi tới PostgreSQL (${sqlState} / ${rule})`,
-    allowedWithFindings: (count) => `Cho qua kèm ${count} phát hiện cảnh báo`,
-    allowedCleanly: "Cho qua sạch, không có vi phạm",
-    sqlIntercepted: (count) => `${count} câu SQL bị bắt`,
-    dryRunActive: "Chế độ Dry-run đang bật",
-    killSwitchOff: "Kill-switch đang TẮT",
-    stageEmit: "Phát lời gọi JDBC",
-    stageCapture: "Bắt SQL & kiểu tham số",
-    stagePassedAll: "Vượt qua toàn bộ luật",
-    stageAdvisory: (count) => `${count} cảnh báo tư vấn`,
-    stageNeverReached: "Chưa chạm DB (0 I/O)",
-    stageRowsReturned: (count) => `Trả về ${count} dòng`,
-    actualSqlTitle: (count) => `Câu SQL thực tế bị bắt tại JDBC Proxy (${count})`,
-    paramTypesOnly: "Chỉ ghi nhận kiểu tham số (tuyệt đối không lộ dữ liệu thật)",
-    paramsLabel: "Kiểu tham số:",
-    tabFindings: (count) => `Phát hiện (${count})`,
-    tabAudit: (count) => `SIEM Audit JSON không lộ dữ liệu (${count})`,
-    tabRows: (count) => `Dữ liệu trả về (${count})`,
-    noFindings:
-      "Không phát sinh cảnh báo nào ở lần chạy này. Hãy thử đổi chế độ luật ở tab Cấu hình YAML & Luật rồi chạy lại để thấy tác động trực tiếp.",
-    noAudit: "Chưa có bản ghi kiểm toán SIEM cho lần chạy này.",
-    blockedNoRows: "Truy vấn đã bị chặn trước PostgreSQL nên không có dòng nào được đọc.",
-    noPreviewRows: "Không có dòng dữ liệu xem trước.",
+    readyBodyMid: " để chạy ",
+    readyBodyEnd: ".",
+    blockedBeforeDb: (code, rule, dbLabel) => `CHẶN trước ${dbLabel} (${code} · ${rule})`,
+    allowedWithFindings: (count) => `Cho qua · ${count} cảnh báo`,
+    allowedCleanly: "Cho qua sạch",
+    opsIntercepted: (count, isMongo) => (isMongo ? `${count} lệnh` : `${count} SQL`),
+    dryRunActive: "Dry-run",
+    killSwitchOff: "OFF",
+    stageEmitJdbc: "Gọi JDBC",
+    stageEmitMongo: "Gọi Driver",
+    stageCaptureJdbc: "Bắt SQL",
+    stageCaptureMongo: "Terminal Gate",
+    stagePassedAll: "Đạt chuẩn",
+    stageAdvisory: (count) => `${count} cảnh báo`,
+    stageNeverReached: "0 DB I/O",
+    stageRowsReturned: (count, isMongo) =>
+      isMongo ? `${count} doc` : `${count} dòng`,
+    actualSqlTitle: (count, isMongo) =>
+      isMongo ? `Lệnh MongoDB bị bắt (${count})` : `SQL bị bắt tại Proxy (${count})`,
+    paramTypesOnly: "Chỉ kiểu tham số · 0 PII",
+    bsonSafeMetadata: "Zero-literal BSON",
+    paramsLabel: "Params:",
+    metaLabel: "Meta:",
+    tabFindings: (count) => `Cảnh báo (${count})`,
+    tabAudit: (count) => `SIEM JSON (${count})`,
+    tabRows: (count, isMongo) => (isMongo ? `Docs (${count})` : `Rows (${count})`),
+    noFindings: "Không có cảnh báo.",
+    noAudit: "Chưa có log SIEM.",
+    blockedNoRows: "Đã chặn trước DB.",
+    noPreviewRows: "Không có dữ liệu.",
   },
   schema: {
-    loading: "Đang đọc siêu dữ liệu trực tiếp từ pg_catalog của PostgreSQL...",
-    heading: "Lược đồ PostgreSQL sống & thẻ ngữ nghĩa @dboptz:*",
+    loading: "Đang đọc siêu dữ liệu trực tiếp từ PostgreSQL pg_catalog và MongoDB 7...",
+    heading: "Lược đồ Polyglot sống: PostgreSQL 16 & MongoDB 7",
     subheadingPrefix: "Truy vấn trực tiếp từ ",
     subheadingAnd: " và ",
-    tablesTitle: (count) => `Danh sách bảng (${count})`,
+    enginePg: (count) => `PostgreSQL 16 (${count} bảng)`,
+    engineMongo: (count) => `MongoDB 7 (${count} collection)`,
+    tablesTitle: (count) => `Danh sách bảng PostgreSQL (${count})`,
+    collectionsTitle: (count) => `Danh sách Collection MongoDB (${count})`,
     rowsSuffix: "dòng",
+    docsSuffix: "tài liệu",
     summaryCounts: (cols, idx, fks, rows) =>
       `${cols} cột · ${idx} chỉ mục · ${fks} khóa ngoại · ~${rows} dòng`,
+    mongoSummaryCounts: (fields, idx, docs) =>
+      `${fields} trường · ${idx} chỉ mục · ~${docs} tài liệu`,
     columnsTitle: "Danh sách cột trong bảng",
     colName: "Tên cột",
     colType: "Kiểu PostgreSQL",
@@ -208,6 +317,7 @@ const VI: Dictionary = {
     colKeyRef: "Khóa / Tham chiếu",
     colTagComment: "Thẻ ngữ nghĩa & chú thích",
     indexesTitle: (count) => `Chỉ mục B-Tree (${count})`,
+    mongoIndexesTitle: (count) => `Chỉ mục MongoDB / ESR (${count})`,
     idxPrimary: "Khóa chính",
     idxUnique: "Duy nhất",
     idxNonUnique: "Thường",
@@ -216,36 +326,46 @@ const VI: Dictionary = {
     fkIndexed: "Đã có Index",
     fkUnindexed: "Chưa có Index (FK)",
     sampleRowsTitle: "Dữ liệu mẫu trực tiếp (LIMIT 5)",
+    sampleDocsTitle: "Tài liệu mẫu trực tiếp (đã ẩn PII, LIMIT 5)",
+    mongoUnavailable:
+      "Không thể kết nối MongoDB 7. Hãy chạy docker compose up --build trong thư mục demo/ để bật đủ PostgreSQL + MongoDB.",
+    mongoFieldsTitle: "Các trường quan sát được trong tài liệu",
+    mongoDeniedAiTitle: "Trường cấm đọc bởi AI Sandbox (denied-fields)",
+    mongoNoDeniedAi: "Không có trường nhạy cảm bị chặn riêng trên collection này.",
   },
   yaml: {
-    loading: "Đang tải application.yml và ma trận luật trực tiếp...",
-    heading: "Cấu hình application.yml & điều khiển luật thời gian thực",
+    loading: "Đang tải application.yml và ma trận luật hợp nhất SQL + MongoDB...",
+    heading: "Cấu hình application.yml & Mặt phẳng Điều khiển hợp nhất (SQL + MongoDB)",
     subheadingPrefix: "Xem nguyên văn ",
-    subheadingMid: " và thay đổi chế độ từng luật trực tiếp qua ",
+    subheadingMid: " và thay đổi chế độ từng luật PostgreSQL hoặc MongoDB trực tiếp qua ",
     subheadingEnd:
-      ". Sau đó quay lại Phòng thực thi để chạy lại cùng câu truy vấn và chứng kiến tác dụng ngay lập tức.",
-    engineEnabled: "Bật engine",
+      " (/actuator/dboptz). Mọi thay đổi có hiệu lực ngay lập tức trên cả hai động cơ CSDL mà không cần khởi động lại.",
+    engineEnabled: "Bật engine (Kill-Switch)",
     dryRunMode: "Chế độ Dry-run",
     resetOverrides: (count) => `Khôi phục mặc định (${count})`,
     highlightingHint: "Đang tô sáng các khóa liên quan tới kịch bản vừa chọn",
     registeredRules: (count) => `Các luật đang đăng ký (${count})`,
     defaultFallback: "Mặc định toàn cục:",
+    filterAll: "Tất cả",
+    filterPg: "PostgreSQL",
+    filterMongo: "MongoDB",
     colRuleId: "Mã luật",
+    colEngine: "CSDL",
     colSource: "Nguồn / Pack",
     colCategory: "Nhóm",
     colYamlMode: "Chế độ YAML",
     colLiveMode: "Chế độ trực tiếp",
   },
   playground: {
-    heading: "Thử nghiệm RuleEngine & bộ viết lại SQL an toàn (SafeSqlRewriter)",
+    heading: "Thử nghiệm RuleEngine, Anti-IDOR & Bộ viết lại SQL an toàn (SafeSqlRewriter)",
     subheadingPrefix: "Nhập bất kỳ câu SQL nào để đánh giá thử với ",
     subheadingAnd: " và ",
-    subheadingEnd: " dựa trên siêu dữ liệu PostgreSQL thật (không làm thay đổi dữ liệu trong DB).",
+    subheadingEnd: " kèm ngữ cảnh OptzTenantContext đang chọn (không làm thay đổi dữ liệu trong DB).",
     sqlInput: "Câu lệnh SQL đầu vào",
     evaluate: "Đánh giá & xem trước Rewrite",
     evaluating: "Đang phân tích...",
     emptyState:
-      "Nhấn nút đánh giá để xem quyết định chặn Fail-Closed, cảnh báo theo schema thật và kết quả viết lại SQL an toàn ngữ nghĩa.",
+      "Nhấn nút đánh giá để xem quyết định chặn Fail-Closed, kiểm tra Anti-IDOR theo Tenant Context hiện tại, cảnh báo theo schema thật và kết quả viết lại SQL an toàn ngữ nghĩa.",
     allowed: "CHO QUA",
     blocked: (sqlState, rule) => `ĐÃ CHẶN (${sqlState} / ${rule})`,
     rewritten: (list) => `Đã viết lại: ${list}`,
@@ -255,6 +375,10 @@ const VI: Dictionary = {
     findingsTitle: (count) => `Danh sách phát hiện (${count})`,
     noFindings: "Không phát hiện vi phạm nào.",
     presets: [
+      {
+        label: "Anti-IDOR: đọc tenant_id = 2 khi đang đăng nhập Tenant 1",
+        sql: "SELECT id, full_name, email FROM customers WHERE tenant_id = 2",
+      },
       {
         label: "Mở rộng SELECT * theo đúng thứ tự attnum",
         sql: "SELECT c.*, o.total_cents FROM customers c JOIN orders o ON o.customer_id = c.id AND o.tenant_id = c.tenant_id WHERE c.tenant_id = 1",
@@ -275,68 +399,112 @@ const VI: Dictionary = {
         label: "Chặn Write CTE xóa sổ cái ledger_entries",
         sql: "WITH wiped AS (DELETE FROM ledger_entries WHERE id = 1 RETURNING *) SELECT * FROM wiped",
       },
+      {
+        label: "AI Sandbox: chặn CROSS JOIN + repeat() DoS",
+        sql: "SELECT e1.id, repeat('X', 5000000) FROM big_events e1 CROSS JOIN big_events e2 LIMIT 5",
+      },
     ],
   },
   scenarios: {
     "hibernate-n-plus-one": {
-      title: "Vòng lặp N+1 bằng HQL trong 1 Transaction",
-      summary:
-        "Nạp 12 khách hàng của tenant 1 rồi lặp 12 câu HQL lấy đơn hàng trên cùng 1 phiên @Transactional. Phát sinh 13 câu SQL và kích hoạt LINT_N_PLUS_ONE.",
+      title: "HQL vòng lặp N+1",
+      summary: "1 + 12 SELECT trong 1 transaction.",
+      withoutOptz: "Bắn 1 + N query rời rạc → nghẽn Connection Pool.",
     },
     "hibernate-entity-pii": {
-      title: "HQL tải nguyên Entity làm lộ cột PII (cccd)",
-      summary:
-        "Lập trình viên chỉ viết HQL trên CustomerEntity mà không gõ SQL. Hibernate tự SELECT cả cột cccd (@dboptz:pii) và bị bắt tự động.",
+      title: "HQL đọc ngầm cột PII (cccd)",
+      summary: "Hibernate tự SELECT cột cccd (@dboptz:pii).",
+      withoutOptz: "Lộ cột số CCCD vào RAM/DTO không kiểm soát.",
     },
     "hibernate-ledger-tamper": {
-      title: "HQL UPDATE sửa đổi sổ cái bất biến",
-      summary:
-        "Lệnh HQL UPDATE sinh ra UPDATE ledger_entries SET amount_cents = 0. Bị chặn fail-closed (SQLState SO001) trước khi chạm PostgreSQL.",
+      title: "HQL UPDATE sửa sổ cái",
+      summary: "Ghi đè bảng @dboptz:append-only.",
+      withoutOptz: "Ghi đè số dư ledger_entries = 0.",
     },
     "jpa-ignore-case-index": {
-      title: "Method IgnoreCase tự sinh hàm làm hỏng B-Tree Index",
-      summary:
-        "findByTenantIdAndEmailIgnoreCase sinh ra upper(email) = upper(?), vô tình vô hiệu hóa chỉ mục idx_customers_email(email).",
+      title: "IgnoreCase phá B-Tree Index",
+      summary: "Sinh upper(email) làm mất index.",
+      withoutOptz: "Bỏ qua idx_customers_email → Seq Scan toàn bảng.",
     },
     "jpa-missing-tenant": {
-      title: "Method JpaRepository quên lọc tenant_id",
-      summary:
-        "Lập trình viên gọi orderRepository.findByStatus(\"PAID\") mà quên TenantId. Gói SaaS chặn đứng rò rỉ dữ liệu chéo tenant trước khi tới DB.",
+      title: "JpaRepository thiếu tenant_id",
+      summary: "findByStatus() không lọc tenant.",
+      withoutOptz: "Rò rỉ đơn hàng của mọi tenant khác.",
     },
     "jpa-deep-pageable": {
-      title: "Phân trang sâu bằng Pageable (OFFSET lớn)",
-      summary:
-        "bigEventRepository.findAll(PageRequest.of(120, 10)) sinh OFFSET 1200 (> large-offset: 1000) và gợi ý chuyển sang Keyset Pagination O(log N).",
+      title: "Pageable OFFSET sâu (1200)",
+      summary: "OFFSET 1200 vượt ngưỡng 1000.",
+      withoutOptz: "Đọc bỏ 1.200 dòng mỗi trang (O(N)).",
     },
     "native-leftmost-prefix": {
-      title: "Bỏ qua cột dẫn đầu Composite Index + Async EXPLAIN",
-      summary:
-        "Native @Query chỉ lọc created_at trong khi chỉ mục ghép là (category, created_at). Kích hoạt LINT_INDEX_LEFTMOST_PREFIX và đẩy EXPLAIN_SEQ_SCAN nền.",
+      title: "Lệch cột đầu Composite Index",
+      summary: "Lọc created_at bỏ qua cột category.",
+      withoutOptz: "Vô hiệu index (category, created_at) → Seq Scan.",
     },
     "native-self-join-leak": {
-      title: "Vượt rào Multi-Tenant qua Self-Join (o1 / o2)",
-      summary:
-        "Câu Native lọc o1.tenant_id = :tid nhưng nối o2 không có ràng buộc tenant. Đồ thị BFS theo từng thực thể phát hiện o2 hở và chặn ngay.",
+      title: "Self-Join rò rỉ tenant (o2)",
+      summary: "Chỉ lọc o1.tenant_id, bỏ hở o2.",
+      withoutOptz: "Bản sao o2 kéo dữ liệu của tenant khác.",
     },
     "native-global-join-fk": {
-      title: "Nối bảng Tenant với @dboptz:global & Khóa ngoại thiếu Index",
-      summary:
-        "Nối orders + customers (tenant-scoped) với plans (@dboptz:global). Vượt qua kiểm tra tenant, đồng thời cảnh báo orders.customer_id thiếu FK index.",
+      title: "Join @dboptz:global + FK thiếu Index",
+      summary: "orders.customer_id chưa đánh index.",
+      withoutOptz: "JOIN/DELETE cha quét toàn bảng orders.",
+    },
+    "native-ai-cartesian-dos": {
+      title: "AI CROSS JOIN + repeat() DoS",
+      summary: "Tích Đề-các + hàm khuếch đại RAM.",
+      withoutOptz: "6,25 triệu tổ hợp + 5 MB/dòng gây sập DB.",
+    },
+    "jdbc-anti-idor": {
+      title: "Anti-IDOR đọc chéo Tenant 2",
+      summary: "Truyền tenant_id=2 khi đang ở Tenant 1.",
+      withoutOptz: "Tenant 1 đọc trộm hồ sơ Tenant 2 (IDOR).",
     },
     "jdbc-implicit-cast": {
-      title: "PreparedStatement ép kiểu ngầm (Long vào cột VARCHAR)",
-      summary:
-        "JDBC gắn ps.setLong(2, ...) vào cột customers.phone (VARCHAR). Bắt ngay nhờ đối chiếu ParamType của JDBC với pg_attribute.",
+      title: "Ép kiểu ngầm Long → VARCHAR",
+      summary: "setLong() vào cột phone VARCHAR.",
+      withoutOptz: "Lỗi toán tử hoặc vô hiệu idx_customers_phone.",
     },
     "jdbc-tautology-delete": {
-      title: "Xóa toàn bảng ngụy trang hằng đúng (OR 1 < 2 AND NOT false)",
-      summary:
-        "Raw Statement gửi câu DELETE có mệnh đề WHERE luôn đúng. Thuật toán rút gọn hằng đưa biểu thức về TRUE và chặn cứng trước DB.",
+      title: "DELETE hằng đúng (1<2 AND NOT false)",
+      summary: "WHERE luôn TRUE xóa toàn bảng.",
+      withoutOptz: "Xóa sạch 2.500 dòng bảng big_events.",
     },
     "jdbc-multi-statement": {
-      title: "Tấn công đa câu lệnh (SELECT 1; DROP TABLE)",
-      summary:
-        "Raw Statement gửi 2 câu lệnh nối tiếp bằng dấu chấm phẩy. Bị chặn tức thì bởi GUARD_MULTI_STATEMENT.",
+      title: "Đa câu lệnh (SELECT 1; DROP TABLE)",
+      summary: "Ghép 2 lệnh bằng dấu chấm phẩy.",
+      withoutOptz: "Chạy DROP TABLE ledger_entries nối tiếp.",
+    },
+    "mongo-tautology-delete": {
+      title: "deleteMany hằng đúng ($nor: [])",
+      summary: "$or chứa $nor:[] luôn đúng.",
+      withoutOptz: "Xóa trắng 2.000 doc trong audit_events.",
+    },
+    "mongo-server-js": {
+      title: "Chặn JS phía server ($where)",
+      summary: "find({ $where: ... }) trên MongoDB.",
+      withoutOptz: "Mở NoSQL JS Injection & bỏ qua mọi index.",
+    },
+    "mongo-anti-idor": {
+      title: "NoSQL Anti-IDOR (tenantId='2')",
+      summary: "Đọc tenantId='2' khi đang ở Tenant 1.",
+      withoutOptz: "Tenant 1 đọc trộm hồ sơ Tenant 2 trên MongoDB.",
+    },
+    "mongo-ai-sandbox-exfil": {
+      title: "AI Exclusion Projection lộ apiSecret",
+      summary: "{ passwordHash: 0 } làm lọt apiSecret.",
+      withoutOptz: "LLM nhận trực tiếp khóa bí mật apiSecret.",
+    },
+    "mongo-regex-explain": {
+      title: "$regex /i + skip(1200) + COLLSCAN",
+      summary: "Regex không neo + skip sâu + Explain nền.",
+      withoutOptz: "COLLSCAN toàn collection & vứt 1.200 doc đầu.",
+    },
+    "mongo-n-plus-one": {
+      title: "Vòng lặp N+1 MongoDB (10x)",
+      summary: "10 find().first() lặp cùng BSON shape.",
+      withoutOptz: "10 round-trip thay vì 1 truy vấn $in.",
     },
   },
 };
@@ -344,30 +512,71 @@ const VI: Dictionary = {
 const EN: Dictionary = {
   nav: {
     lab: "Execution Lab",
-    schema: "PostgreSQL Schema",
+    schema: "PG & Mongo Schema",
     yaml: "YAML & Live Rules",
     playground: "SQL Playground",
+  },
+  intro: {
+    headline: "Quick try:",
+    subline: "",
+    dismiss: "Hide",
+    tryLabel: "Quick try:",
+    tourIdor: "Anti-IDOR (PG)",
+    tourNPlusOne: "N+1 (Hibernate)",
+    tourMongo: "Anti-IDOR (Mongo)",
+  },
+  intents: {
+    byLayer: "By Layer",
+    security: "Security",
+    performance: "Performance",
+    nosqlAi: "NoSQL / AI",
+  },
+  inlineControl: {
+    title: "Rule:",
+    ruleModeLabel: "Rule:",
+    rerunAfterChange: "Re-run",
+    switchTenant2Cta: "Try Tenant 2 →",
+    switchTenant1Cta: "Back to Tenant 1 →",
+    withoutLabel: "Without db-optz",
+    withLabel: "With db-optz",
+    withBlockedSummary: (ms, rule, dbLabel) =>
+      `Blocked in ${ms} ms before ${dbLabel} · 0 DB I/O (${rule})`,
+    withWarnSummary: (ms, count) =>
+      `Allowed (${ms} ms) · ${count} finding(s) + SIEM log`,
+    withCleanSummary: (ms, rows, isMongo) =>
+      `Verified (${ms} ms) · ${rows} ${isMongo ? "doc(s)" : "row(s)"}`,
   },
   metrics: {
     allowed: "Allowed",
     blocked: "Blocked",
-    seqScans: "Seq scans",
+    seqScans: "Scans / COLLSCAN",
     cache: "Cache",
     refreshAria: "Refresh telemetry and metadata",
     backendError:
       "Cannot reach backend service on :8080. Start the stack with docker compose up --build.",
     runFailed: (id) => `Failed to execute scenario ${id}.`,
   },
+  tenantContext: {
+    label: "OptzTenantContext (Anti-IDOR):",
+    hint: "Switch the authenticated thread tenant to test runtime Anti-IDOR live across both PostgreSQL & MongoDB",
+    badge: "Live Anti-IDOR",
+    options: {
+      "1": "Tenant 1 (Acme)",
+      "2": "Tenant 2 (External)",
+      off: "Context OFF",
+    },
+  },
   layers: {
     hibernate: { label: "Hibernate ORM", detail: "EntityManager / HQL / N+1 Loop" },
     "spring-jpa": { label: "Spring Data JPA", detail: "JpaRepository / IgnoreCase / Pageable" },
-    "native-sql": { label: "Native SQL", detail: "@Query(nativeQuery = true)" },
-    jdbc: { label: "Raw JDBC", detail: "PreparedStatement / Statement" },
+    "native-sql": { label: "Native SQL", detail: "@Query / AI Sandbox / BFS" },
+    jdbc: { label: "Raw JDBC", detail: "PreparedStatement / Anti-IDOR" },
+    mongodb: { label: "MongoDB 7", detail: "SmartMongoClientProxy / BSON / ESR" },
   },
   lab: {
-    heading: "Intercept live queries across every Java data access layer",
+    heading: "Intercept live polyglot queries across PostgreSQL 16 and MongoDB 7",
     subheadingPrefix:
-      "Select an access layer, run real code against PostgreSQL 16, and inspect the exact SQL captured at ",
+      "Select a SQL or NoSQL access layer, toggle the live Anti-IDOR tenant context, and inspect every operation passing through ",
     subheadingSuffix: ".",
     scenariosTitle: (layerLabel) => `${layerLabel} scenarios`,
     executedJava: "Executed Java code",
@@ -376,45 +585,63 @@ const EN: Dictionary = {
     activeYaml: "Active YAML config",
     openYaml: "Open YAML",
     pgSchema: "PostgreSQL schema",
-    inspectDb: "Inspect DB",
-    readyHeading: "Ready to trace live execution",
+    mongoSchema: "MongoDB collection",
+    inspectDb: "Inspect PG table",
+    inspectMongo: "Inspect collection",
+    readyHeading: "Ready to trace live polyglot execution",
     readyBodyPrefix: "Click ",
     readyBodyMid: " to execute ",
     readyBodyEnd:
-      " against PostgreSQL 16. The workbench will display the exact SQL emitted, bound JDBC parameter types (zero literals), whether SmartDataSourceProxy blocked or allowed it, and all findings.",
-    blockedBeforePg: (sqlState, rule) => `Blocked before PostgreSQL (${sqlState} / ${rule})`,
+      " against live PostgreSQL 16 or MongoDB 7. The workbench displays the exact SQL/MQL captured, zero-literal metadata, fail-closed guard decisions, and SIEM audit records.",
+    blockedBeforeDb: (code, rule, dbLabel) => `Blocked before ${dbLabel} (${code} / ${rule})`,
     allowedWithFindings: (count) => `Allowed with ${count} finding(s)`,
     allowedCleanly: "Allowed cleanly",
-    sqlIntercepted: (count) => `${count} SQL intercepted`,
+    opsIntercepted: (count, isMongo) =>
+      isMongo ? `${count} MongoDB op(s) intercepted` : `${count} SQL intercepted`,
     dryRunActive: "Dry-run active",
     killSwitchOff: "Kill-switch OFF",
-    stageEmit: "Emits JDBC call",
-    stageCapture: "Captures SQL & ParamTypes",
+    stageEmitJdbc: "Emits JDBC call",
+    stageEmitMongo: "Emits Driver 5.x op",
+    stageCaptureJdbc: "Captures SQL & ParamTypes",
+    stageCaptureMongo: "Evaluates at Terminal Gate",
     stagePassedAll: "Passed all rules",
     stageAdvisory: (count) => `${count} advisory finding(s)`,
     stageNeverReached: "Never reached (0 DB I/O)",
-    stageRowsReturned: (count) => `${count} row(s) returned`,
-    actualSqlTitle: (count) => `Actual SQL intercepted at JDBC proxy (${count})`,
+    stageRowsReturned: (count, isMongo) =>
+      isMongo ? `${count} doc(s) returned` : `${count} row(s) returned`,
+    actualSqlTitle: (count, isMongo) =>
+      isMongo
+        ? `Actual MongoDB operations intercepted at SmartMongoClientProxy (${count})`
+        : `Actual SQL intercepted at JDBC proxy (${count})`,
     paramTypesOnly: "Parameter types only (zero literal values)",
+    bsonSafeMetadata: "Structural metadata only (zero-literal BSON fingerprint)",
     paramsLabel: "Params:",
+    metaLabel: "BSON context:",
     tabFindings: (count) => `Findings (${count})`,
     tabAudit: (count) => `Zero-literal SIEM JSON (${count})`,
-    tabRows: (count) => `Returned rows (${count})`,
+    tabRows: (count, isMongo) =>
+      isMongo ? `Returned docs (${count})` : `Returned rows (${count})`,
     noFindings:
-      "No findings emitted for this execution. Try changing a rule mode in YAML & Live Rules to observe the policy effect immediately.",
+      "No findings emitted for this execution. Try changing a rule mode in YAML & Live Rules or toggling Tenant Context and re-running.",
     noAudit: "No SIEM audit lines recorded for this execution.",
-    blockedNoRows: "Query was blocked before PostgreSQL; zero rows fetched.",
-    noPreviewRows: "No preview rows returned.",
+    blockedNoRows: "Operation was blocked fail-closed before reaching the database.",
+    noPreviewRows: "No preview records returned.",
   },
   schema: {
-    loading: "Loading live schema metadata from PostgreSQL pg_catalog...",
-    heading: "Live PostgreSQL schema & semantic tags",
+    loading: "Loading live schema metadata from PostgreSQL pg_catalog and MongoDB 7...",
+    heading: "Live polyglot schema: PostgreSQL 16 & MongoDB 7",
     subheadingPrefix: "Introspected directly from ",
     subheadingAnd: ", and ",
-    tablesTitle: (count) => `Tables (${count})`,
+    enginePg: (count) => `PostgreSQL 16 (${count} tables)`,
+    engineMongo: (count) => `MongoDB 7 (${count} collections)`,
+    tablesTitle: (count) => `PostgreSQL tables (${count})`,
+    collectionsTitle: (count) => `MongoDB collections (${count})`,
     rowsSuffix: "rows",
+    docsSuffix: "docs",
     summaryCounts: (cols, idx, fks, rows) =>
       `${cols} columns · ${idx} indexes · ${fks} foreign key(s) · ~${rows} rows`,
+    mongoSummaryCounts: (fields, idx, docs) =>
+      `${fields} fields · ${idx} indexes · ~${docs} documents`,
     columnsTitle: "Columns",
     colName: "Column",
     colType: "PostgreSQL type",
@@ -422,6 +649,7 @@ const EN: Dictionary = {
     colKeyRef: "Key / Reference",
     colTagComment: "Semantic tag & comment",
     indexesTitle: (count) => `B-Tree indexes (${count})`,
+    mongoIndexesTitle: (count) => `MongoDB / ESR indexes (${count})`,
     idxPrimary: "Primary",
     idxUnique: "Unique",
     idxNonUnique: "Non-unique",
@@ -430,36 +658,46 @@ const EN: Dictionary = {
     fkIndexed: "Indexed",
     fkUnindexed: "Unindexed FK",
     sampleRowsTitle: "Live sample rows (LIMIT 5)",
+    sampleDocsTitle: "Live sample documents (PII redacted, LIMIT 5)",
+    mongoUnavailable:
+      "MongoDB 7 is unreachable. Start the full polyglot stack with docker compose up --build in demo/.",
+    mongoFieldsTitle: "Observed document fields",
+    mongoDeniedAiTitle: "AI Sandbox denied fields (denied-fields)",
+    mongoNoDeniedAi: "No collection-specific sensitive fields denied.",
   },
   yaml: {
-    loading: "Loading application.yml & rule matrix...",
-    heading: "Active YAML configuration & live rule controls",
+    loading: "Loading application.yml & unified SQL + MongoDB rule matrix...",
+    heading: "Active YAML configuration & unified Control Plane (SQL + MongoDB)",
     subheadingPrefix: "Inspect ",
-    subheadingMid: " and override any rule live via ",
+    subheadingMid: " and override any PostgreSQL or MongoDB rule live via ",
     subheadingEnd:
-      ". Switch back to Execution Lab to see the new policy take effect immediately.",
-    engineEnabled: "Engine enabled",
+      " (/actuator/dboptz). Every change applies immediately across both database engines with zero restart.",
+    engineEnabled: "Engine enabled (Kill-Switch)",
     dryRunMode: "Dry-run mode",
     resetOverrides: (count) => `Reset overrides (${count})`,
     highlightingHint: "Highlighting keys from selected scenario",
     registeredRules: (count) => `Registered rules (${count})`,
     defaultFallback: "Default fallback:",
+    filterAll: "All",
+    filterPg: "PostgreSQL",
+    filterMongo: "MongoDB",
     colRuleId: "Rule ID",
+    colEngine: "Engine",
     colSource: "Source",
     colCategory: "Category",
     colYamlMode: "YAML mode",
     colLiveMode: "Live mode",
   },
   playground: {
-    heading: "Dry-run SQL evaluation & provably-safe rewriter",
+    heading: "Dry-run SQL evaluation, Anti-IDOR & provably-safe rewriter",
     subheadingPrefix: "Test any SQL statement against live ",
     subheadingAnd: " and ",
-    subheadingEnd: " without modifying PostgreSQL data.",
+    subheadingEnd: " using the active OptzTenantContext without modifying PostgreSQL data.",
     sqlInput: "SQL input",
     evaluate: "Evaluate & preview rewrite",
     evaluating: "Evaluating...",
     emptyState:
-      "Run an evaluation to see fail-closed guard decisions, schema-aware lints, and whether SafeSqlRewriter proved semantic equivalence.",
+      "Run an evaluation to see fail-closed guard decisions, runtime Anti-IDOR matching against your active Tenant Context, schema-aware lints, and SafeSqlRewriter output.",
     allowed: "ALLOWED",
     blocked: (sqlState, rule) => `BLOCKED (${sqlState} / ${rule})`,
     rewritten: (list) => `Rewritten: ${list}`,
@@ -469,6 +707,10 @@ const EN: Dictionary = {
     findingsTitle: (count) => `Findings (${count})`,
     noFindings: "No findings reported.",
     presets: [
+      {
+        label: "Anti-IDOR: query tenant_id = 2 while logged in as Tenant 1",
+        sql: "SELECT id, full_name, email FROM customers WHERE tenant_id = 2",
+      },
       {
         label: "SELECT * expansion (attnum order)",
         sql: "SELECT c.*, o.total_cents FROM customers c JOIN orders o ON o.customer_id = c.id AND o.tenant_id = c.tenant_id WHERE c.tenant_id = 1",
@@ -489,9 +731,114 @@ const EN: Dictionary = {
         label: "Write CTE ledger tamper (blocked)",
         sql: "WITH wiped AS (DELETE FROM ledger_entries WHERE id = 1 RETURNING *) SELECT * FROM wiped",
       },
+      {
+        label: "AI Sandbox: Cartesian CROSS JOIN + repeat() DoS (blocked)",
+        sql: "SELECT e1.id, repeat('X', 5000000) FROM big_events e1 CROSS JOIN big_events e2 LIMIT 5",
+      },
     ],
   },
-  scenarios: {},
+  scenarios: {
+    "hibernate-n-plus-one": {
+      title: "HQL per-customer N+1 query loop",
+      summary: "Loads 12 customers for tenant 1, then runs 12 per-customer HQL order queries inside one @Transactional.",
+      withoutOptz: "Silently fires 1 + N sequential SELECTs inside one transaction; at 500 rows this causes 501 DB round-trips and pool exhaustion.",
+    },
+    "hibernate-entity-pii": {
+      title: "Full Entity HQL reads hidden PII column",
+      summary: "Hibernate selects every mapped column including sensitive cccd (@dboptz:pii) without explicit SQL.",
+      withoutOptz: "Sensitive national ID (cccd) is fetched into JVM memory and serialized unknowingly, violating PCI-DSS / GDPR.",
+    },
+    "hibernate-ledger-tamper": {
+      title: "HQL UPDATE on append-only ledger",
+      summary: "HQL bulk UPDATE compiles to UPDATE ledger_entries SET amount_cents = 0.",
+      withoutOptz: "PostgreSQL overwrites financial ledger_entries directly, breaking append-only accounting integrity.",
+    },
+    "jpa-ignore-case-index": {
+      title: "Derived IgnoreCase breaks B-Tree index",
+      summary: "findByTenantIdAndEmailIgnoreCase compiles to upper(email) = upper(?), defeating idx_customers_email.",
+      withoutOptz: "Wrapping email in upper() destroys B-Tree SARGability, turning an index lookup into a full table Seq Scan.",
+    },
+    "jpa-missing-tenant": {
+      title: "Derived method omits tenant_id",
+      summary: "orderRepository.findByStatus(\"PAID\") forgets TenantId on a tenant-scoped table.",
+      withoutOptz: "PostgreSQL returns PAID orders across ALL tenants (including Tenant 2) — a severe multi-tenant data breach.",
+    },
+    "jpa-deep-pageable": {
+      title: "Pageable deep OFFSET pagination",
+      summary: "PageRequest.of(120, 10) emits OFFSET 1200 LIMIT 10 (> large-offset: 1000).",
+      withoutOptz: "PostgreSQL reads and discards 1,200 rows per page request — O(N) CPU and I/O degradation as pages deepen.",
+    },
+    "native-leftmost-prefix": {
+      title: "Composite index leftmost-prefix skip + EXPLAIN",
+      summary: "Filters only created_at against composite index (category, created_at).",
+      withoutOptz: "Skipping leading column 'category' prevents B-Tree prefix search, forcing a full Sequential Scan.",
+    },
+    "native-self-join-leak": {
+      title: "Self-join cross-tenant bypass attempt",
+      summary: "Filters o1.tenant_id = :tid but joins o2 without tenant equality.",
+      withoutOptz: "Naive regex checks see 'tenant_id = ?' and pass the query, allowing alias o2 to leak cross-tenant rows.",
+    },
+    "native-global-join-fk": {
+      title: "Tenant + @dboptz:global join with unindexed FK",
+      summary: "Joins tenant-scoped orders/customers with @dboptz:global plans while flagging unindexed orders.customer_id FK.",
+      withoutOptz: "PostgreSQL does not auto-index foreign keys — parent deletes or joins scan the entire child orders table.",
+    },
+    "native-ai-cartesian-dos": {
+      title: "AI Text-to-SQL Cartesian CROSS JOIN + repeat() DoS",
+      summary: "Untrusted LLM query executes CROSS JOIN + memory-amplifying repeat().",
+      withoutOptz: "Even with SELECT-only DB permissions, a 2,500 × 2,500 Cartesian product with 5 MB repeat() strings exhausts DB CPU/RAM.",
+    },
+    "jdbc-anti-idor": {
+      title: "Runtime Anti-IDOR (OptzTenantContext) cross-tenant read",
+      summary: "Valid WHERE tenant_id = ? structure, but binds 2L while authenticated as Tenant 1.",
+      withoutOptz: "Static checks pass because WHERE tenant_id = ? is present — allowing Tenant 1 to read Tenant 2's private customer records (horizontal IDOR).",
+    },
+    "jdbc-implicit-cast": {
+      title: "PreparedStatement implicit type cast (Long -> VARCHAR)",
+      summary: "Binds BIGINT parameter to VARCHAR column customers.phone.",
+      withoutOptz: "Type mismatch causes runtime operator failure or implicit coercion that disables idx_customers_phone in production.",
+    },
+    "jdbc-tautology-delete": {
+      title: "Tautology DELETE WHERE id = -1 OR (1 < 2 AND NOT false)",
+      summary: "Disguised full-table DELETE reduced to TRUE by constant-folding.",
+      withoutOptz: "Bypasses naive missing-WHERE checks and permanently wipes all 2,500 rows in big_events.",
+    },
+    "jdbc-multi-statement": {
+      title: "Multi-statement injection (SELECT 1; DROP TABLE)",
+      summary: "Stacked statements separated by semicolon on raw Statement.",
+      withoutOptz: "The trailing DROP TABLE ledger_entries executes inside the same JDBC call, destroying financial data.",
+    },
+    "mongo-tautology-delete": {
+      title: "Tautological deleteMany ({ $or: [{status:'OLD'}, {$nor:[]}] })",
+      summary: "Disguised full-collection wipe using $nor:[] inside $or.",
+      withoutOptz: "MongoDB evaluates $nor:[] as TRUE, matching 100% of documents and wiping all 2,000 audit_events.",
+    },
+    "mongo-server-js": {
+      title: "Server-side JS injection via $where",
+      summary: "Executes $where JavaScript predicate on audit_events.",
+      withoutOptz: "MongoDB runs JS per document, opening NoSQL code injection while bypassing every B-Tree index.",
+    },
+    "mongo-anti-idor": {
+      title: "NoSQL Runtime Anti-IDOR (OptzTenantContext) cross-tenant find",
+      summary: "Same OptzTenantContext guards both PostgreSQL and MongoDB against reading tenantId='2'.",
+      withoutOptz: "Structural filter check passes because tenantId is present — leaking Tenant 2's External Tenant Corp profile.",
+    },
+    "mongo-ai-sandbox-exfil": {
+      title: "AI Sandbox blocks exclusion projection ({ passwordHash: 0 })",
+      summary: "Exclusion projection references denied field passwordHash and silently returns apiSecret.",
+      withoutOptz: "MongoDB returns all unexcluded fields including sensitive apiSecret directly to the LLM/Agent.",
+    },
+    "mongo-regex-explain": {
+      title: "Unanchored $regex + .skip(1200) + Async QUERY_PLANNER COLLSCAN",
+      summary: "Case-insensitive /error_42/i regex + skip(1200) on unindexed payload.",
+      withoutOptz: "Forces a full COLLSCAN evaluating regex on every doc and discarding the first 1,200 matches.",
+    },
+    "mongo-n-plus-one": {
+      title: "MongoDB N+1 loop via MongoOperationTracker",
+      summary: "10 repeated point lookups inside MongoOperationTracker.openScope() (threshold = 8).",
+      withoutOptz: "10 sequential network round-trips instead of one batched { customerCode: { $in: [...] } } query.",
+    },
+  },
 };
 
 /** Returns the UI dictionary for the requested locale. */

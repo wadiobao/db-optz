@@ -2,14 +2,14 @@ package io.github.wadiobao.dboptz.spring;
 
 import io.github.wadiobao.dboptz.kernel.api.Finding;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.kernel.api.OptzRule;
+import io.github.wadiobao.dboptz.kernel.api.OptzRuleContributor;
 import io.github.wadiobao.dboptz.kernel.api.Severity;
+import io.github.wadiobao.dboptz.kernel.api.cache.CacheStatsProvider;
 import io.github.wadiobao.dboptz.kernel.api.cache.CacheStatsSnapshot;
 import io.github.wadiobao.dboptz.kernel.engine.FindingPublisher;
 import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
-import io.github.wadiobao.dboptz.sql.api.SqlRule;
-import io.github.wadiobao.dboptz.sql.api.parse.SqlStatementParser;
-import io.github.wadiobao.dboptz.sql.engine.RuleRegistry;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -27,14 +27,12 @@ import org.springframework.boot.actuate.endpoint.annotation.WriteOperation;
 import org.springframework.lang.Nullable;
 
 /**
- * Spring Boot Actuator endpoint ({@code /actuator/dboptz}) exposing live {@code db-optz} status
- * and an emergency runtime kill-switch (disable enforcement, enable {@code dryRun}, or downgrade
- * individual rules without restarting the application).
+ * Engine-agnostic Spring Boot Actuator endpoint ({@code /actuator/dboptz}) exposing live
+ * {@code db-optz} status across all active database plugins and an emergency runtime kill-switch
+ * (disable enforcement, enable {@code dryRun}, or override individual rules without restarting).
  *
- * <p>Validates {@code ruleId} against registered rules and proxy lifecycle monitors to prevent
- * unbounded override-map growth, strips control characters before logging, and publishes a
- * {@code Severity.ERROR} {@code ENGINE_CONTROL_CHANGE} audit event through
- * {@link FindingPublisher} so SIEM logs always capture runtime guard mutations.
+ * <p>Uses only {@code db-optz-kernel} types so both SQL-only, MongoDB-only, and polyglot services
+ * share a single Actuator surface with zero cross-engine classpath coupling.
  *
  * @since 0.2.0
  */
@@ -43,93 +41,70 @@ public final class DbOptzActuatorEndpoint {
 
     static final Set<String> LIFECYCLE_RULE_IDS = Set.of(
             "LINT_N_PLUS_ONE",
-            "GUARD_LONG_TRANSACTION");
+            "GUARD_LONG_TRANSACTION",
+            "MONGO_LINT_N_PLUS_ONE",
+            "MONGO_LINT_COLLSCAN",
+            "MONGO_LINT_IN_MEMORY_SORT");
 
     private static final Logger LOG = LoggerFactory.getLogger(DbOptzActuatorEndpoint.class);
 
     private final RuntimeControl runtimeControl;
-    private final RuleRegistry registry;
+    private final List<OptzRuleContributor> contributors;
     private final ModeResolver baseModeResolver;
-    private final SqlStatementParser parser;
-    private final FindingPublisher publisher;
+    private final @Nullable CacheStatsProvider parserCacheStats;
+    private final @Nullable FindingPublisher publisher;
     private final Set<String> allowedRuleIds;
     private final boolean allowWrite;
 
+    /**
+     * Polyglot constructor supporting any combination of SQL and NoSQL {@link OptzRuleContributor}
+     * adapters (including MongoDB-only services without an SQL parser cache).
+     *
+     * @since 0.5.0
+     */
     public DbOptzActuatorEndpoint(
             RuntimeControl runtimeControl,
-            RuleRegistry registry,
+            List<OptzRuleContributor> contributors,
             ModeResolver baseModeResolver,
-            SqlStatementParser parser) {
-        this(runtimeControl, registry, baseModeResolver, parser, null, Set.of(), false);
-    }
-
-    public DbOptzActuatorEndpoint(
-            RuntimeControl runtimeControl,
-            RuleRegistry registry,
-            ModeResolver baseModeResolver,
-            SqlStatementParser parser,
-            @Nullable FindingPublisher publisher) {
-        this(runtimeControl, registry, baseModeResolver, parser, publisher, Set.of(), false);
-    }
-
-    public DbOptzActuatorEndpoint(
-            RuntimeControl runtimeControl,
-            RuleRegistry registry,
-            ModeResolver baseModeResolver,
-            SqlStatementParser parser,
+            @Nullable CacheStatsProvider parserCacheStats,
             @Nullable FindingPublisher publisher,
-            Set<String> extraKnownRuleIds) {
-        this(runtimeControl, registry, baseModeResolver, parser, publisher, extraKnownRuleIds, false);
-    }
-
-    public DbOptzActuatorEndpoint(
-            RuntimeControl runtimeControl,
-            RuleRegistry registry,
-            ModeResolver baseModeResolver,
-            SqlStatementParser parser,
-            @Nullable FindingPublisher publisher,
-            Set<String> extraKnownRuleIds,
             boolean allowWrite) {
         this.runtimeControl = Objects.requireNonNull(runtimeControl, "runtimeControl");
-        this.registry = Objects.requireNonNull(registry, "registry");
+        this.contributors = contributors == null ? List.of() : List.copyOf(contributors);
         this.baseModeResolver = Objects.requireNonNull(baseModeResolver, "baseModeResolver");
-        this.parser = Objects.requireNonNull(parser, "parser");
+        this.parserCacheStats = parserCacheStats;
         this.publisher = publisher;
         this.allowWrite = allowWrite;
-        Set<String> known = new HashSet<>();
-        for (SqlRule rule : registry.rules()) {
-            known.add(rule.id().toUpperCase(Locale.ROOT));
-        }
-        known.addAll(LIFECYCLE_RULE_IDS);
-        if (extraKnownRuleIds != null) {
-            for (String id : extraKnownRuleIds) {
-                if (id != null && !id.isBlank()) {
-                    known.add(id.trim().toUpperCase(Locale.ROOT));
-                }
+        Set<String> known = new HashSet<>(LIFECYCLE_RULE_IDS);
+        for (OptzRuleContributor contributor : this.contributors) {
+            if (contributor == null) {
+                continue;
+            }
+            for (OptzRule rule : contributor.rules()) {
+                known.add(rule.id().toUpperCase(Locale.ROOT));
             }
         }
         this.allowedRuleIds = Set.copyOf(known);
     }
 
-    /** Returns live status, effective per-rule modes, and parser cache statistics. */
+    /** Returns live status, effective per-rule modes across all active engines, and optional SQL parser cache stats. */
     @ReadOperation
     public Map<String, Object> status() {
         List<Map<String, Object>> rules = new ArrayList<>();
-        for (SqlRule rule : registry.rules()) {
-            Map<String, Object> entry = new LinkedHashMap<>();
-            entry.put("id", rule.id());
-            entry.put("category", rule.category().name());
-            entry.put("order", rule.order());
-            entry.put("effectiveMode", runtimeControl.effectiveMode(rule, baseModeResolver).name());
-            rules.add(entry);
+        for (OptzRuleContributor contributor : contributors) {
+            if (contributor == null) {
+                continue;
+            }
+            for (OptzRule rule : contributor.rules()) {
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("id", rule.id());
+                entry.put("engine", contributor.engine());
+                entry.put("category", rule.category().name());
+                entry.put("order", rule.order());
+                entry.put("effectiveMode", runtimeControl.effectiveMode(rule, baseModeResolver).name());
+                rules.add(entry);
+            }
         }
-
-        CacheStatsSnapshot stats = parser.cacheStats();
-        Map<String, Object> cache = new LinkedHashMap<>();
-        cache.put("hitCount", stats.hitCount());
-        cache.put("missCount", stats.missCount());
-        cache.put("evictionCount", stats.evictionCount());
-        cache.put("hitRate", stats.hitRate());
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("enabled", runtimeControl.isEnabled());
@@ -137,7 +112,17 @@ public final class DbOptzActuatorEndpoint {
         out.put("allowWrite", allowWrite);
         out.put("modeOverrides", runtimeControl.modeOverrides());
         out.put("rules", rules);
-        out.put("parserCache", cache);
+        if (parserCacheStats != null) {
+            CacheStatsSnapshot stats = parserCacheStats.cacheStats();
+            if (stats != null) {
+                Map<String, Object> cache = new LinkedHashMap<>();
+                cache.put("hitCount", stats.hitCount());
+                cache.put("missCount", stats.missCount());
+                cache.put("evictionCount", stats.evictionCount());
+                cache.put("hitRate", stats.hitRate());
+                out.put("parserCache", cache);
+            }
+        }
         return out;
     }
 

@@ -160,7 +160,7 @@ public final class DbOptzDataSourceBeanPostProcessor
                 dialects.sqlDialect);
 
         AsyncExplainAnalyzer explainAnalyzer = null;
-        ExplainConfig explainConfig = props.getExplain().toExplainConfig();
+        ExplainConfig explainConfig = SqlPropertiesMapper.toExplainConfig(props.getExplain());
         if (explainConfig.enabled()) {
             ExplainMetrics explainMetrics = explainMetricsProvider.getIfAvailable(() -> ExplainMetrics.NOOP);
             explainAnalyzer = new AsyncExplainAnalyzer(
@@ -177,7 +177,7 @@ public final class DbOptzDataSourceBeanPostProcessor
                 engine,
                 publisher,
                 explainAnalyzer,
-                props.getTransaction().toTransactionMonitorConfig(),
+                SqlPropertiesMapper.toTransactionMonitorConfig(props.getTransaction()),
                 props.getDatasource().isAllowVendorUnwrap());
     }
 

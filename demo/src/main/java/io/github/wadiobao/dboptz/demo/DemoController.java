@@ -1,20 +1,26 @@
 package io.github.wadiobao.dboptz.demo;
 
+import io.github.wadiobao.dboptz.jdbc.metadata.JdbcMetadataExtractor;
+import io.github.wadiobao.dboptz.kernel.api.GuardViolation;
 import io.github.wadiobao.dboptz.kernel.api.Mode;
+import io.github.wadiobao.dboptz.kernel.api.OptzRule;
+import io.github.wadiobao.dboptz.kernel.api.OptzTenantContext;
+import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
+import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
+import io.github.wadiobao.dboptz.mongo.engine.MongoOperationTracker;
+import io.github.wadiobao.dboptz.mongo.engine.MongoRuleRegistry;
+import io.github.wadiobao.dboptz.mongo.explain.MongoAsyncExplainAnalyzer;
+import io.github.wadiobao.dboptz.spring.DbOptzProperties;
 import io.github.wadiobao.dboptz.sql.api.SqlGuardViolationException;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
 import io.github.wadiobao.dboptz.sql.api.parse.SqlStatementParser;
 import io.github.wadiobao.dboptz.sql.api.rewrite.RewriteOptions;
 import io.github.wadiobao.dboptz.sql.api.rewrite.RewriteResult;
-import io.github.wadiobao.dboptz.kernel.engine.ModeResolver;
 import io.github.wadiobao.dboptz.sql.engine.Outcome;
 import io.github.wadiobao.dboptz.sql.engine.RuleEngine;
 import io.github.wadiobao.dboptz.sql.engine.RuleRegistry;
-import io.github.wadiobao.dboptz.kernel.engine.RuntimeControl;
-import io.github.wadiobao.dboptz.jdbc.metadata.JdbcMetadataExtractor;
 import io.github.wadiobao.dboptz.sql.rewrite.SafeSqlRewriter;
-import io.github.wadiobao.dboptz.spring.DbOptzProperties;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -27,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import javax.sql.DataSource;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -36,12 +43,14 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * REST API powering the sql-optz interactive workbench: real Hibernate / Spring Data JPA / Native
- * SQL / Raw JDBC scenario execution, live PostgreSQL schema introspection, YAML + live rule matrix
- * control, SQL playground/rewriter, and Micrometer telemetry.
+ * REST API powering the polyglot {@code db-optz} interactive workbench: real PostgreSQL
+ * (Hibernate / Spring Data JPA / Native SQL / Raw JDBC) and MongoDB 7 scenario execution with
+ * interactive {@link OptzTenantContext} Anti-IDOR switching, live schema introspection, unified
+ * SQL + MongoDB {@link RuntimeControl} matrix, SQL playground/rewriter, and Micrometer telemetry.
  */
 @RestController
 @RequestMapping("/demo")
@@ -49,11 +58,14 @@ public class DemoController {
 
     private final DemoScenarioService scenarioService;
     private final DemoSchemaInspector schemaInspector;
+    private final DemoMongoSchemaInspector mongoSchemaInspector;
     private final SqlTraceRecorder sqlTraceRecorder;
+    private final MongoTraceRecorder mongoTraceRecorder;
     private final DemoEventStore eventStore;
     private final MeterRegistry meterRegistry;
     private final SqlStatementParser sqlParser;
     private final RuleRegistry ruleRegistry;
+    private final ObjectProvider<MongoRuleRegistry> mongoRuleRegistryProvider;
     private final ModeResolver modeResolver;
     private final RuntimeControl runtimeControl;
     private final DbOptzProperties properties;
@@ -64,22 +76,28 @@ public class DemoController {
     public DemoController(
             DemoScenarioService scenarioService,
             DemoSchemaInspector schemaInspector,
+            DemoMongoSchemaInspector mongoSchemaInspector,
             SqlTraceRecorder sqlTraceRecorder,
+            MongoTraceRecorder mongoTraceRecorder,
             DataSource dataSource,
             DemoEventStore eventStore,
             MeterRegistry meterRegistry,
             SqlStatementParser sqlParser,
             RuleRegistry ruleRegistry,
+            ObjectProvider<MongoRuleRegistry> mongoRuleRegistryProvider,
             ModeResolver modeResolver,
             RuntimeControl runtimeControl,
             DbOptzProperties properties) {
         this.scenarioService = scenarioService;
         this.schemaInspector = schemaInspector;
+        this.mongoSchemaInspector = mongoSchemaInspector;
         this.sqlTraceRecorder = sqlTraceRecorder;
+        this.mongoTraceRecorder = mongoTraceRecorder;
         this.eventStore = eventStore;
         this.meterRegistry = meterRegistry;
         this.sqlParser = sqlParser;
         this.ruleRegistry = ruleRegistry;
+        this.mongoRuleRegistryProvider = mongoRuleRegistryProvider;
         this.modeResolver = modeResolver;
         this.runtimeControl = runtimeControl;
         this.properties = properties;
@@ -87,15 +105,20 @@ public class DemoController {
         this.rawApplicationYaml = loadRawYaml();
     }
 
-    /** Lists all 12 real scenarios across Hibernate, Spring Data JPA, Native SQL, and Raw JDBC. */
+    /** Lists all 20 real scenarios across PostgreSQL (4 Java layers) and MongoDB (NoSQL). */
     @GetMapping("/scenarios")
     public Map<String, Object> listScenarios() {
         return Map.of("scenarios", scenarioService.scenarioCatalog());
     }
 
-    /** Executes one scenario through the full proxy stack and returns captured SQL + findings. */
+    /**
+     * Executes one scenario through the full SQL or MongoDB proxy stack, optionally binding an
+     * active {@link OptzTenantContext} for live Anti-IDOR verification.
+     */
     @PostMapping("/scenarios/{id}")
-    public ResponseEntity<Map<String, Object>> executeScenario(@PathVariable String id) {
+    public ResponseEntity<Map<String, Object>> executeScenario(
+            @PathVariable String id,
+            @RequestParam(name = "activeTenant", required = false) String activeTenant) {
         Map<String, Object> meta = scenarioService.scenarioCatalog().stream()
                 .filter(s -> id.equals(s.get("id")))
                 .findFirst()
@@ -104,26 +127,38 @@ public class DemoController {
             return ResponseEntity.badRequest().body(Map.of("error", "Unknown scenario: " + id));
         }
 
+        String normalizedTenant = normalizeTenantParam(activeTenant);
         sqlTraceRecorder.beginCapture();
+        mongoTraceRecorder.beginCapture();
         eventStore.beginRequestCapture();
         long startNanos = System.nanoTime();
         DemoScenarioService.ExecutionSummary summary = null;
         Throwable failure = null;
         try {
-            summary = scenarioService.runScenario(id);
+            if (normalizedTenant != null) {
+                try (OptzTenantContext.Scope ignored = OptzTenantContext.open(normalizedTenant)) {
+                    summary = scenarioService.runScenario(id);
+                }
+            } else {
+                summary = scenarioService.runScenario(id);
+            }
         } catch (Throwable ex) {
             failure = ex;
         }
         double totalMs = Math.round(((System.nanoTime() - startNanos) / 1_000_000.0) * 100.0) / 100.0;
         List<Map<String, Object>> capturedSql = sqlTraceRecorder.endCapture();
+        List<Map<String, Object>> capturedMongo = mongoTraceRecorder.endCapture();
+        List<Map<String, Object>> capturedAll = capturedMongo.isEmpty() ? capturedSql : capturedMongo;
         DemoEventStore.CapturedEvents capturedEvents = eventStore.endRequestCapture();
 
-        SqlGuardViolationException violation = findViolation(failure);
+        GuardViolation violation = findViolation(failure);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("scenario", meta);
+        body.put("engine", meta.getOrDefault("engine", "postgresql"));
+        body.put("activeTenant", normalizedTenant);
         body.put("totalMs", totalMs);
-        body.put("capturedQueries", capturedSql);
-        body.put("queryCount", capturedSql.size());
+        body.put("capturedQueries", capturedAll);
+        body.put("queryCount", capturedAll.size());
         body.put("findings", capturedEvents.findings());
         body.put("auditLogs", capturedEvents.auditLogs());
         body.put("runtimeState", Map.of(
@@ -132,10 +167,12 @@ public class DemoController {
 
         if (violation != null) {
             body.put("status", "BLOCKED");
-            body.put("sqlState", violation.getSQLState());
+            body.put("sqlState", violation instanceof SqlGuardViolationException sqlEx
+                    ? sqlEx.getSQLState()
+                    : "MONGO");
             body.put("blockingRule", violation.getRuleId());
             body.put("statementId", violation.getStatementId());
-            body.put("error", violation.getMessage());
+            body.put("error", ((Throwable) violation).getMessage());
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(body);
         }
         if (failure != null) {
@@ -152,43 +189,50 @@ public class DemoController {
         return ResponseEntity.ok(body);
     }
 
-    /** Live PostgreSQL pg_catalog introspection: tables, columns, indexes, FKs, @sqloptz:* tags, sample rows. */
+    /** Live polyglot introspection: PostgreSQL pg_catalog tables + MongoDB 7 collections & indexes. */
     @GetMapping("/schema")
     public Map<String, Object> inspectSchema() throws Exception {
-        return schemaInspector.inspectSchema();
+        Map<String, Object> result = new LinkedHashMap<>(schemaInspector.inspectSchema());
+        result.put("mongo", mongoSchemaInspector.inspectMongoSchema());
+        return result;
     }
 
-    /** Returns raw application.yml, active properties, and live effective mode of every registered rule. */
+    /** Returns raw application.yml and the unified live SQL + MongoDB rule matrix. */
     @GetMapping("/config")
     public Map<String, Object> inspectConfig() {
         List<Map<String, Object>> rules = new ArrayList<>();
         for (SqlRule rule : ruleRegistry.rules()) {
             Mode configuredMode = modeResolver.modeOf(rule);
             Mode effectiveMode = runtimeControl.effectiveMode(rule, modeResolver);
-            Map<String, Object> r = new LinkedHashMap<>();
-            r.put("ruleId", rule.id());
-            r.put("category", rule.category().name());
-            r.put("order", rule.order());
-            r.put("configuredMode", configuredMode.name());
-            r.put("effectiveMode", effectiveMode.name());
-            r.put("overridden", effectiveMode != configuredMode);
-            r.put("source", inferSource(rule.id()));
-            rules.add(r);
+            rules.add(ruleRow(rule.id(), rule.category().name(), rule.order(),
+                    configuredMode, effectiveMode, inferSource(rule.id()), "postgresql"));
         }
-        // Add JDBC lifecycle rules controlled by ModeResolver & RuntimeControl
         for (String lifecycleId : List.of("LINT_N_PLUS_ONE", "GUARD_LONG_TRANSACTION")) {
-            Mode configuredMode = properties.getRules().getOrDefault(lifecycleId, properties.getDefaultMode());
+            Mode configuredMode = modeResolver.modeOfId(lifecycleId);
             Mode override = runtimeControl.overrideFor(lifecycleId);
             Mode effectiveMode = override != null ? override : configuredMode;
-            Map<String, Object> r = new LinkedHashMap<>();
-            r.put("ruleId", lifecycleId);
-            r.put("category", lifecycleId.startsWith("GUARD_") ? "GUARD" : "LINT");
-            r.put("order", 900);
-            r.put("configuredMode", configuredMode.name());
-            r.put("effectiveMode", effectiveMode.name());
-            r.put("overridden", effectiveMode != configuredMode);
-            r.put("source", "JDBC Lifecycle");
-            rules.add(r);
+            rules.add(ruleRow(lifecycleId, lifecycleId.startsWith("GUARD_") ? "GUARD" : "LINT",
+                    900, configuredMode, effectiveMode, "JDBC Lifecycle", "postgresql"));
+        }
+
+        MongoRuleRegistry mongoRegistry = mongoRuleRegistryProvider.getIfAvailable();
+        if (mongoRegistry != null) {
+            for (OptzRule rule : mongoRegistry.rules()) {
+                Mode configuredMode = modeResolver.modeOf(rule);
+                Mode effectiveMode = runtimeControl.effectiveMode(rule, modeResolver);
+                rules.add(ruleRow(rule.id(), rule.category().name(), rule.order(),
+                        configuredMode, effectiveMode, inferSource(rule.id()), "mongodb"));
+            }
+            for (String extraMongoId : List.of(
+                    MongoOperationTracker.RULE_ID,
+                    MongoAsyncExplainAnalyzer.RULE_COLLSCAN,
+                    MongoAsyncExplainAnalyzer.RULE_IN_MEMORY_SORT)) {
+                Mode configuredMode = modeResolver.modeOfId(extraMongoId);
+                Mode override = runtimeControl.overrideFor(extraMongoId);
+                Mode effectiveMode = override != null ? override : configuredMode;
+                rules.add(ruleRow(extraMongoId, "LINT", 950,
+                        configuredMode, effectiveMode, inferSource(extraMongoId), "mongodb"));
+            }
         }
 
         Map<String, Object> result = new LinkedHashMap<>();
@@ -201,7 +245,7 @@ public class DemoController {
         return result;
     }
 
-    /** Live-updates RuntimeControl (enabled, dryRun, or single rule mode) to demonstrate YAML effect instantly. */
+    /** Live-updates unified RuntimeControl across both PostgreSQL and MongoDB engines. */
     @PostMapping("/config/control")
     public ResponseEntity<Map<String, Object>> updateControl(@RequestBody Map<String, Object> body) {
         if (body == null) {
@@ -233,9 +277,17 @@ public class DemoController {
     @PostMapping("/playground")
     public Map<String, Object> playground(@RequestBody Map<String, String> body) {
         String sql = body == null ? "" : body.getOrDefault("sql", "");
+        String activeTenant = body == null ? null : normalizeTenantParam(body.get("activeTenant"));
         RuleEngine previewEngine = new RuleEngine(
                 sqlParser, ruleRegistry, modeResolver, Clock.systemUTC(), runtimeControl, schemaMetadata, null);
-        Outcome outcome = previewEngine.evaluate(sql);
+        Outcome outcome;
+        if (activeTenant != null) {
+            try (OptzTenantContext.Scope ignored = OptzTenantContext.open(activeTenant)) {
+                outcome = previewEngine.evaluate(sql);
+            }
+        } else {
+            outcome = previewEngine.evaluate(sql);
+        }
         RewriteResult rewrite = rewriter.rewrite(sql, schemaMetadata, RewriteOptions.allSafe());
 
         List<Map<String, Object>> findings = outcome.findings().stream()
@@ -277,7 +329,7 @@ public class DemoController {
         return Map.of("cleared", true);
     }
 
-    /** Aggregated Micrometer telemetry for the workbench status strip. */
+    /** Aggregated Micrometer telemetry across PostgreSQL and MongoDB for the workbench header. */
     @GetMapping("/metrics")
     public Map<String, Object> metrics() {
         double allowed = counterSum("dboptz.evaluations.total", "outcome", "allowed");
@@ -294,19 +346,67 @@ public class DemoController {
                 findingsByRule.merge(rule, c.count(), Double::sum);
             }
         }
+        long mongoCollScans = findingsByRule.getOrDefault(MongoAsyncExplainAnalyzer.RULE_COLLSCAN, 0.0).longValue();
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("allowed", (long) allowed);
         result.put("blocked", (long) blocked);
         result.put("explainSubmitted", (long) explainSubmitted);
-        result.put("explainSeqScans", (long) explainSeqScan);
+        result.put("explainSeqScans", (long) explainSeqScan + mongoCollScans);
+        result.put("mongoCollScans", mongoCollScans);
         result.put("parserCacheHits", (long) cacheHits);
         result.put("parserCacheMisses", (long) cacheMisses);
         result.put("findingsByRule", findingsByRule);
         return result;
     }
 
+    private static Map<String, Object> ruleRow(
+            String ruleId,
+            String category,
+            int order,
+            Mode configuredMode,
+            Mode effectiveMode,
+            String source,
+            String engine) {
+        Map<String, Object> r = new LinkedHashMap<>();
+        r.put("ruleId", ruleId);
+        r.put("category", category);
+        r.put("order", order);
+        r.put("configuredMode", configuredMode.name());
+        r.put("effectiveMode", effectiveMode.name());
+        r.put("overridden", effectiveMode != configuredMode);
+        r.put("source", source);
+        r.put("engine", engine);
+        return r;
+    }
+
+    private static String normalizeTenantParam(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || "off".equalsIgnoreCase(trimmed) || "none".equalsIgnoreCase(trimmed)) {
+            return null;
+        }
+        return trimmed;
+    }
+
     private static String inferSource(String ruleId) {
+        if (ruleId.startsWith("MONGO_")) {
+            if (ruleId.contains("TENANT")) {
+                return "MongoDB SaaS";
+            }
+            if (ruleId.contains("AI_SANDBOX")) {
+                return "MongoDB AI Sandbox";
+            }
+            if (ruleId.contains("N_PLUS_ONE")) {
+                return "MongoDB Lifecycle";
+            }
+            if (ruleId.contains("COLLSCAN") || ruleId.contains("IN_MEMORY_SORT")) {
+                return "MongoDB Explain";
+            }
+            return "MongoDB Core";
+        }
         if (ruleId.contains("LEDGER") || ruleId.contains("PII")) {
             return "Fintech Pack";
         }
@@ -316,14 +416,14 @@ public class DemoController {
         if (ruleId.contains("AI_SANDBOX") || ruleId.contains("COMPLEXITY")) {
             return "AI Sandbox Pack";
         }
-        return "Core";
+        return "SQL Core";
     }
 
-    private static SqlGuardViolationException findViolation(Throwable t) {
+    private static GuardViolation findViolation(Throwable t) {
         Throwable cur = t;
         int guard = 0;
         while (cur != null && guard++ < 16) {
-            if (cur instanceof SqlGuardViolationException v) {
+            if (cur instanceof GuardViolation v) {
                 return v;
             }
             cur = cur.getCause();
@@ -340,8 +440,11 @@ public class DemoController {
     }
 
     private double counterSum(String name, String tagKey, String tagVal) {
-        Counter c = meterRegistry.find(name).tag(tagKey, tagVal).counter();
-        return c == null ? 0.0 : c.count();
+        double sum = 0.0;
+        for (Counter c : meterRegistry.find(name).tag(tagKey, tagVal).counters()) {
+            sum += c.count();
+        }
+        return sum;
     }
 
     private double functionCounter(String name) {

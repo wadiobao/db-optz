@@ -1,2 +1,3 @@
 io.github.wadiobao.dboptz.spring.DbOptzKernelAutoConfiguration
 io.github.wadiobao.dboptz.spring.DbOptzSqlAutoConfiguration
+io.github.wadiobao.dboptz.spring.DbOptzMongoAutoConfiguration

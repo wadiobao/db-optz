@@ -1,43 +1,25 @@
 services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: fintech_demo
-      POSTGRES_USER: app_user
-      POSTGRES_PASSWORD: app_password
-    ports:
-      - "127.0.0.1:5432:5432"
-    volumes:
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    networks:
-      - backend-net
-    mem_limit: 256m
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app_user -d fintech_demo"]
-      interval: 5s
-      timeout: 3s
-      retries: 15
-
   backend:
     build:
       context: ..
       dockerfile: demo/Dockerfile
     image: db-optz-demo-backend:latest
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/fintech_demo
-      SPRING_DATASOURCE_USERNAME: app_user
-      SPRING_DATASOURCE_PASSWORD: app_password
+      # Connects to your EXISTING PostgreSQL & MongoDB on the host (0 new DB images pulled).
+      # Override any value via demo/.env (copy from demo/.env.example).
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${POSTGRES_HOST:-host.docker.internal}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-fintech_demo}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-}
+      SPRING_DATA_MONGODB_URI: ${MONGO_URI:-mongodb://host.docker.internal:27017/fintech_demo}
+      DEMO_AUTO_SEED: ${DEMO_AUTO_SEED:-true}
     ports:
       - "127.0.0.1:8080:8080"
     networks:
-      - backend-net
       - frontend-net
     mem_limit: 512m
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health | grep -q UP || exit 1"]
       interval: 5s
@@ -67,6 +49,3 @@ services:
 networks:
   frontend-net:
     driver: bridge
-  backend-net:
-    driver: bridge
-    internal: true

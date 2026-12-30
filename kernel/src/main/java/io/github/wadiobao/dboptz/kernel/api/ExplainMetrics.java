@@ -27,6 +27,8 @@ public interface ExplainMetrics {
         NESTED_LOOP_HIGH_ROWS,
         INEFFICIENT_INDEX_FILTER,
         STALE_STATS,
+        COLLSCAN,
+        IN_MEMORY_SORT,
         OK,
         ERROR
     }

@@ -105,7 +105,8 @@ Enforces a top-level conjunctive (`AND`) equality predicate (`=` or non-negated 
 - Rejects `OR` bypasses (`WHERE tenant_id = ? OR status = 'PUBLIC'`), self-comparison tautologies
   (`WHERE tenant_id = tenant_id`), unconstrained inner CTEs/subqueries, and `LEFT JOIN` right-side
   tables lacking isolation.
-- Propagates `INNER JOIN` equivalences (`o.tenant_id = i.tenant_id AND o.tenant_id = ?`).
+- Propagates `INNER JOIN` equivalences (`o.tenant_id = i.tenant_id AND o.tenant_id = ?`) and directed `LEFT JOIN` equivalences (`left → right` only, never `right → left`).
+- **Runtime Anti-IDOR (`verify-tenant-context: true`)**: When `OptzTenantContext.open(tenantId)` is active on the request thread, verifies every SQL literal (via SHA-256 `BoundColumnValues`), JDBC `?` parameter (including `addBatch()`), and PostgreSQL `= ANY(?)` array element against the authenticated tenant without retaining or logging raw literals.
 - Exempts tables listed in `exempt-tables` or tagged `@dboptz:global`.
 - Supports `fail-closed-on-unknown-table: true` (pair with `db-optz.metadata.warmup-tagged-tables: true`).
 
@@ -235,3 +236,23 @@ never `EXPLAIN ANALYZE`:
 - **`EXPLAIN_NESTED_LOOP_HIGH_ROWS`** *(since 0.3.0)*: `Nested Loop` with high estimated output rows (`>= 10,000`) or large outer input driving a `Seq Scan` inner child.
 - **`EXPLAIN_INEFFICIENT_INDEX_FILTER`** *(since 0.3.0)*: `Index Scan` / `Index Only Scan` / `Bitmap Heap Scan` with a heavy post-index `Filter`, suggesting a composite or partial index.
 - **`EXPLAIN_STALE_STATS`** *(since 0.3.0)*: Detects tables with high `pg_stat_user_tables.n_mod_since_analyze` or large drift between `n_live_tup` and planner `Seq Scan` row estimates, recommending `ANALYZE <table>`.
+
+---
+
+## MongoDB NoSQL Rules (`db-optz-mongo`, *since 0.5.0*)
+
+Intercepted fail-closed at the driver boundary (`SmartMongoClientProxy`) with pre-codec depth (`32`) and node (`2,048`) DoS budgets and zero-literal `BsonShapeFingerprinter`. See [nosql/mongo/README.md](../nosql/mongo/README.md) for full configuration.
+
+| Rule ID | Category | Summary |
+|---|---|---|
+| `MONGO_GUARD_EMPTY_FILTER_WRITE` | `GUARD` | Blocks empty or tautological filters (`{}`, `{$comment:...}`, `{$nor:[]}`, `{$or:[{},...]}`, `{$nin:[]}`, `{$jsonSchema:{}}`, constant-true `$expr`) on `deleteMany`, `updateMany`, `bulkWrite`, `drop`, and `runCommand`. |
+| `MONGO_GUARD_NO_SERVER_JS` | `GUARD` | Recursively blocks `$where`, `$function`, `$accumulator`, `BsonJavaScript`, `mapReduce`, and `eval` across filters, pipelines, `let`, and `runCommand`. |
+| `MONGO_GUARD_TENANT_ISOLATION` | `GUARD` | Enforces conjunctive `tenantId` binding + runtime `OptzTenantContext` Anti-IDOR across reads, updates, update pipelines (`$project`/`$unset`/parent dot-path overwrite), `upsert + $in`, `$lookup`/`$unionWith`/`$out`/`$merge`, `watch()`, and `estimatedDocumentCount()`. |
+| `MONGO_GUARD_TENANT_INSERT_REQUIRED` | `GUARD` | Requires non-null `tenantId` matching active `OptzTenantContext` on inserts and replacements (`insertOne`, `insertMany`, `replaceOne`, `bulkWrite`). |
+| `MONGO_GUARD_READ_ONLY` | `GUARD` | Blocks all write/DDL operations and `$out`/`$merge` while allowing driver heartbeats (`ping`, `hello`). |
+| `MONGO_GUARD_AI_SANDBOX` | `GUARD` | Read-only Text-to-MQL sandbox enforcing inclusion-only projections, `denied-fields`, 64-bit `limit <= maxRows`, post-`$unwind`/`$facet` limit safety, `skip <= maxSkip`, and system collection denial. |
+| `MONGO_LINT_UNANCHORED_REGEX` | `LINT` | Flags `$regex` lacking leading `^`, multiline `m`, top-level `^a|b`, or case-insensitive `i` without matching `Collation`. |
+| `MONGO_LINT_LARGE_SKIP` | `LINT` | Flags `.skip(N)` / `$skip: N` above `db-optz.mongo.large-skip` (default `1,000`). |
+| `MONGO_LINT_N_PLUS_ONE` | `LINT` | Detects repeated identical BSON shape fingerprints within `MongoOperationTracker.openScope()` or a `ClientSession` (identity-weakref tracking). |
+| `MONGO_LINT_COLLSCAN` | `LINT` | Async 5-gate `QUERY_PLANNER` explain detecting `COLLSCAN` across Classic, SBE (`queryPlan`), Sharded (`SHARD_MERGE`), and Aggregation (`$cursor`) plans. |
+| `MONGO_LINT_IN_MEMORY_SORT` | `LINT` | Async `QUERY_PLANNER` explain detecting blocking in-memory `SORT` / pipeline `$sort`. |

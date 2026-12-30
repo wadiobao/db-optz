@@ -1,8 +1,8 @@
 # `db-optz-pack-ai-sandbox`
 
-**Fail-closed SQL execution sandbox for LLM-generated (Text-to-SQL) and untrusted BI queries on PostgreSQL & Spring Boot 3.**
+**Polyglot fail-closed execution sandbox for LLM-generated (Text-to-SQL & Text-to-MQL) and untrusted BI queries on PostgreSQL & MongoDB.**
 
-> Part of [`db-optz`](../../README.md) • Zero extra runtime dependencies beyond `db-optz-sql-core` • Auto-discovered via `java.util.ServiceLoader`
+> Part of [`db-optz`](../../README.md) • Polyglot Domain Pack (`<optional>true</optional>` on both `db-optz-sql-core` & `db-optz-mongo` — never pulls an unused DB engine!) • Auto-discovered via `java.util.ServiceLoader` (`RulePack` + `MongoRulePack`)
 
 ---
 
@@ -79,10 +79,11 @@ RuleRegistry registry = new RuleRegistry(List.of(
 
 ## Rules Included
 
-| Rule ID | Category | Order | What It Enforces |
-|---|---|---|---|
-| `GUARD_AI_SANDBOX` | `GUARD` | `25` | Single pure read-only `SELECT` only; blocks writes, DDL, row locks (`FOR UPDATE`/`FOR SHARE`), non-pure functions (`pg_sleep`, `pg_read_file`, etc.), DoS amplifying functions (`generate_series`, `unnest`, `repeat`, `lpad`, `rpad`), 1/2/3-part system catalogs (`pg_catalog.*`, `information_schema.*`, `pg_temp.*`, `pg_toast.*`, `pg_*`), and missing/unbounded/subquery-only outer `LIMIT` (`LIMIT ALL`, `LIMIT NULL`, `FETCH ... WITH TIES`, `FETCH ... PERCENT`, or `> max-rows`) |
-| `GUARD_COMPLEXITY_BUDGET` | `GUARD` | `26` | Enforces hard caps on `JOIN` count, subquery nesting depth, and CTE count; blocks Cartesian joins (`CROSS JOIN`, comma joins, `JOIN` without `ON`/`USING`, and degenerate `JOIN ON 1 = 1` / `ON true`) and `WITH RECURSIVE` |
+| Rule ID | Engine | Category | Order | What It Enforces |
+|---|---|---|---|---|
+| `GUARD_AI_SANDBOX` | SQL | `GUARD` | `25` | Single pure read-only `SELECT` only; blocks writes, DDL, row locks (`FOR UPDATE`/`FOR SHARE`), non-pure functions (`pg_sleep`, `pg_read_file`, etc.), DoS amplifying functions (`generate_series`, `unnest`, `repeat`, `lpad`, `rpad`), 1/2/3-part system catalogs (`pg_catalog.*`, `information_schema.*`, `pg_temp.*`, `pg_toast.*`, `pg_*`), and missing/unbounded/subquery-only outer `LIMIT` (`LIMIT ALL`, `LIMIT NULL`, `FETCH ... WITH TIES`, `FETCH ... PERCENT`, or `> max-rows`) |
+| `GUARD_COMPLEXITY_BUDGET` | SQL | `GUARD` | `26` | Enforces hard caps on `JOIN` count, subquery nesting depth, and CTE count; blocks Cartesian joins (`CROSS JOIN`, comma joins, `JOIN` without `ON`/`USING`, and degenerate `JOIN ON 1 = 1` / `ON true`) and `WITH RECURSIVE` |
+| `MONGO_GUARD_AI_SANDBOX` | MongoDB | `GUARD` | `35` | Strict Text-to-MQL sandbox: collection allowlist/denylist, blocks `$out`/`$merge`/`$documents`/admin stages/metadata reconnaissance (`listCollections`, `serverStatus`)/`explain()`, enforces 64-bit `limit <= maxRows` (invalidated by `$unwind`/`$lookup`), `skip <= maxSkip`, nested `$facet` stage & `$lookup` budgets, and enforces inclusion projection blocking `deniedFields` across projections, aliases, filters, and `distinct()` |
 
 ---
 

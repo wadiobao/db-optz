@@ -12,16 +12,13 @@
 
   <artifactId>db-optz-spring-boot-starter</artifactId>
   <name>db-optz Spring Boot Starter</name>
-  <description>Spring Boot 3 auto-configuration for db-optz kernel governance, JDBC DataSource proxying, dialect detection, EXPLAIN analysis, and Micrometer metrics.</description>
+  <description>Pure-kernel Spring Boot 3 starter for db-optz with Two-Axis opt-in Database Plugins (db-optz-dialect-postgres, db-optz-mongo) and Domain Pack Plugins (db-optz-pack-*).</description>
 
   <dependencies>
+    <!-- Pure-kernel required dependencies (0 SQL, 0 jsqlparser, 0 MongoDB, 0 Domain Packs) -->
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>db-optz-jdbc-proxy</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>${project.groupId}</groupId>
-      <artifactId>db-optz-dialect-postgres</artifactId>
+      <artifactId>db-optz-kernel</artifactId>
     </dependency>
     <dependency>
       <groupId>${project.groupId}</groupId>
@@ -37,6 +34,25 @@
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-autoconfigure</artifactId>
     </dependency>
+
+    <!-- Axis 1: Opt-in Database Plugins (optional so Mongo-only pulls 0 SQL and Postgres-only pulls 0 Mongo) -->
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-jdbc-proxy</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-dialect-postgres</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-mongo</artifactId>
+      <optional>true</optional>
+    </dependency>
+
+    <!-- Optional Spring / Ecosystem integrations -->
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-configuration-processor</artifactId>
@@ -62,7 +78,18 @@
       <artifactId>flyway-core</artifactId>
       <optional>true</optional>
     </dependency>
+    <dependency>
+      <groupId>org.mongodb</groupId>
+      <artifactId>mongodb-driver-sync</artifactId>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.data</groupId>
+      <artifactId>spring-data-mongodb</artifactId>
+      <optional>true</optional>
+    </dependency>
 
+    <!-- Test dependencies (verify SQL, Mongo, Polyglot, Packs, and FilteredClassLoader isolation) -->
     <dependency>
       <groupId>com.zaxxer</groupId>
       <artifactId>HikariCP</artifactId>

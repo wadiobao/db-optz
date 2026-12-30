@@ -1,18 +1,23 @@
 "use client";
 
 import { useState } from "react";
-import { Play } from "lucide-react";
-import type { PlaygroundResponse } from "./types";
+import { Play, ShieldCheck } from "lucide-react";
+import type { PlaygroundResponse, TenantContextChoice } from "./types";
 import type { Dictionary } from "./i18n";
+
+const TENANT_OPTIONS: TenantContextChoice[] = ["1", "2", "off"];
 
 interface SqlPlaygroundProps {
   dict: Dictionary;
+  activeTenant: TenantContextChoice;
+  onTenantChange: (tenant: TenantContextChoice) => void;
 }
 
 /**
- * Dry-run RuleEngine & provably-safe SafeSqlRewriter workbench against live PostgreSQL metadata.
+ * Dry-run RuleEngine, Runtime Anti-IDOR (OptzTenantContext) & provably-safe SafeSqlRewriter
+ * workbench against live PostgreSQL metadata.
  */
-export function SqlPlayground({ dict }: SqlPlaygroundProps) {
+export function SqlPlayground({ dict, activeTenant, onTenantChange }: SqlPlaygroundProps) {
   const presets = dict.playground.presets;
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [sql, setSql] = useState<string>(presets[0].sql);
@@ -25,7 +30,7 @@ export function SqlPlayground({ dict }: SqlPlaygroundProps) {
       const res = await fetch("/api/demo/playground", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sql }),
+        body: JSON.stringify({ sql, activeTenant }),
       });
       if (res.ok) {
         setResult((await res.json()) as PlaygroundResponse);
@@ -37,17 +42,41 @@ export function SqlPlayground({ dict }: SqlPlaygroundProps) {
 
   return (
     <div className="space-y-6">
-      <div className="border-b border-[#E2E8F0] pb-5">
-        <h1 className="text-xl font-semibold tracking-[-0.02em] text-[#0F172A]">
-          {dict.playground.heading}
-        </h1>
-        <p className="mt-1 text-sm text-[#475569]">
-          {dict.playground.subheadingPrefix}
-          <code className="font-mono text-[13px] text-[#0F172A]">RuleEngine</code>
-          {dict.playground.subheadingAnd}
-          <code className="font-mono text-[13px] text-[#0F172A]">SafeSqlRewriter</code>
-          {dict.playground.subheadingEnd}
-        </p>
+      <div className="flex flex-col justify-between gap-4 border-b border-[#E2E8F0] pb-5 md:flex-row md:items-end">
+        <div>
+          <h1 className="text-xl font-semibold tracking-[-0.02em] text-[#0F172A]">
+            {dict.playground.heading}
+          </h1>
+          <p className="mt-1 text-sm text-[#475569]">
+            {dict.playground.subheadingPrefix}
+            <code className="font-mono text-[13px] text-[#0F172A]">RuleEngine</code>
+            {dict.playground.subheadingAnd}
+            <code className="font-mono text-[13px] text-[#0F172A]">SafeSqlRewriter</code>
+            {dict.playground.subheadingEnd}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5 text-[12px]">
+          <ShieldCheck className="h-4 w-4 text-[#4338CA]" aria-hidden="true" />
+          <div className="inline-flex rounded border border-[#CBD5E1] bg-white p-0.5">
+            {TENANT_OPTIONS.map((opt) => (
+              <button
+                key={opt}
+                type="button"
+                onClick={() => onTenantChange(opt)}
+                className={`rounded-[3px] px-2.5 py-1 font-medium transition-colors duration-150 ${
+                  activeTenant === opt
+                    ? opt === "off"
+                      ? "bg-[#F1F5F9] text-[#0F172A]"
+                      : "bg-[#4338CA] text-white"
+                    : "text-[#475569] hover:text-[#0F172A]"
+                }`}
+              >
+                {dict.tenantContext.options[opt]}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
