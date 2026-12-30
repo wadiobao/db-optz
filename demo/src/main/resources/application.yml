@@ -1,11 +1,14 @@
 server:
   port: 8080
 
+demo:
+  auto-seed: ${DEMO_AUTO_SEED:true}
+
 spring:
   datasource:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/fintech_demo}
     username: ${SPRING_DATASOURCE_USERNAME:app_user}
-    password: ${SPRING_DATASOURCE_PASSWORD:app_password}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
   data:
     mongodb:
       uri: ${SPRING_DATA_MONGODB_URI:mongodb://localhost:27017/fintech_demo}
