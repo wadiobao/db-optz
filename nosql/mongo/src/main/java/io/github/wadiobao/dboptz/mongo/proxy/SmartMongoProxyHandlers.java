@@ -707,7 +707,7 @@ final class SmartMongoProxyHandlers {
         private void evaluateCurrent(boolean executionExplain, boolean submitAsyncExplain) {
             MongoOperationInfo op = analyzer.analyzeFilterOp(
                     MongoOperationKind.FIND, dbName, collName,
-                    filter, projection, letVars, limit, skip, hasCollation, executionExplain, codecs);
+                    filter, projection, sort, letVars, limit, skip, hasCollation, executionExplain, codecs);
             engine.evaluate(op, session);
             if (submitAsyncExplain) {
                 maybeSubmitFindExplain(op);
@@ -716,11 +716,13 @@ final class SmartMongoProxyHandlers {
 
         private void maybeSubmitFindExplain(MongoOperationInfo op) {
             MongoAsyncExplainAnalyzer explain = engine.explainAnalyzer();
-            if (explain == null || !explain.isEnabled() || rawDatabase == null || session != null || collName.isEmpty()) {
+            if (explain == null || !explain.isEnabled() || !op.parsed()
+                    || rawDatabase == null || session != null || collName.isEmpty()) {
                 return;
             }
             Bson capturedFilter = this.filter;
             Bson capturedSort = this.sort;
+            Bson capturedProjection = this.projection;
             explain.submitIfEligible(rawDatabase, collName, () -> {
                 BsonDocument cmd = new BsonDocument("find", new BsonString(collName));
                 if (capturedFilter != null) {
@@ -729,8 +731,11 @@ final class SmartMongoProxyHandlers {
                 if (capturedSort != null) {
                     cmd.append("sort", capturedSort.toBsonDocument(BsonDocument.class, codecs));
                 }
+                if (capturedProjection != null) {
+                    cmd.append("projection", capturedProjection.toBsonDocument(BsonDocument.class, codecs));
+                }
                 return cmd;
-            }, op.shapeFingerprint());
+            }, op);
         }
     }
 
@@ -838,7 +843,7 @@ final class SmartMongoProxyHandlers {
 
         private void maybeSubmitAggregateExplain(MongoOperationInfo op) {
             MongoAsyncExplainAnalyzer explain = engine.explainAnalyzer();
-            if (explain == null || !explain.isEnabled() || rawDatabase == null || session != null
+            if (explain == null || !explain.isEnabled() || !op.parsed() || rawDatabase == null || session != null
                     || collName.isEmpty() || op.hasWritePipelineStage() || pipeline == null) {
                 return;
             }
@@ -852,7 +857,7 @@ final class SmartMongoProxyHandlers {
                 return new BsonDocument("aggregate", new BsonString(collName))
                         .append("pipeline", arr)
                         .append("cursor", new BsonDocument());
-            }, op.shapeFingerprint());
+            }, op);
         }
     }
 

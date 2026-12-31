@@ -41,10 +41,15 @@ public final class DbOptzActuatorEndpoint {
 
     static final Set<String> LIFECYCLE_RULE_IDS = Set.of(
             "LINT_N_PLUS_ONE",
+            "LINT_PLAN_CACHE_IN_LIST_THRASHING",
             "GUARD_LONG_TRANSACTION",
+            "EXPLAIN_DISK_SPILL_RISK",
+            "OPT_COVERING_INDEX_OPPORTUNITY",
             "MONGO_LINT_N_PLUS_ONE",
             "MONGO_LINT_COLLSCAN",
-            "MONGO_LINT_IN_MEMORY_SORT");
+            "MONGO_LINT_IN_MEMORY_SORT",
+            "MONGO_OPT_ESR_VIOLATION",
+            "MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION");
 
     private static final Logger LOG = LoggerFactory.getLogger(DbOptzActuatorEndpoint.class);
 
