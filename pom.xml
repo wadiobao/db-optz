@@ -47,6 +47,7 @@
     <module>packs/fintech</module>
     <module>packs/saas</module>
     <module>packs/ai-sandbox</module>
+    <module>packs/optimizer</module>
     <module>spring-boot-starter</module>
     <module>junit</module>
   </modules>
@@ -115,6 +116,11 @@
       <dependency>
         <groupId>${project.groupId}</groupId>
         <artifactId>db-optz-pack-ai-sandbox</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>${project.groupId}</groupId>
+        <artifactId>db-optz-pack-optimizer</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
