@@ -152,6 +152,43 @@ public final class GenericSqlDialect implements SqlDialect {
     }
 
     @Override
+    public boolean areIncompatibleJoinTypes(String leftColumnType, String rightColumnType) {
+        String leftFamily = typeFamily(leftColumnType);
+        String rightFamily = typeFamily(rightColumnType);
+        return leftFamily != null && rightFamily != null && !leftFamily.equals(rightFamily);
+    }
+
+    private static String typeFamily(String rawType) {
+        if (rawType == null || rawType.isBlank()) {
+            return null;
+        }
+        String t = rawType.trim().toLowerCase(Locale.ROOT);
+        int paren = t.indexOf('(');
+        if (paren > 0) {
+            t = t.substring(0, paren).trim();
+        }
+        if (t.endsWith("[]")) {
+            return null;
+        }
+        if (isTextual(t)) {
+            return "TEXTUAL";
+        }
+        if (isNumeric(t)) {
+            return "NUMERIC";
+        }
+        if ("uuid".equals(t)) {
+            return "UUID";
+        }
+        if (isTemporal(t)) {
+            return "TEMPORAL";
+        }
+        if ("boolean".equals(t) || "bool".equals(t)) {
+            return "BOOLEAN";
+        }
+        return null;
+    }
+
+    @Override
     public String createIndexDdl(String tableName, List<String> columns) {
         String cols = String.join(", ", columns);
         return "CREATE INDEX idx_" + tableName + "_" + String.join("_", columns)

@@ -1,5 +1,6 @@
 package io.github.wadiobao.dboptz.sql.api;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -45,6 +46,17 @@ import java.util.Set;
  * @param insertBoundValues            literal-free bound parameter indexes and SHA-256 literal
  *                                     hashes assigned to explicit {@code INSERT ... VALUES} target
  *                                     columns across all inserted rows
+ * @param nonSargableExprColumns       predicate columns wrapped in non-sargable arithmetic
+ *                                     ({@code +}, {@code -}, {@code *}, {@code /}), concatenation
+ *                                     ({@code ||}), or explicit type casts ({@code ::type})
+ * @param joinKeyPairs                 equi-join column pairs extracted from {@code JOIN ON} and
+ *                                     column-to-column {@code WHERE} equalities in this block
+ * @param leftJoins                    structural summaries of each {@code LEFT JOIN} in this block
+ * @param havingNonAggregateColumns    columns referenced in non-aggregate {@code HAVING} predicates
+ * @param groupByColumns               columns explicitly listed in {@code GROUP BY}
+ * @param projectedColumns             columns directly referenced in this block's {@code SELECT} list
+ * @param orderByItems                 structured {@code ORDER BY} items (direction + {@code NULLS FIRST/LAST})
+ * @param scopeFlags                   compact bitmask of per-scope structural signals (see {@code SCOPE_*} constants)
  * @since 0.4.0
  */
 public record QueryScopeInfo(
@@ -62,7 +74,40 @@ public record QueryScopeInfo(
         Set<ColumnRef> selfReferencingUpdateColumns,
         Set<ColumnRef> conjunctiveLowerBoundColumns,
         Map<ColumnRef, BoundColumnValues> conjunctiveBoundValues,
-        Map<String, BoundColumnValues> insertBoundValues) {
+        Map<String, BoundColumnValues> insertBoundValues,
+        Set<FunctionOnColumnRef> nonSargableExprColumns,
+        List<JoinKeyPair> joinKeyPairs,
+        List<LeftJoinInfo> leftJoins,
+        Set<ColumnRef> havingNonAggregateColumns,
+        Set<ColumnRef> groupByColumns,
+        Set<ColumnRef> projectedColumns,
+        List<OrderByItem> orderByItems,
+        int scopeFlags) {
+
+    /** Bitflag: block queries a single base table with no JOINs or non-table FROM items. */
+    public static final int SCOPE_SINGLE_BASE_TABLE = 1 << 0;
+    /** Bitflag: block specifies {@code SELECT DISTINCT}. */
+    public static final int SCOPE_HAS_DISTINCT = 1 << 1;
+    /** Bitflag: block specifies PostgreSQL {@code SELECT DISTINCT ON (...)}. */
+    public static final int SCOPE_HAS_DISTINCT_ON = 1 << 2;
+    /** Bitflag: block projects {@code *} or {@code t.*}. */
+    public static final int SCOPE_HAS_SELECT_STAR = 1 << 3;
+    /** Bitflag: {@code GROUP BY} uses {@code GROUPING SETS}, {@code ROLLUP}, or {@code CUBE}. */
+    public static final int SCOPE_HAS_GROUPING_SETS = 1 << 4;
+    /** Bitflag: {@code FROM} contains a derived subquery, table function, or CTE rather than only base tables. */
+    public static final int SCOPE_HAS_NON_TABLE_FROM = 1 << 5;
+    /** Bitflag: {@code SELECT} list invokes a set-returning function (for example {@code unnest}). */
+    public static final int SCOPE_HAS_SRF_IN_SELECT = 1 << 6;
+    /** Bitflag: a {@code JOIN ON} clause contains an {@code OR} predicate across tables. */
+    public static final int SCOPE_HAS_OR_CROSS_TABLE_JOIN_ON = 1 << 7;
+    /** Bitflag: {@code SELECT} list contains {@code COUNT(DISTINCT ...)}. */
+    public static final int SCOPE_HAS_COUNT_DISTINCT = 1 << 8;
+    /** Bitflag: {@code WHERE} applies a non-strict predicate ({@code COALESCE}/{@code IS NOT DISTINCT FROM}/{@code CASE}) to a {@code LEFT JOIN} right-hand column. */
+    public static final int SCOPE_HAS_NON_STRICT_OUTER_WHERE = 1 << 9;
+    /** Bitflag: block specifies a {@code LIMIT} or {@code FETCH FIRST} clause. */
+    public static final int SCOPE_HAS_LIMIT = 1 << 10;
+    /** Bitflag: block specifies an {@code OFFSET} clause. */
+    public static final int SCOPE_HAS_OFFSET = 1 << 11;
 
     public QueryScopeInfo {
         Objects.requireNonNull(kind, "kind");
@@ -88,6 +133,49 @@ public record QueryScopeInfo(
                 ? Map.of() : Map.copyOf(conjunctiveBoundValues);
         insertBoundValues = insertBoundValues == null || insertBoundValues.isEmpty()
                 ? Map.of() : Map.copyOf(insertBoundValues);
+        nonSargableExprColumns = nonSargableExprColumns == null || nonSargableExprColumns.isEmpty()
+                ? Set.of() : Set.copyOf(nonSargableExprColumns);
+        joinKeyPairs = joinKeyPairs == null || joinKeyPairs.isEmpty()
+                ? List.of() : List.copyOf(joinKeyPairs);
+        leftJoins = leftJoins == null || leftJoins.isEmpty()
+                ? List.of() : List.copyOf(leftJoins);
+        havingNonAggregateColumns = havingNonAggregateColumns == null || havingNonAggregateColumns.isEmpty()
+                ? Set.of() : Set.copyOf(havingNonAggregateColumns);
+        groupByColumns = groupByColumns == null || groupByColumns.isEmpty()
+                ? Set.of() : Set.copyOf(groupByColumns);
+        projectedColumns = projectedColumns == null || projectedColumns.isEmpty()
+                ? Set.of() : Set.copyOf(projectedColumns);
+        orderByItems = orderByItems == null || orderByItems.isEmpty()
+                ? List.of() : List.copyOf(orderByItems);
+    }
+
+    /** Returns {@code true} when all bits in {@code flag} are set on {@link #scopeFlags()}. */
+    public boolean hasScopeFlag(int flag) {
+        return (scopeFlags & flag) == flag;
+    }
+
+    /** Backward-compatible 15-arg constructor (v0.5.0). */
+    public QueryScopeInfo(
+            StatementKind kind,
+            Set<String> tables,
+            Map<String, String> tableInstances,
+            Set<ColumnRef> conjunctiveEqualityColumns,
+            Set<ColumnRef> conjunctiveFilterColumns,
+            Set<String> insertTargetColumns,
+            Set<String> insertNullColumns,
+            boolean hasExplicitInsertColumns,
+            boolean hasOuterJoin,
+            Set<ColumnRef> updateTargetColumns,
+            Set<ColumnRef> multiValueEqualityColumns,
+            Set<ColumnRef> selfReferencingUpdateColumns,
+            Set<ColumnRef> conjunctiveLowerBoundColumns,
+            Map<ColumnRef, BoundColumnValues> conjunctiveBoundValues,
+            Map<String, BoundColumnValues> insertBoundValues) {
+        this(kind, tables, tableInstances, conjunctiveEqualityColumns, conjunctiveFilterColumns,
+                insertTargetColumns, insertNullColumns, hasExplicitInsertColumns, hasOuterJoin,
+                updateTargetColumns, multiValueEqualityColumns, selfReferencingUpdateColumns,
+                conjunctiveLowerBoundColumns, conjunctiveBoundValues, insertBoundValues,
+                Set.of(), List.of(), List.of(), Set.of(), Set.of(), Set.of(), List.of(), 0);
     }
 
     /** Backward-compatible 13-arg constructor (v0.5.0). */

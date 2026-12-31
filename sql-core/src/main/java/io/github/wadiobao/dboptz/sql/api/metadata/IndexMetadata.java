@@ -11,18 +11,30 @@ import java.util.Set;
  * <p>{@link #columns()} preserves the exact index key column order so rules can evaluate B-tree
  * leftmost-prefix eligibility. {@link #expressions()} holds normalised functional index
  * expressions (for example {@code lower(email)}) so rules do not raise false positives when an
- * expression index already covers a predicate.
+ * expression index already covers a predicate. {@link #includedColumns()} captures non-key
+ * covering ({@code INCLUDE (...)}) columns, {@link #descendingKeys()} tracks per-key sort
+ * direction ({@code pg_index.indoption & 1}), {@link #operatorClasses()} tracks PostgreSQL
+ * operator class names ({@code pg_opclass.opcname}, e.g. {@code gin_trgm_ops},
+ * {@code text_pattern_ops}), and {@link #nullsNotDistinct()} reflects PostgreSQL 15+
+ * {@code UNIQUE NULLS NOT DISTINCT}.
  *
- * @param name        index name; never {@code null}
- * @param accessMethod index access method (for example {@code btree}, {@code gin}, {@code hash});
- *                    never {@code null}
- * @param columns     ordered key column names (normalised lowercase); never {@code null}, unmodifiable
- * @param expressions normalised functional index expressions (lowercase, whitespace-collapsed);
- *                    never {@code null}, unmodifiable
- * @param unique      {@code true} if the index enforces uniqueness
- * @param primaryKey  {@code true} if the index backs the primary key
- * @param partial     {@code true} if the index carries a partial predicate ({@code WHERE ...}),
- *                    so it does not cover every row in the table
+ * @param name             index name; never {@code null}
+ * @param accessMethod     index access method (for example {@code btree}, {@code gin}, {@code hash});
+ *                         never {@code null}
+ * @param columns          ordered key column names (normalised lowercase); never {@code null}, unmodifiable
+ * @param expressions      normalised functional index expressions (lowercase, whitespace-collapsed);
+ *                         never {@code null}, unmodifiable
+ * @param unique           {@code true} if the index enforces uniqueness
+ * @param primaryKey       {@code true} if the index backs the primary key
+ * @param partial          {@code true} if the index carries a partial predicate ({@code WHERE ...}),
+ *                         so it does not cover every row in the table
+ * @param includedColumns  non-key covering columns ({@code INCLUDE (...)}), normalised lowercase;
+ *                         never {@code null}, unmodifiable
+ * @param nullsNotDistinct {@code true} if a PostgreSQL 15+ {@code UNIQUE NULLS NOT DISTINCT} index
+ * @param descendingKeys   per-key-position descending flags ({@code true} for {@code DESC}) aligned
+ *                         with {@link #columns()}; empty when direction metadata is unavailable
+ * @param operatorClasses  per-key-position lowercase operator class names (e.g. {@code gin_trgm_ops});
+ *                         empty when unavailable
  * @since 0.1.0
  */
 public record IndexMetadata(
@@ -32,7 +44,11 @@ public record IndexMetadata(
         Set<String> expressions,
         boolean unique,
         boolean primaryKey,
-        boolean partial) {
+        boolean partial,
+        List<String> includedColumns,
+        boolean nullsNotDistinct,
+        List<Boolean> descendingKeys,
+        List<String> operatorClasses) {
 
     public IndexMetadata {
         Objects.requireNonNull(name, "name");
@@ -40,6 +56,25 @@ public record IndexMetadata(
         accessMethod = accessMethod.toLowerCase(Locale.ROOT);
         columns = List.copyOf(columns);
         expressions = Set.copyOf(expressions);
+        includedColumns = includedColumns == null || includedColumns.isEmpty()
+                ? List.of() : List.copyOf(includedColumns);
+        descendingKeys = descendingKeys == null || descendingKeys.isEmpty()
+                ? List.of() : List.copyOf(descendingKeys);
+        operatorClasses = operatorClasses == null || operatorClasses.isEmpty()
+                ? List.of() : List.copyOf(operatorClasses);
+    }
+
+    /** Backward-compatible 7-arg constructor without covering/direction/opclass extensions. */
+    public IndexMetadata(
+            String name,
+            String accessMethod,
+            List<String> columns,
+            Set<String> expressions,
+            boolean unique,
+            boolean primaryKey,
+            boolean partial) {
+        this(name, accessMethod, columns, expressions, unique, primaryKey, partial,
+                List.of(), false, List.of(), List.of());
     }
 
     /** Backward-compatible 6-arg constructor assuming a non-partial (full) index. */
@@ -50,7 +85,8 @@ public record IndexMetadata(
             Set<String> expressions,
             boolean unique,
             boolean primaryKey) {
-        this(name, accessMethod, columns, expressions, unique, primaryKey, false);
+        this(name, accessMethod, columns, expressions, unique, primaryKey, false,
+                List.of(), false, List.of(), List.of());
     }
 
     /**
@@ -73,5 +109,50 @@ public record IndexMetadata(
      */
     public boolean coversExpression(String normalizedExpression) {
         return expressions.contains(normalizedExpression);
+    }
+
+    /**
+     * Tells whether {@code normalizedColumn} is covered either as a key column or an
+     * {@code INCLUDE} payload column on this index.
+     *
+     * @param normalizedColumn lowercase column name
+     * @return {@code true} if present in {@link #columns()} or {@link #includedColumns()}
+     * @since 0.6.0
+     */
+    public boolean coversColumn(String normalizedColumn) {
+        return normalizedColumn != null
+                && (columns.contains(normalizedColumn) || includedColumns.contains(normalizedColumn));
+    }
+
+    /**
+     * Tells whether key column at 0-based {@code position} is declared {@code DESC}.
+     *
+     * @param position 0-based key position
+     * @return {@code true} if explicitly descending, {@code false} if ascending or unknown
+     * @since 0.6.0
+     */
+    public boolean isKeyDescending(int position) {
+        return position >= 0 && position < descendingKeys.size() && Boolean.TRUE.equals(descendingKeys.get(position));
+    }
+
+    /**
+     * Tells whether any key on this index uses the given case-insensitive operator class
+     * (for example {@code "gin_trgm_ops"} or {@code "text_pattern_ops"}).
+     *
+     * @param opClass operator class name
+     * @return {@code true} if present
+     * @since 0.6.0
+     */
+    public boolean hasOperatorClass(String opClass) {
+        if (opClass == null || operatorClasses.isEmpty()) {
+            return false;
+        }
+        String lower = opClass.toLowerCase(Locale.ROOT);
+        for (String oc : operatorClasses) {
+            if (lower.equals(oc)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

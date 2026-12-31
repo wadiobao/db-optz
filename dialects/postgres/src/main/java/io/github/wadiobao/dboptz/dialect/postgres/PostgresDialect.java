@@ -148,6 +148,48 @@ public final class PostgresDialect implements SqlDialect {
     }
 
     @Override
+    public boolean areIncompatibleJoinTypes(String leftColumnType, String rightColumnType) {
+        String leftFamily = typeFamily(leftColumnType);
+        String rightFamily = typeFamily(rightColumnType);
+        return leftFamily != null && rightFamily != null && !leftFamily.equals(rightFamily);
+    }
+
+    /**
+     * Groups PostgreSQL types into index-compatible families so cross-type integer comparisons
+     * ({@code int2/int4/int8} via {@code integer_ops}) and binary-coercible text comparisons
+     * ({@code varchar/text}) are never flagged as false positives.
+     */
+    private static String typeFamily(String pgType) {
+        if (pgType == null || pgType.isBlank()) {
+            return null;
+        }
+        String t = pgType.trim().toLowerCase(Locale.ROOT);
+        int paren = t.indexOf('(');
+        if (paren > 0) {
+            t = t.substring(0, paren).trim();
+        }
+        if (t.endsWith("[]")) {
+            return null;
+        }
+        if (isTextual(t)) {
+            return "TEXTUAL";
+        }
+        if (isNumeric(t)) {
+            return "NUMERIC";
+        }
+        if ("uuid".equals(t)) {
+            return "UUID";
+        }
+        if (isTemporal(t)) {
+            return "TEMPORAL";
+        }
+        if ("boolean".equals(t) || "bool".equals(t)) {
+            return "BOOLEAN";
+        }
+        return null;
+    }
+
+    @Override
     public String createIndexDdl(String tableName, List<String> columns) {
         String cols = String.join(", ", columns);
         return "CREATE INDEX CONCURRENTLY idx_" + tableName + "_" + String.join("_", columns)

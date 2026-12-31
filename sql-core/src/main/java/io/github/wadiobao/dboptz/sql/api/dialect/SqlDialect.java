@@ -56,6 +56,20 @@ public interface SqlDialect {
     boolean isIndexBreakingCast(String columnDataType, ParamType suppliedParamType);
 
     /**
+     * Returns {@code true} when joining two columns of {@code leftColumnType} and
+     * {@code rightColumnType} triggers a cross-family implicit cast that prevents index usage
+     * (for example {@code varchar} joined against {@code bigint} or {@code uuid}).
+     *
+     * <p>Engine-safe promotions (such as PostgreSQL {@code integer = bigint} via cross-type
+     * {@code integer_ops}, or {@code varchar = text}) must return {@code false}.
+     *
+     * @since 0.6.0
+     */
+    default boolean areIncompatibleJoinTypes(String leftColumnType, String rightColumnType) {
+        return false;
+    }
+
+    /**
      * Formats an online/safe {@code CREATE INDEX} suggestion for {@code tableName} and
      * {@code columns} (for example {@code CREATE INDEX CONCURRENTLY ...} on PostgreSQL).
      */

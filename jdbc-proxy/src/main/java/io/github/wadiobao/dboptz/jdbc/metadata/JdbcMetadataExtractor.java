@@ -22,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -74,6 +75,8 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
     private final boolean nonBlockingHotPath;
     private final Set<String> inFlightKeys;
     private final ExecutorService refreshExecutor;
+    private final AtomicBoolean workMemLoaded = new AtomicBoolean(false);
+    private volatile long cachedWorkMemBytes = -1L;
 
     private record CacheEntry(Optional<TableMetadata> value, long loadedAtNanos) {
     }
@@ -211,6 +214,18 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
     /** Returns the active {@link MetadataDialect}. */
     public MetadataDialect dialect() {
         return dialect;
+    }
+
+    /**
+     * Returns the cached database sort/hash memory budget in bytes (for example PostgreSQL
+     * {@code work_mem}), loaded opportunistically on the first metadata connection, or {@code -1L}
+     * when unknown.
+     *
+     * @return memory budget in bytes, or {@code -1L}
+     * @since 0.6.0
+     */
+    public long workMemBytes() {
+        return cachedWorkMemBytes;
     }
 
     @Override
@@ -392,6 +407,7 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
      */
     public int warmUpTaggedTables() {
         try (Connection conn = dataSource.getConnection()) {
+            maybeLoadWorkMem(conn);
             List<MetadataDialect.WarmedTable> warmed = dialect.bulkLoadTaggedTables(conn, WARMUP_MAX_TABLES);
             if (warmed == null || warmed.isEmpty()) {
                 return 0;
@@ -433,11 +449,25 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
      */
     private Optional<TableMetadata> loadTableOrNull(String schema, String table) {
         try (Connection conn = dataSource.getConnection()) {
+            maybeLoadWorkMem(conn);
             return dialect.loadTable(conn, schema, table);
         } catch (SQLException | RuntimeException e) {
             LOG.warn("failed to extract metadata for table {}.{}: {}",
                     schema, table, e.getClass().getSimpleName());
             return null;
+        }
+    }
+
+    private void maybeLoadWorkMem(Connection conn) {
+        if (workMemLoaded.compareAndSet(false, true)) {
+            try {
+                long bytes = dialect.queryWorkMemBytes(conn);
+                if (bytes > 0L) {
+                    cachedWorkMemBytes = bytes;
+                }
+            } catch (RuntimeException ignored) {
+                // Fail-open: disk-spill advisory degrades gracefully when work_mem is unavailable.
+            }
         }
     }
 }

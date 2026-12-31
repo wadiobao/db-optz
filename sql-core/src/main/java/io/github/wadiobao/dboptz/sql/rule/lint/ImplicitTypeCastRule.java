@@ -1,8 +1,11 @@
 package io.github.wadiobao.dboptz.sql.rule.lint;
 
 import io.github.wadiobao.dboptz.sql.api.ColumnComparisonRef;
+import io.github.wadiobao.dboptz.sql.api.ColumnRef;
+import io.github.wadiobao.dboptz.sql.api.JoinKeyPair;
 import io.github.wadiobao.dboptz.sql.api.ParamHints;
 import io.github.wadiobao.dboptz.sql.api.ParamType;
+import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.kernel.api.RuleResult;
@@ -52,9 +55,6 @@ public final class ImplicitTypeCastRule implements SqlRule {
         }
         ParamHints hints = context.paramHints();
         for (StatementInfo stmt : context.info().statements()) {
-            if (stmt.columnComparisons().isEmpty()) {
-                continue;
-            }
             String singleTable = stmt.tables().size() == 1 ? stmt.tables().iterator().next() : null;
             Optional<TableMetadata> singleMeta = singleTable != null ? schema.findTable(singleTable) : Optional.empty();
             java.util.Map<String, Optional<TableMetadata>> multiCache = null;
@@ -101,8 +101,52 @@ public final class ImplicitTypeCastRule implements SqlRule {
                                     + "' or explicitly cast the parameter rather than the column");
                 }
             }
+
+            // Cross-family JOIN key mismatch (e.g. varchar = bigint or text = uuid).
+            for (QueryScopeInfo scope : stmt.scopes()) {
+                if (scope.joinKeyPairs().isEmpty()) {
+                    continue;
+                }
+                for (JoinKeyPair pair : scope.joinKeyPairs()) {
+                    if (multiCache == null) {
+                        multiCache = new java.util.HashMap<>(4);
+                    }
+                    TableMetadata leftTable = resolveScopeTable(schema, scope, pair.left(), multiCache);
+                    TableMetadata rightTable = resolveScopeTable(schema, scope, pair.right(), multiCache);
+                    if (leftTable == null || rightTable == null) {
+                        continue;
+                    }
+                    ColumnMetadata leftCol = leftTable.columns().get(pair.left().column().toLowerCase(Locale.ROOT));
+                    ColumnMetadata rightCol = rightTable.columns().get(pair.right().column().toLowerCase(Locale.ROOT));
+                    if (leftCol == null || rightCol == null) {
+                        continue;
+                    }
+                    if (context.dialect().areIncompatibleJoinTypes(leftCol.dataType(), rightCol.dataType())) {
+                        String dialectName = context.dialect().displayName();
+                        return RuleResult.report(
+                                Severity.WARN,
+                                "Incompatible JOIN key types between '" + leftTable.tableName() + "." + leftCol.name()
+                                        + "' (" + leftCol.dataType() + ") and '" + rightTable.tableName() + "."
+                                        + rightCol.name() + "' (" + rightCol.dataType() + ") on " + dialectName
+                                        + ", forcing an implicit cast that prevents index-backed joins",
+                                "Align the column data types across both joined tables or cast only the non-indexed side");
+                    }
+                }
+            }
         }
         return RuleResult.pass();
+    }
+
+    private static TableMetadata resolveScopeTable(
+            SchemaMetadata schema,
+            QueryScopeInfo scope,
+            ColumnRef ref,
+            java.util.Map<String, Optional<TableMetadata>> cache) {
+        if (ref == null || ref.table() == null) {
+            return null;
+        }
+        String baseTable = scope.tableInstances().getOrDefault(ref.table(), ref.table());
+        return cache.computeIfAbsent(baseTable, schema::findTable).orElse(null);
     }
 
     static boolean isIndexBreakingCast(String dataType, ParamType supplied) {
