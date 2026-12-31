@@ -43,6 +43,66 @@ db-optz:
 
 ---
 
+## Usage Examples
+
+### Plain Java — SQL (`OptimizerRulePack`)
+
+```java
+OptimizerRulePack pack = new OptimizerRulePack();
+List<SqlRule> optimizerRules = pack.createRules(new RulePackConfig(Map.of(
+        "enabled", true,
+        "toast-avg-width-bytes", 512,
+        "hibernate-pagination-min-rows", 5_000L)));
+
+RuleEngine engine = new RuleEngine(
+        CachingSqlParser.create(ParserConfig.defaults()),
+        new RuleRegistry(optimizerRules),
+        new ModeResolver(Mode.SUGGEST, Map.of()),
+        Clock.systemUTC(),
+        false,
+        schemaMetadata);
+
+Outcome out = engine.evaluate(
+        "SELECT o.id, o.status, i.sku FROM orders o "
+                + "LEFT JOIN order_items i ON i.order_id = o.id ORDER BY o.created_at DESC");
+// Emits LINT_HIBERNATE_IN_MEMORY_PAGINATION when orders >= 5,000 rows and no LIMIT is present
+```
+
+### Plain Java — MongoDB (`OptimizerMongoRulePack`)
+
+```java
+MongoConfig cfg = MongoConfig.defaults();
+MongoRuleRegistry registry = MongoRuleRegistry.fromConfig(
+        cfg,
+        false,
+        List.of(new OptimizerMongoRulePack()),
+        Map.of(OptimizerMongoRulePack.PACK_ID, new RulePackConfig(Map.of("enabled", true))),
+        List.of());
+
+MongoRuleEngine engine = new MongoRuleEngine(
+        cfg, registry,
+        new ModeResolver(Mode.SUGGEST, Map.of()),
+        new RuntimeControl(true, false),
+        publisher,
+        EvaluationMetrics.NOOP,
+        null, null);
+```
+
+### Spring Boot — Selective Rule Override
+
+```yaml
+db-optz:
+  packs:
+    optimizer:
+      enabled: true
+  rules:
+    OPT_UNION_VS_UNION_ALL: OFF         # Mute INFO-level UNION advisory
+    MONGO_OPT_MISSING_PROJECTION: OFF   # Mute when using full-entity MongoTemplate reads
+    OPT_MULTI_ONE_TO_MANY_FANOUT_JOIN: SUGGEST
+```
+
+---
+
 ## SQL / PostgreSQL 15–17 & Hibernate Rules (17 Rules, `RuleCategory.LINT`)
 
 | Rule ID | Severity | What It Detects & Key False-Positive Guardrails |
@@ -77,3 +137,10 @@ db-optz:
 | `MONGO_OPT_FACET_NO_PRIOR_MATCH` | `WARN` | `$facet` with no preceding `$match` / `$geoNear` / `$search` (sub-pipelines inside `$facet` cannot use indexes). |
 | `MONGO_OPT_MISSING_PROJECTION` | `INFO` | Multi-document `find()` omitting `.projection(...)` (`limit == null || limit > 1`). Skips single-doc `limit == 1`. |
 | `MONGO_OPT_LATE_PROJECT` | `INFO` | `$project` applied only after `$lookup`, carrying full outer documents through join buffers. |
+
+---
+
+## Related Guides
+
+- [Query Optimization Suite Guide](../../docs/query-optimization.md) — Architecture, ESR & Covering DDL guardrails, `SafeSqlRewriter`, and zero-false-positive matrix.
+- [Rule Reference](../../docs/rules.md) — Full catalog of `GUARD`, `LINT`, `EXPLAIN`, and `MONGO_*` rules.
