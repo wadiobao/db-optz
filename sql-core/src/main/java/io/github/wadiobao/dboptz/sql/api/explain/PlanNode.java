@@ -121,6 +121,40 @@ public record PlanNode(
         return matches;
     }
 
+    /**
+     * Recursively finds {@code Sort}, {@code Incremental Sort}, and {@code Hash} nodes whose
+     * estimated working set ({@code planRows * planWidth}) exceeds 80% of {@code workMemBytes},
+     * indicating high risk of spilling temporary files to disk.
+     *
+     * @param workMemBytes     database sort/hash memory limit in bytes (must be &gt; 0)
+     * @param minRowsThreshold minimum estimated rows before reporting spill risk
+     * @return list of matching nodes likely to spill to disk
+     * @since 0.6.0
+     */
+    public List<PlanNode> findDiskSpillCandidates(long workMemBytes, long minRowsThreshold) {
+        if (workMemBytes <= 0L) {
+            return List.of();
+        }
+        List<PlanNode> matches = new ArrayList<>();
+        double thresholdBytes = workMemBytes * 0.80;
+        collectDiskSpillCandidates(this, thresholdBytes, minRowsThreshold, matches);
+        return matches;
+    }
+
+    /**
+     * Recursively finds standard {@code Index Scan} nodes (excluding {@code Index Only Scan})
+     * referencing a known relation and index name, used to detect covering-index
+     * ({@code INCLUDE}) upgrade opportunities.
+     *
+     * @return list of matching {@code Index Scan} nodes
+     * @since 0.6.0
+     */
+    public List<PlanNode> findIndexScansWithoutOnly() {
+        List<PlanNode> matches = new ArrayList<>();
+        collectIndexScansWithoutOnly(this, matches);
+        return matches;
+    }
+
     private static void collectSeqScans(PlanNode node, long minRowsThreshold, List<PlanNode> out) {
         if ("Seq Scan".equals(node.nodeType) && node.planRows >= minRowsThreshold) {
             out.add(node);
@@ -200,6 +234,33 @@ public record PlanNode(
         }
         for (PlanNode child : node.children) {
             collectRelationScans(child, out);
+        }
+    }
+
+    private static void collectDiskSpillCandidates(
+            PlanNode node, double thresholdBytes, long minRowsThreshold, List<PlanNode> out) {
+        if (("Sort".equals(node.nodeType)
+                || "Incremental Sort".equals(node.nodeType)
+                || "Hash".equals(node.nodeType))
+                && Double.isFinite(node.planRows)
+                && node.planRows >= minRowsThreshold
+                && node.planWidth > 0
+                && (node.planRows * node.planWidth) > thresholdBytes) {
+            out.add(node);
+        }
+        for (PlanNode child : node.children) {
+            collectDiskSpillCandidates(child, thresholdBytes, minRowsThreshold, out);
+        }
+    }
+
+    private static void collectIndexScansWithoutOnly(PlanNode node, List<PlanNode> out) {
+        if ("Index Scan".equals(node.nodeType)
+                && node.relationName != null && !node.relationName.isBlank()
+                && node.indexName != null && !node.indexName.isBlank()) {
+            out.add(node);
+        }
+        for (PlanNode child : node.children) {
+            collectIndexScansWithoutOnly(child, out);
         }
     }
 }

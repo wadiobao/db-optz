@@ -1,5 +1,6 @@
 package io.github.wadiobao.dboptz.jdbc.explain;
 
+import io.github.wadiobao.dboptz.jdbc.metadata.JdbcMetadataExtractor;
 import io.github.wadiobao.dboptz.kernel.api.ExplainMetrics;
 import io.github.wadiobao.dboptz.kernel.api.ExplainMetrics.Result;
 import io.github.wadiobao.dboptz.kernel.api.Finding;
@@ -65,6 +66,12 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
     public static final String RULE_INEFFICIENT_INDEX_FILTER = "EXPLAIN_INEFFICIENT_INDEX_FILTER";
     /** Rule ID reported when planner table statistics appear stale. */
     public static final String RULE_STALE_STATS = "EXPLAIN_STALE_STATS";
+    /** Rule ID reported when a Sort or Hash node is estimated to spill beyond {@code work_mem}. */
+    public static final String RULE_DISK_SPILL_RISK = "EXPLAIN_DISK_SPILL_RISK";
+    /** Rule ID reported when an {@code Index Scan} can become an {@code Index Only Scan} via {@code INCLUDE}. */
+    public static final String RULE_COVERING_INDEX_OPPORTUNITY = "OPT_COVERING_INDEX_OPPORTUNITY";
+
+    private static final long DEFAULT_WORK_MEM_BYTES = 4L * 1024L * 1024L;
 
     private static final Logger LOG = LoggerFactory.getLogger(AsyncExplainAnalyzer.class);
 
@@ -279,7 +286,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
         try {
             executor.execute(() -> {
                 try {
-                    runExplain(sql, fingerprint);
+                    runExplain(sql, info, fingerprint);
                 } finally {
                     concurrencyGuard.release();
                 }
@@ -351,7 +358,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
         }
     }
 
-    private void runExplain(String sql, String fingerprint) {
+    private void runExplain(String sql, SqlStatementInfo stmtInfo, String fingerprint) {
         int timeoutSeconds = Math.max(1, (int) Math.ceil(config.statementTimeout().toMillis() / 1000.0));
         try (Connection conn = dataSource.getConnection()) {
             try {
@@ -379,7 +386,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
                         metrics.record(Result.ERROR);
                         return;
                     }
-                    List<Finding> findings = analyzePlan(outcome.plan().get(), fingerprint);
+                    List<Finding> findings = analyzePlan(outcome.plan().get(), stmtInfo, fingerprint);
                     if (findings.isEmpty()) {
                         metrics.record(Result.OK);
                         return;
@@ -401,19 +408,41 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
 
     /**
      * Evaluates a parsed {@link PlanNode} tree for sequential scans, high-cost sorts, high-row
-     * nested loops, inefficient post-index filters, and stale table statistics.
+     * nested loops, inefficient post-index filters, stale statistics, disk-spill risk, and
+     * covering-index opportunities.
      */
     public List<Finding> analyzePlan(PlanNode root, String fingerprint) {
+        return analyzePlan(root, null, fingerprint, -1L);
+    }
+
+    /**
+     * Evaluates a parsed {@link PlanNode} tree enriched with already-parsed {@link SqlStatementInfo}
+     * (zero re-parsing) to synthesize concrete ESR/Covering index DDL recommendations.
+     *
+     * @since 0.6.0
+     */
+    public List<Finding> analyzePlan(PlanNode root, SqlStatementInfo stmtInfo, String fingerprint) {
+        return analyzePlan(root, stmtInfo, fingerprint, -1L);
+    }
+
+    List<Finding> analyzePlan(
+            PlanNode root, SqlStatementInfo stmtInfo, String fingerprint, long workMemBytesOverride) {
         List<Finding> findings = new ArrayList<>();
         Instant now = Instant.now(clock);
         String engine = dialect.dialectId();
+        StatementInfo primaryStmt = (stmtInfo != null && stmtInfo.parsed() && !stmtInfo.statements().isEmpty())
+                ? stmtInfo.statements().get(0) : null;
 
-        // 1. Large Sequential Scans
+        // 1. Large Sequential Scans (+ ESR/Covering DDL recommendation)
         List<PlanNode> seqScans = root.findLargeSeqScans(config.minRowsThreshold());
         if (!seqScans.isEmpty()) {
             metrics.record(Result.SEQ_SCAN);
             for (PlanNode scan : seqScans) {
                 String relation = scan.relationName() != null ? scan.relationName() : "unknown";
+                TableMetadata tableMeta = lookupTable(relation);
+                String suggestion = IndexDdlAdvisor.suggestEsrIndex(relation, primaryStmt, tableMeta, engine)
+                        .map(ddl -> "Recommended index: " + ddl)
+                        .orElse("Add an index supporting the WHERE/JOIN predicate or narrow the query");
                 findings.add(new Finding(
                         RULE_ID,
                         Severity.WARN,
@@ -421,20 +450,27 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
                         fingerprint,
                         "EXPLAIN detected Seq Scan on table '" + relation
                                 + "' (estimated rows >= " + config.minRowsThreshold() + ")",
-                        "Add an index supporting the WHERE/JOIN predicate or narrow the query",
+                        suggestion,
                         null,
                         now,
                         engine));
             }
         }
 
-        // 2. High-Cost Sort
+        // 2. High-Cost Sort (+ ESR/Covering DDL recommendation)
         List<PlanNode> highCostSorts = root.findHighCostSorts(
                 config.highCostSortThreshold(), config.minRowsThreshold());
         if (!highCostSorts.isEmpty()) {
             metrics.record(Result.HIGH_COST_SORT);
             for (PlanNode sort : highCostSorts) {
                 String keys = sanitizeSortKeys(sort.sortKey());
+                String rel = firstRelationName(sort);
+                TableMetadata tableMeta = rel != null ? lookupTable(rel) : null;
+                String suggestion = (rel != null
+                        ? IndexDdlAdvisor.suggestEsrIndex(rel, primaryStmt, tableMeta, engine)
+                                .map(ddl -> "Recommended index: " + ddl)
+                        : Optional.<String>empty())
+                        .orElse("Add or align a B-tree index matching the Sort Key order (" + keys + ")");
                 findings.add(new Finding(
                         RULE_HIGH_COST_SORT,
                         Severity.WARN,
@@ -443,7 +479,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
                         "EXPLAIN detected high-cost " + sort.nodeType() + " (cost="
                                 + Math.round(sort.totalCost()) + ", rows=" + Math.round(sort.planRows())
                                 + ", keys=" + keys + ")",
-                        "Add or align a B-tree index matching the Sort Key order (" + keys + ")",
+                        suggestion,
                         null,
                         now,
                         engine));
@@ -470,13 +506,17 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             }
         }
 
-        // 4. Inefficient Index Scan with Heavy Post-Index Filter
+        // 4. Inefficient Index Scan with Heavy Post-Index Filter (+ ESR/Covering DDL recommendation)
         List<PlanNode> inefficientIndexes = root.findInefficientIndexFilters(config.minRowsThreshold());
         if (!inefficientIndexes.isEmpty()) {
             metrics.record(Result.INEFFICIENT_INDEX_FILTER);
             for (PlanNode idxScan : inefficientIndexes) {
                 String rel = idxScan.relationName() != null ? idxScan.relationName() : "unknown";
                 String idx = idxScan.indexName() != null ? idxScan.indexName() : idxScan.nodeType();
+                TableMetadata tableMeta = lookupTable(rel);
+                String suggestion = IndexDdlAdvisor.suggestEsrIndex(rel, primaryStmt, tableMeta, engine)
+                        .map(ddl -> "Recommended index: " + ddl)
+                        .orElse("Include the filtered columns in a composite index or create a partial index on '" + rel + "'");
                 findings.add(new Finding(
                         RULE_INEFFICIENT_INDEX_FILTER,
                         Severity.WARN,
@@ -484,7 +524,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
                         fingerprint,
                         "EXPLAIN detected " + idxScan.nodeType() + " on '" + rel + "' using '" + idx
                                 + "' with heavy post-index Filter",
-                        "Include the filtered columns in a composite index or create a partial index on '" + rel + "'",
+                        suggestion,
                         null,
                         now,
                         engine));
@@ -537,7 +577,100 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             }
         }
 
+        // 6. Sort / Hash Disk-Spill Risk (Plan Rows * Plan Width > 80% of work_mem)
+        long knownWorkMem = workMemBytesOverride > 0L
+                ? workMemBytesOverride
+                : (schemaMetadata instanceof JdbcMetadataExtractor jme ? jme.workMemBytes() : -1L);
+        long effectiveWorkMem = knownWorkMem > 0L ? knownWorkMem : DEFAULT_WORK_MEM_BYTES;
+        List<PlanNode> spillNodes = root.findDiskSpillCandidates(effectiveWorkMem, config.minRowsThreshold());
+        if (!spillNodes.isEmpty()) {
+            metrics.record(Result.DISK_SPILL_RISK);
+            String workMemLabel = formatBytes(effectiveWorkMem) + (knownWorkMem > 0L ? "" : " default");
+            for (PlanNode node : spillNodes) {
+                long estBytes = (long) Math.min(Long.MAX_VALUE, node.planRows() * node.planWidth());
+                findings.add(new Finding(
+                        RULE_DISK_SPILL_RISK,
+                        Severity.WARN,
+                        Mode.OBSERVE,
+                        fingerprint,
+                        "EXPLAIN " + node.nodeType() + " estimated working set (~" + formatBytes(estBytes)
+                                + ", rows=" + Math.round(node.planRows()) + ", width=" + node.planWidth()
+                                + "B) exceeds 80% of work_mem (" + workMemLabel
+                                + ") and risks spilling temp files to disk",
+                        "Eliminate the sort with a matching B-tree index, project fewer/narrower columns "
+                                + "(avoid wide TOAST columns), or raise session work_mem for this query",
+                        null,
+                        now,
+                        engine));
+            }
+        }
+
+        // 7. Covering Index Opportunity (Index Scan -> Index Only Scan via INCLUDE)
+        if (primaryStmt != null && schemaMetadata != SchemaMetadata.EMPTY) {
+            Set<String> checkedIndexScans = new HashSet<>();
+            boolean coveringRecorded = false;
+            for (PlanNode idxScan : root.findIndexScansWithoutOnly()) {
+                String rel = idxScan.relationName();
+                String idx = idxScan.indexName();
+                String dedupeKey = rel.toLowerCase(Locale.ROOT) + ":" + idx.toLowerCase(Locale.ROOT);
+                if (!checkedIndexScans.add(dedupeKey)) {
+                    continue;
+                }
+                TableMetadata tableMeta = lookupTable(rel);
+                Optional<String> upgradeDdl = IndexDdlAdvisor.suggestCoveringUpgrade(
+                        rel, idx, primaryStmt, tableMeta, engine);
+                if (upgradeDdl.isPresent()) {
+                    if (!coveringRecorded) {
+                        metrics.record(Result.COVERING_INDEX_OPPORTUNITY);
+                        coveringRecorded = true;
+                    }
+                    findings.add(new Finding(
+                            RULE_COVERING_INDEX_OPPORTUNITY,
+                            Severity.INFO,
+                            Mode.OBSERVE,
+                            fingerprint,
+                            "EXPLAIN Index Scan on '" + rel + "' using '" + idx
+                                    + "' fetches heap pages for only 1–2 small projected columns; "
+                                    + "a covering index can unlock Index Only Scan",
+                            "Upgrade to covering index: " + upgradeDdl.get(),
+                            null,
+                            now,
+                            engine));
+                }
+            }
+        }
+
         return findings;
+    }
+
+    private TableMetadata lookupTable(String relation) {
+        if (schemaMetadata == SchemaMetadata.EMPTY || relation == null || relation.isBlank() || "unknown".equals(relation)) {
+            return null;
+        }
+        return schemaMetadata.findTable(relation.toLowerCase(Locale.ROOT)).orElse(null);
+    }
+
+    private static String firstRelationName(PlanNode node) {
+        if (node == null) {
+            return null;
+        }
+        if (node.relationName() != null && !node.relationName().isBlank()) {
+            return node.relationName();
+        }
+        for (PlanNode child : node.children()) {
+            String found = firstRelationName(child);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes >= 1024L * 1024L) {
+            return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+        }
+        return Math.max(1L, bytes / 1024L) + " KB";
     }
 
     /**

@@ -27,8 +27,12 @@ public interface ExplainMetrics {
         NESTED_LOOP_HIGH_ROWS,
         INEFFICIENT_INDEX_FILTER,
         STALE_STATS,
+        DISK_SPILL_RISK,
+        COVERING_INDEX_OPPORTUNITY,
         COLLSCAN,
         IN_MEMORY_SORT,
+        MONGO_ESR_VIOLATION,
+        MONGO_UNCOVERED_ID,
         OK,
         ERROR
     }
