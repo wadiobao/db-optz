@@ -15,7 +15,7 @@
 
 **English** | [Tiếng Việt](README.vi.md)
 
-[Quick Start](#quick-start-2-minutes) • [MongoDB NoSQL](#mongodb-nosql-governance) • [Anti-IDOR](#runtime-anti-idor-across-sql--mongodb) • [Domain Packs](#pluggable-domain-packs) • [Architecture](#architecture--spi-independence) • [Benchmarks](#performance--memory-footprint) • [Rule Reference](docs/rules.md) • [Demo](#full-stack-polyglot-demo)
+[Quick Start](#quick-start-2-minutes) • [Query Optimization](#query-optimization-suite--what-db-optz-optimizes) • [MongoDB NoSQL](#mongodb-nosql-governance) • [Anti-IDOR](#runtime-anti-idor-across-sql--mongodb) • [Domain Packs](#pluggable-domain-packs) • [Architecture](#architecture--spi-independence) • [Benchmarks](#performance--memory-footprint) • [Rule Reference](docs/rules.md) • [Demo](#full-stack-polyglot-demo)
 
 </div>
 
@@ -160,6 +160,22 @@ db-optz:
 ```
 
 </details>
+
+---
+
+## Query Optimization Suite — What `db-optz` Optimizes
+
+Beyond security firewalls, `db-optz` acts as a **runtime query optimizer advisor & provably-safe SQL rewriter** across **5 optimization pillars** for **PostgreSQL 15–17**, **Hibernate / Spring Data JPA**, and **MongoDB 5–8** — combining single-pass AST/BSON analysis, background catalog/statistics metadata (`pg_index`, `pg_stats`, `SHOW work_mem`), and planner-only async `EXPLAIN`:
+
+| Pillar | PostgreSQL 15–17 & Hibernate/JPA | MongoDB 5–8 |
+|---|---|---|
+| **1. Index Design & ESR DDL Synthesis** | • Catches non-sargable functions/arithmetic/casts (`LOWER(email)`, `price * 2 > ?`, `id::text = ?`), JDBC parameter & cross-family `JOIN` type mismatches, composite leftmost-prefix misses, mixed-direction `ORDER BY` (`ASC, DESC`), `ILIKE` without `pg_trgm`, skewed partial-index candidates (`pg_stats` MCV `< 5%`), and cross-table `OR`.<br>• Auto-synthesizes **ESR (`Equality → Sort → Range`) + Covering `INCLUDE (...)`** `CREATE INDEX CONCURRENTLY` DDL respecting PostgreSQL's 2,704-byte/TOAST limit, HOT-update caveat, 63-byte `NAMEDATALEN`, and partitioned parents (`ON ONLY`). | • Catches unanchored/`i`/`m` `$regex` breaking B-tree bounds, `COLLSCAN`, and in-memory `SORT` over `IXSCAN` (`MONGO_OPT_ESR_VIOLATION`).<br>• Auto-synthesizes `db.<coll>.createIndex(...)` strictly following MongoDB **ESR** (placing multi-value `$in` after `Sort`). |
+| **2. JOIN & Fan-Out Optimization** | • Detects unindexed foreign keys, **multi 1:N fan-out JOINs** (Hibernate 2× `JOIN FETCH` $N \times M$ explosion), non-strict outer-join `WHERE` predicates (`COALESCE`/`CASE` blocking `reduce_outer_joins`), Spring Data `COUNT(DISTINCT)` + `LEFT JOIN` traps, and unused `LEFT JOIN`s. | • Detects `$lookup` on non-`_id` `foreignField` (`MONGO_OPT_UNINDEXED_LOOKUP`) and late root `$match` placed after `$lookup`/`$unwind`/`$group` (`MONGO_OPT_STAGE_ORDER`). |
+| **3. Subquery & CTE Optimization** | • Catches correlated scalar subqueries in `SELECT` (SQL-level N+1 `SubPlan`), nullable `NOT IN (SELECT ...)` 3VL traps, `AS MATERIALIZED` / multi-ref CTE fences, `(SELECT COUNT(*) ...) > 0`, non-aggregate `HAVING`, and deduplicating `UNION`. | • Catches pipeline-only `$lookup` lacking a stage-0 `$match` and `$facet` without a prior `$match` (index-blind fan-out). |
+| **4. Field Selection & Payload Reduction** | • Flags `SELECT *`, **Covering Index opportunities** (`Index Scan` → `Index Only Scan`), **TOAST wide-row columns** (`text`/`jsonb`/`bytea`, `avg_width > 512B`) in multi-row ORM list queries, and redundant `SELECT DISTINCT` (respecting PG 15+ `UNIQUE NULLS NOT DISTINCT`). | • Detects **missing `_id: 0`** preventing `PROJECTION_COVERED` index-only scans (suppressing non-coverable multikey indexes), missing `.projection(...)`, and late `$project` after `$lookup`. |
+| **5. Runtime ORM Killers & Provably-Safe Rewriter** | • Catches **Hibernate `HHH90003004` in-memory pagination**, **N+1 loops**, **`IN`-list plan-cache thrashing** (`>= 10` arities/60s), **deep `OFFSET`** (generating Keyset Pagination templates), long/`idle in transaction` sessions, and **`work_mem` temp-file disk spills** (`EXPLAIN_DISK_SPILL_RISK`).<br>• **`SafeSqlRewriter`** applies **11 mathematically-proven rewrites** (preserving 3VL `NULL`, bag cardinality, column labels, and JDBC `?` order — e.g. `SCALAR_COUNT_TO_EXISTS`, `COALESCE_NOT_NULL_ELIMINATION`, `SARGABLE_DATE_FUNC_REWRITE` on `date`/`timestamp`, `REDUNDANT_DISTINCT_ELIMINATION`, `UNION_TO_UNION_ALL_DISJOINT`, `HAVING_PUSHDOWN_TO_WHERE`, `LEFT_JOIN_TO_INNER_JOIN`). | • Catches deep `.skip(N)` pagination, session/scope **N+1 loops**, and runs 5-gate backpressure `QUERY_PLANNER` explain across Classic, SBE (6–8), Sharded, and Aggregate plans. |
+
+> **Zero-False-Positive Planner Awareness:** Built specifically around modern engine internals — never warns on single-column `ORDER BY col DESC` (free PG backward index scan), single-ref CTEs (auto-inlined in PG 12–17), `int4 = int8` / `varchar = text` JOINs, indexed single-table `BitmapOr`, `timestamptz` date-function rewrites, MongoDB 5–8 `$sort → $match` hoisting, or concise `localField + foreignField + pipeline` `$lookup`. Enable the 23 deep advisory rules anytime via `db-optz-pack-optimizer` (`db-optz.packs.optimizer.enabled: true`) — see [packs/optimizer/README.md](packs/optimizer/README.md).
 
 ---
 
