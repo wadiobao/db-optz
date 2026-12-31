@@ -110,6 +110,11 @@
       <artifactId>db-optz-pack-ai-sandbox</artifactId>
       <scope>test</scope>
     </dependency>
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>db-optz-pack-optimizer</artifactId>
+      <scope>test</scope>
+    </dependency>
 
     <dependency>
       <groupId>org.junit.jupiter</groupId>

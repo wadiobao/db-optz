@@ -87,7 +87,8 @@ class StarterPluginBoundaryTest {
                 Map.entry("db-optz.mongo.tenant.enabled", "true"),
                 Map.entry("db-optz.mongo.tenant.tenant-field", "tenantId"),
                 Map.entry("db-optz.mongo.tenant.tenant-collections[0]", "orders"),
-                Map.entry("db-optz.mongo.tenant.require-tenant-context", "true"));
+                Map.entry("db-optz.mongo.tenant.require-tenant-context", "true"),
+                Map.entry("db-optz.packs.optimizer.enabled", "true"));
 
         withContextClassLoader(hidingSql, () -> {
             try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
@@ -112,7 +113,10 @@ class StarterPluginBoundaryTest {
                 @SuppressWarnings("unchecked")
                 List<Map<String, Object>> rules = (List<Map<String, Object>>) status.get("rules");
                 assertThat(rules).extracting(r -> r.get("engine") + ":" + r.get("id"))
-                        .contains("mongodb:MONGO_GUARD_EMPTY_FILTER_WRITE", "mongodb:MONGO_GUARD_TENANT_ISOLATION")
+                        .contains(
+                                "mongodb:MONGO_GUARD_EMPTY_FILTER_WRITE",
+                                "mongodb:MONGO_GUARD_TENANT_ISOLATION",
+                                "mongodb:MONGO_OPT_UNINDEXED_LOOKUP")
                         .noneMatch(s -> s.startsWith("sql:"));
 
                 // Runtime Anti-IDOR from db-optz-pack-saas works with zero SQL classes visible!
@@ -142,7 +146,8 @@ class StarterPluginBoundaryTest {
 
         Map<String, Object> props = Map.of(
                 "db-optz.default-mode", "ENFORCE",
-                "db-optz.metadata.enabled", "false");
+                "db-optz.metadata.enabled", "false",
+                "db-optz.packs.optimizer.enabled", "true");
 
         withContextClassLoader(hidingMongo, () -> {
             try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
@@ -167,7 +172,9 @@ class StarterPluginBoundaryTest {
                 @SuppressWarnings("unchecked")
                 List<Map<String, Object>> rules = (List<Map<String, Object>>) status.get("rules");
                 assertThat(rules).extracting(r -> r.get("engine") + ":" + r.get("id"))
-                        .contains("sql:GUARD_WRITE_WITHOUT_WHERE")
+                        .contains(
+                                "sql:GUARD_WRITE_WITHOUT_WHERE",
+                                "sql:OPT_CORRELATED_SELECT_SUBQUERY")
                         .noneMatch(s -> s.startsWith("mongodb:"));
 
                 DataSource ds = ctx.getBean(DataSource.class);
