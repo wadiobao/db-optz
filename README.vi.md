@@ -58,7 +58,7 @@ flowchart LR
 | **Chỉ dùng PostgreSQL** (0 MongoDB) | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` |
 | **Chỉ dùng MongoDB** (0 SQL / JSqlParser) | `db-optz-spring-boot-starter` + `db-optz-mongo` |
 | **Đa DB (PostgreSQL + MongoDB)** | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` + `db-optz-mongo` |
-| **+ Domain Packs tùy chọn** (tự nhận qua `ServiceLoader`) | `db-optz-pack-saas` (SQL + Mongo), `db-optz-pack-ai-sandbox` (SQL + Mongo), `db-optz-pack-fintech` (SQL) |
+| **+ Domain Packs tùy chọn** (tự nhận qua `ServiceLoader`) | `db-optz-pack-saas` (SQL + Mongo), `db-optz-pack-ai-sandbox` (SQL + Mongo), `db-optz-pack-optimizer` (SQL + Mongo), `db-optz-pack-fintech` (SQL) |
 
 **Maven (Ví dụ PostgreSQL)**
 ```xml
@@ -241,6 +241,7 @@ Các luật nghiệp vụ chuyên ngành được đóng gói độc lập với
 | **Multi-Tenant SaaS** | `db-optz-pack-saas` | SQL + MongoDB | `GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_TENANT_ISOLATION`, `MONGO_GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
 | **AI / Text-to-Query Sandbox** | `db-optz-pack-ai-sandbox` | SQL + MongoDB | `GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`, `MONGO_GUARD_AI_SANDBOX` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
 | **Fintech & Banking** | `db-optz-pack-fintech` | SQL | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS`, `GUARD_BALANCE_ATOMIC_UPDATE`, `GUARD_PII_BULK_EXPORT`, `AUDIT_PII_READ` | [packs/fintech/README.md](packs/fintech/README.md) |
+| **Query Optimizer Suite** | `db-optz-pack-optimizer` | SQL + MongoDB | 17 luật tối ưu SQL/PG/Hibernate (`OPT_MIXED_DIRECTION_ORDER_BY`, `OPT_MULTI_ONE_TO_MANY_FANOUT_JOIN`, `OPT_CORRELATED_SELECT_SUBQUERY`, `OPT_TOAST_COLUMN_IN_LIST_QUERY`, `LINT_HIBERNATE_IN_MEMORY_PAGINATION`, ...) + 6 luật MongoDB (`MONGO_OPT_UNINDEXED_LOOKUP`, `MONGO_OPT_STAGE_ORDER`, `MONGO_OPT_FACET_NO_PRIOR_MATCH`, ...) | [packs/optimizer/README.md](packs/optimizer/README.md) |
 
 ### Gắn thẻ Ngữ nghĩa trực tiếp trên PostgreSQL (`COMMENT ON TABLE / COLUMN`)
 
@@ -443,7 +444,7 @@ Xem chi tiết từng luật, mức độ và cấu hình tại [docs/rules.md](
 | **Core Lints (`LINT`)** | `LINT_SELECT_STAR`, `LINT_LEADING_WILDCARD`, `LINT_LARGE_OFFSET`, `LINT_FUNCTION_ON_INDEXED_COLUMN`, `LINT_IMPLICIT_TYPE_CAST`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST` |
 | **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `LINT_PLAN_CACHE_IN_LIST_THRASHING`, `GUARD_LONG_TRANSACTION` |
 | **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS`, `EXPLAIN_DISK_SPILL_RISK`, `OPT_COVERING_INDEX_OPPORTUNITY` |
-| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
+| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`), [Query Optimizer](packs/optimizer/README.md) (17 luật SQL + 6 luật MongoDB chuyên sâu) |
 | **MongoDB NoSQL (`db-optz-mongo`)** | [13 Luật MongoDB](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT`, `MONGO_OPT_ESR_VIOLATION`, `MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` |
 
 ---

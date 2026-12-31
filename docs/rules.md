@@ -130,6 +130,13 @@ Protects PostgreSQL from resource-exhausting queries by enforcing:
 - `forbid-cartesian-join` (default `true` — blocks `CROSS JOIN`, comma-joins `FROM a, b`, and joins without `ON`/`USING`)
 - `forbid-recursive-cte` (default `true` — blocks `WITH RECURSIVE` infinite-loop DoS)
 
+### Query Optimizer Suite Pack (`db-optz-pack-optimizer`, `db-optz.packs.optimizer.*`, *since 0.6.0*)
+
+Opt-in polyglot advisory pack (`RulePack` + `MongoRulePack`, activated via `db-optz.packs.optimizer.enabled=true`) with **23 deep rules** and strict PostgreSQL 15–17 / MongoDB 5–8 false-positive guardrails. See [packs/optimizer/README.md](../packs/optimizer/README.md) for thresholds and full details:
+- **SQL Index & JOIN (8 rules):** `OPT_MIXED_DIRECTION_ORDER_BY`, `OPT_ILIKE_WITHOUT_TRIGRAM`, `OPT_PARTIAL_INDEX_CANDIDATE`, `OPT_CROSS_TABLE_OR_JOIN`, `OPT_MULTI_ONE_TO_MANY_FANOUT_JOIN`, `OPT_NON_STRICT_OUTER_JOIN_PREDICATE`, `OPT_REDUNDANT_COUNT_JOIN`, `OPT_UNUSED_LEFT_JOIN`.
+- **SQL Subquery, CTE, Projection & ORM (9 rules):** `OPT_CORRELATED_SELECT_SUBQUERY`, `OPT_NOT_IN_NULLABLE_SUBQUERY`, `OPT_CTE_OPTIMIZATION_FENCE`, `OPT_COUNT_FOR_EXISTENCE`, `OPT_HAVING_NON_AGGREGATE`, `OPT_UNION_VS_UNION_ALL`, `OPT_TOAST_COLUMN_IN_LIST_QUERY`, `OPT_REDUNDANT_DISTINCT`, `LINT_HIBERNATE_IN_MEMORY_PAGINATION`.
+- **MongoDB 5–8 Aggregation & Projection (6 rules):** `MONGO_OPT_UNINDEXED_LOOKUP`, `MONGO_OPT_STAGE_ORDER`, `MONGO_OPT_PIPELINE_LOOKUP_NO_MATCH`, `MONGO_OPT_FACET_NO_PRIOR_MATCH`, `MONGO_OPT_MISSING_PROJECTION`, `MONGO_OPT_LATE_PROJECT`.
+
 ### PostgreSQL Semantic Tags (`COMMENT ON TABLE / COLUMN`)
 
 | Tag | Target | Used By |
