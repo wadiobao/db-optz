@@ -497,6 +497,6 @@ Requires **Java 17+**:
 
 ## Documentation & Governance
 
-- [Rule Reference](docs/rules.md) • [Security Limitations](docs/limitations.md)
+- [Rule Reference](docs/rules.md) • [Query Optimization Guide](docs/query-optimization.md) • [Security Limitations](docs/limitations.md)
 - [Observability, Metrics & Alerting](docs/observability.md) • [Production Rollout Playbook](docs/rollout-playbook.md)
 - [Changelog](CHANGELOG.md) • [Security Policy](SECURITY.md) • [Contributing](CONTRIBUTING.md) • [Apache-2.0 License](LICENSE)

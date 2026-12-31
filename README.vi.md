@@ -497,6 +497,6 @@ Yêu cầu **Java 17+**:
 
 ## Tài liệu & Quản trị mã nguồn mở
 
-- [Danh sách Rule](docs/rules.md) • [Ranh giới bảo mật](docs/limitations.md)
+- [Danh sách Rule](docs/rules.md) • [Hướng dẫn Tối ưu Truy vấn](docs/query-optimization.md) • [Ranh giới bảo mật](docs/limitations.md)
 - [Observability, Metrics & Cảnh báo](docs/observability.md) • [Playbook triển khai Production](docs/rollout-playbook.md)
 - [Changelog](CHANGELOG.md) • [Chính sách bảo mật](SECURITY.md) • [Hướng dẫn đóng góp](CONTRIBUTING.md) • [Giấy phép Apache-2.0](LICENSE)
