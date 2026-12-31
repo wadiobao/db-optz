@@ -160,19 +160,27 @@ primary key when available (for example `WHERE (created_at, id) < (?, ?) ORDER B
 
 ### `LINT_FUNCTION_ON_INDEXED_COLUMN` (`order = 130`, `Severity.WARN`)
 
-Flags functions wrapping a column in `WHERE` or `JOIN ON` predicates (for example
-`WHERE LOWER(email) = ?` or `WHERE EXTRACT(YEAR FROM created_at) = 2026`) when that column is
-the leading column of a B-tree index on the table. Skips reporting if the table already defines
-a matching PostgreSQL functional/expression index. Requires `SchemaMetadata` (automatically
-supplied by `JdbcMetadataExtractor` in `jdbc-proxy` and `spring-boot-starter`).
+Flags functions **and non-sargable arithmetic/concatenation/cast expressions** wrapping a column in
+`WHERE` or `JOIN ON` predicates (for example `WHERE LOWER(email) = ?`,
+`WHERE EXTRACT(YEAR FROM created_at) = 2026`, `WHERE price * 2 > 100`, `WHERE code || 'x' = ?`,
+`WHERE -balance < 0`, or `WHERE id::text = ?`) when that column is the leading column of a B-tree
+index on the table. Parameter-side arithmetic/casts (such as `WHERE price > ? / 2` or
+`WHERE id = ?::bigint`) are never flagged, existing matching PostgreSQL functional/expression
+indexes suppress false positives, and raw SQL literals are never embedded in `StatementInfo` or
+finding messages. Requires `SchemaMetadata` (automatically supplied by `JdbcMetadataExtractor` in
+`jdbc-proxy` and `spring-boot-starter`).
 
-### `LINT_IMPLICIT_TYPE_CAST` (`order = 135`, `Severity.WARN`) *(since 0.3.0)*
+### `LINT_IMPLICIT_TYPE_CAST` (`order = 135`, `Severity.WARN`) *(since 0.3.0; JOIN key checks since 0.6.0)*
 
-Cross-references PostgreSQL column types from `SchemaMetadata` against bound `PreparedStatement`
-`ParamHints.paramTypes()` (or SQL literals) to detect index-breaking implicit casts (for example
-comparing a `varchar`/`text` column with an integer, or comparing `bigint`/`uuid`/`timestamptz`
-against a `String` without an explicit `?::type` cast). Safe promotions (`INTEGER -> BIGINT/NUMERIC`)
-and explicit parameter casts are never flagged.
+Cross-references PostgreSQL column types from `SchemaMetadata` against:
+- Bound `PreparedStatement` `ParamHints.paramTypes()` (or SQL literals) in `WHERE`/`IN`/`BETWEEN` predicates.
+- **Equi-join column pairs** (`JOIN ... ON a.k = b.k` and `WHERE a.k = b.k`) to detect cross-family
+  JOIN key mismatches (for example `varchar = bigint`, `text = uuid`, `bigint = uuid`, `boolean = integer`)
+  that force implicit casts and prevent index-backed joins.
+
+Engine-safe promotions — including PostgreSQL cross-type integer comparisons (`smallint`/`integer` =
+`bigint` via `integer_ops`) and binary-coercible text comparisons (`varchar = text`) — as well as
+explicit parameter casts (`?::uuid`) are never flagged.
 
 ### `LINT_INDEX_LEFTMOST_PREFIX` (`order = 136`, `Severity.WARN`) *(since 0.3.0)*
 
@@ -217,6 +225,17 @@ Counts repeated identical `SELECT` statement fingerprints per borrowed `Connecti
 (excluding `addBatch()`). Emits once per fingerprint per transaction when executions reach
 `db-optz.transaction.n-plus-one-threshold` (default `10`).
 
+### `LINT_PLAN_CACHE_IN_LIST_THRASHING` (`Severity.WARN`, default `Mode.SUGGEST`) *(since 0.6.0)*
+
+Tracks distinct flat `IN (?, ...)` list arities per arity-normalized SQL template across a
+rolling 60-second window per `SmartDataSourceProxy` (bounded to `1,024` templates and `4,096`
+fingerprint-to-template cache entries; zero allocations on queries without `IN (...)`). Emits once
+per window when a template runs with `>= 10` distinct list sizes — even when every individual list
+stays under `100` items — recommending PostgreSQL `= ANY(?)` array binding or
+`hibernate.query.in_clause_parameter_padding=true` to stop `pg_stat_statements` and ORM
+`QueryPlanCache` bloat. Configurable and overridable live via `db-optz.rules.LINT_PLAN_CACHE_IN_LIST_THRASHING`
+and `/actuator/dboptz`.
+
 ### `GUARD_LONG_TRANSACTION` (`Severity.WARN`, default `Mode.SUGGEST`)
 
 Monitors explicit transactions (`autoCommit = false` or `BEGIN`) across duration (including
@@ -229,13 +248,40 @@ Set `db-optz.rules.GUARD_LONG_TRANSACTION: ENFORCE` to block further statements 
 ## Async `EXPLAIN (FORMAT JSON)` Signals (`jdbc-proxy`)
 
 All signals use planner-only `EXPLAIN (FORMAT JSON)` (and `GENERIC_PLAN` on PostgreSQL 16+),
-never `EXPLAIN ANALYZE`:
+never `EXPLAIN ANALYZE`, reusing the cached `StatementInfo` (zero re-parsing) to synthesize
+PostgreSQL-safe **ESR (`Equality → Sort → Range`) + Covering `INCLUDE (...)`** index DDL via
+`IndexDdlAdvisor` (enforcing B-tree ~2,704-byte/TOAST guardrails, 63-byte `NAMEDATALEN`
+truncation with SHA-256 suffix, single-column `DESC` omission, multi-column direction &
+`NULLS FIRST/LAST` fidelity, HOT-update caveats, and `ON ONLY` + `ATTACH PARTITION` syntax for
+partitioned parent tables `relkind = 'p'`):
 
-- **`EXPLAIN_SEQ_SCAN`**: `Seq Scan` with `Plan Rows >= minRowsThreshold` (default `1,000`).
-- **`EXPLAIN_HIGH_COST_SORT`** *(since 0.3.0)*: `Sort` / `Incremental Sort` with `Total Cost >= 500` and `Plan Rows >= minRowsThreshold`, recommending an index aligned with `Sort Key`.
+- **`EXPLAIN_SEQ_SCAN`**: `Seq Scan` with `Plan Rows >= minRowsThreshold` (default `1,000`), enriched with a concrete ESR + optional `INCLUDE (...)` `CREATE INDEX CONCURRENTLY` recommendation.
+- **`EXPLAIN_HIGH_COST_SORT`** *(since 0.3.0)*: `Sort` / `Incremental Sort` with `Total Cost >= 500` and `Plan Rows >= minRowsThreshold`, recommending an ESR index aligned with `WHERE` + `Sort Key` directions.
 - **`EXPLAIN_NESTED_LOOP_HIGH_ROWS`** *(since 0.3.0)*: `Nested Loop` with high estimated output rows (`>= 10,000`) or large outer input driving a `Seq Scan` inner child.
-- **`EXPLAIN_INEFFICIENT_INDEX_FILTER`** *(since 0.3.0)*: `Index Scan` / `Index Only Scan` / `Bitmap Heap Scan` with a heavy post-index `Filter`, suggesting a composite or partial index.
+- **`EXPLAIN_INEFFICIENT_INDEX_FILTER`** *(since 0.3.0)*: `Index Scan` / `Index Only Scan` / `Bitmap Heap Scan` with a heavy post-index `Filter`, suggesting a composite ESR or partial index.
 - **`EXPLAIN_STALE_STATS`** *(since 0.3.0)*: Detects tables with high `pg_stat_user_tables.n_mod_since_analyze` or large drift between `n_live_tup` and planner `Seq Scan` row estimates, recommending `ANALYZE <table>`.
+- **`EXPLAIN_DISK_SPILL_RISK`** (`Severity.WARN`, *since 0.6.0*): Flags `Sort`, `Hash`, `Hash Join`, `HashAggregate`, `Materialize`, and `WindowAgg` plan nodes whose estimated working set (`Plan Rows × Plan Width × 1.5`) exceeds PostgreSQL's `work_mem` (read via `SHOW work_mem` by `JdbcMetadataExtractor`, falling back to `4 MB`), warning of temp-file disk spills.
+- **`OPT_COVERING_INDEX_OPPORTUNITY`** (`Severity.INFO`, *since 0.6.0*): Flags single-table `Index Scan` nodes (not `Index Only Scan`) where adding 1–4 non-TOASTable projected columns (`avg_width <= 256`, excluding `text`/`jsonb`/`bytea`/arrays) to `INCLUDE (...)` unlocks an `Index Only Scan` (with HOT-update caveat).
+
+---
+
+## Provably-Safe SQL Rewriter (`SafeSqlRewriter` in `db-optz-sql-core`)
+
+Opt-in AST rewriter controlled by `RewriteOptions` (returns original SQL verbatim whenever mathematical equivalence cannot be proven; capped at recursion depth `64` and fail-safe against `StackOverflowError`):
+
+| Rewrite Constant | Option Flag | Safety Preconditions |
+|---|---|---|
+| `SELECT_STAR_EXPANSION` | `expandSelectStar` | Complete `SchemaMetadata`, exact `attnum` order, no `NATURAL`/`USING`/CTEs/complex quoted identifiers. |
+| `NOT_IN_TO_NOT_EXISTS` | `rewriteNotInToNotExists` | Both LHS and RHS proven `NOT NULL`, zero `OUTER JOIN`, non-colliding table qualifiers. |
+| `OR_CHAIN_TO_IN` | `collapseOrToIn` | Same column (preserving quoted identifier case) equated to non-null literals or `?`. |
+| `REDUNDANT_SUBQUERY_ORDER_BY` | `stripRedundantSubqueryOrderBy` | No `LIMIT`/`OFFSET`/`FETCH`/`DISTINCT`/`FOR UPDATE`/`?` in subquery; outer query uses no order-sensitive aggregates (`string_agg`, `array_agg`, `json_agg`, window functions). |
+| `SCALAR_COUNT_TO_EXISTS` *(0.6.0)* | `rewriteScalarCountToExists` | `(SELECT COUNT(*)/COUNT(1) FROM ...) > 0 / >= 1 / != 0 / = 0 / <= 0 / < 1` with no `GROUP BY`/`HAVING`/`FILTER`/`LIMIT`/`ORDER BY ?`. |
+| `COALESCE_NOT_NULL_ELIMINATION` *(0.6.0)* | `eliminateNotNullCoalesce` | Column `NOT NULL`, outside outer-join nullable side, no `ROLLUP`/`GROUPING SETS`, fallbacks contain no `?`/functions/subqueries and strictly fit column integer/type bounds; preserves unaliased `SELECT` column labels. |
+| `SARGABLE_DATE_FUNC_REWRITE` *(0.6.0)* | `rewriteSargableDateFunc` | `EXTRACT(YEAR FROM d) = YYYY` (`date` or `timestamp without time zone`) and `DATE_TRUNC('day'\|'month'\|'year', ts) = <midnight>` / `DATE_PART('year', ts)` (`timestamp without time zone` only — **strictly forbidden on `timestamptz`** and PG implicit-tz `date` casts). |
+| `REDUNDANT_DISTINCT_ELIMINATION` *(0.6.0)* | `eliminateRedundantDistinct` | Projected columns cover `PK` or `UNIQUE` (`NOT NULL` or PG 15+ `NULLS NOT DISTINCT`) on single table or 1:1/N:1 unique equi-join chain; never `DISTINCT ON`, SRFs, aggregates, or `GROUP BY`. |
+| `UNION_TO_UNION_ALL_DISJOINT` *(0.6.0)* | `rewriteDisjointUnionToUnionAll` | Pure `UNION` chains proving **both** intra-branch uniqueness and inter-branch disjointness (constant discriminator, disjoint constrained projected column, or same-table unique-key projection + disjoint `WHERE`; skips `bpchar`/`citext`). |
+| `HAVING_PUSHDOWN_TO_WHERE` *(0.6.0)* | `pushdownHavingToWhere` | Plain `GROUP BY` present (never empty `GROUP BY`, `ROLLUP`, `CUBE`, `GROUPING SETS`), literal-only non-aggregate conjuncts on `GROUP BY` columns (zero `?` params; parenthesizes `OR` on both sides). |
+| `LEFT_JOIN_TO_INNER_JOIN` *(0.6.0)* | `rewriteLeftJoinToInnerJoin` | Top-level `AND` strictly null-rejecting `WHERE` predicate (`IS NOT NULL`, comparison, `LIKE`, `BETWEEN`, non-subquery value `IN` list) on right table with fixed-point propagation through later `INNER JOIN ON`; never `IS NULL`, `COALESCE`, `IS DISTINCT FROM`, `OR`, or `NOT IN (SELECT ...)`. |
 
 ---
 
@@ -256,3 +302,5 @@ Intercepted fail-closed at the driver boundary (`SmartMongoClientProxy`) with pr
 | `MONGO_LINT_N_PLUS_ONE` | `LINT` | Detects repeated identical BSON shape fingerprints within `MongoOperationTracker.openScope()` or a `ClientSession` (identity-weakref tracking). |
 | `MONGO_LINT_COLLSCAN` | `LINT` | Async 5-gate `QUERY_PLANNER` explain detecting `COLLSCAN` across Classic, SBE (`queryPlan`), Sharded (`SHARD_MERGE`), and Aggregation (`$cursor`) plans. |
 | `MONGO_LINT_IN_MEMORY_SORT` | `LINT` | Async `QUERY_PLANNER` explain detecting blocking in-memory `SORT` / pipeline `$sort`. |
+| `MONGO_OPT_ESR_VIOLATION` *(since 0.6.0)* | `LINT` | Async `QUERY_PLANNER` explain detecting a blocking in-memory `SORT` above an `IXSCAN` (ESR ordering violation), emitting a concrete `createIndex(...)` recommendation ordered `Equality → Sort → Range` (placing multi-value `$in` after Sort). |
+| `MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` *(since 0.6.0)* | `LINT` | Async `QUERY_PLANNER` explain detecting a `FETCH` over a non-multikey `IXSCAN` (with no residual `FETCH.filter`) where all projected fields are already indexed and adding `_id: 0` unlocks a `PROJECTION_COVERED` index-only scan. |

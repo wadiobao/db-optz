@@ -27,7 +27,7 @@ Most dangerous database bugs slip past static analysis and code review because O
 
 - **Polyglot Fail-Closed Security (SQL & NoSQL):** Blocks unscoped/tautological writes (`1 = 1`, `$or: [..., {$nor: []}]`), multi-statement SQL injection, MongoDB server-side JS (`$where`, `$function`, `$accumulator`), pre-codec BSON DAG/depth DoS, and unparseable syntax *before* a single byte hits PostgreSQL or MongoDB (`GuardViolation`).
 - **Runtime Cross-DB Anti-IDOR (`OptzTenantContext`):** Bind the authenticated tenant once per HTTP request; `db-optz` verifies bound JDBC `?` parameters (including `addBatch()`), PostgreSQL literals (via SHA-256 hashes), and MongoDB BSON filters/inserts/updates in-place with **zero raw literals logged**.
-- **Driver-Exclusive Performance Intelligence:** Catches JDBC implicit type casts (`ParamType` vs `pg_attribute`), composite index leftmost-prefix misses, unindexed foreign keys, unanchored/`i`/`m` MongoDB `$regex`, deep `OFFSET`/`.skip()`, N+1 loops (both SQL & MongoDB), long/`idle in transaction` sessions, and planner-only async `EXPLAIN` (`EXPLAIN (FORMAT JSON)` on PostgreSQL + 5-gate `QUERY_PLANNER` across Classic/SBE/Sharded/Aggregate on MongoDB 5–8).
+- **Driver-Exclusive Performance Intelligence:** Catches non-sargable arithmetic/casts (`price * 2 > ?`, `id::text = ?`), JDBC parameter & cross-family JOIN-key implicit type casts (`ParamType` & `JoinKeyPair` vs `pg_attribute`), composite index leftmost-prefix misses, unindexed foreign keys, `IN`-list plan-cache thrashing (`LINT_PLAN_CACHE_IN_LIST_THRASHING`), unanchored/`i`/`m` MongoDB `$regex`, deep `OFFSET`/`.skip()`, N+1 loops (both SQL & MongoDB), long/`idle in transaction` sessions, and planner-only async `EXPLAIN` (`EXPLAIN (FORMAT JSON)` on PostgreSQL with ESR/covering `INCLUDE` DDL synthesis & `work_mem` disk-spill detection + 5-gate `QUERY_PLANNER` across Classic/SBE/Sharded/Aggregate with ESR & covered `_id: 0` advice on MongoDB 5–8).
 - **Zero-Literal Observability & Unified Live Control Plane:** Emits only SHA-256 query/BSON shape fingerprints (PCI-DSS/GDPR safe), structured SIEM JSON audit streams, and one unified `/actuator/dboptz` kill-switch / dry-run / per-rule override endpoint covering **both SQL and MongoDB** (write mutations disabled by default via `db-optz.actuator.allow-write=false`).
 - **Microkernel + Pluggable Domain Packs:** Drop in [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), [Fintech](packs/fintech/README.md), and [MongoDB NoSQL](nosql/mongo/README.md) — plus Shift-Left CI enforcement with `@AssertDbOptzClean` (`db-optz-junit`).
 
@@ -36,7 +36,7 @@ flowchart LR
     App["Spring Boot / Java App\n(OptzTenantContext · OptzBypass)"] --> SQLP["SmartDataSourceProxy\n(JDBC · ~1.7 µs)"]
     App --> MongoP["SmartMongoClientProxy\n(5-Tier Lazy Gate)"]
     SQLP --> SQLE["SQL RuleEngine + Packs\n+ Per-Connection N+1 / Tx"]
-    MongoP --> MongoE["MongoRuleEngine (8 Core + Packs)\n+ Pre-Codec DoS + BSON Shape"]
+    MongoP --> MongoE["MongoRuleEngine (10 Core + Packs)\n+ Pre-Codec DoS + BSON Shape"]
     SQLE -->|Blocked| Reject["GuardViolation\n(Before DB · 0 I/O)"]
     MongoE -->|Blocked| Reject
     SQLE -->|Allowed| PG[("PostgreSQL 15–17")]
@@ -267,7 +267,7 @@ Enable `db-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables a
 | `db-optz-sql-core` | Dialect-aware SQL AST parser port (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), fail-closed `RuleEngine`, universal guard/lint rules, and `SafeSqlRewriter` |
 | `db-optz-jdbc-proxy` | Dialect-agnostic `SmartDataSourceProxy`, non-blocking SWR `JdbcMetadataExtractor` (`MetadataDialect` SPI), `ConnectionTransactionTracker`, and 5-gate `AsyncExplainAnalyzer` (`ExplainDialect` SPI) |
 | `db-optz-dialect-postgres` | PostgreSQL provider for `SqlDialect`, `MetadataDialect` (`pg_catalog` + `@dboptz:*` / `@sqloptz:*` bulk warmup), and `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), registered via `META-INF/services/` |
-| `db-optz-mongo` | Native NoSQL MongoDB plugin depending solely on `db-optz-kernel` (`SmartMongoClientProxy`, 8 universal guards/lints, `MongoRulePack` SPI, zero-literal BSON analyzer, N+1 tracker, and 5-gate async `QUERY_PLANNER` `COLLSCAN` explain — [nosql/mongo/README.md](nosql/mongo/README.md)) |
+| `db-optz-mongo` | Native NoSQL MongoDB plugin depending solely on `db-optz-kernel` (`SmartMongoClientProxy`, 10 universal guards/lints, `MongoRulePack` SPI, zero-literal BSON analyzer, N+1 tracker, and 5-gate async `QUERY_PLANNER` `COLLSCAN`/ESR/covered explain — [nosql/mongo/README.md](nosql/mongo/README.md)) |
 | `db-optz-micrometer` | Engine-agnostic Micrometer metrics adapter (`MicrometerOptzMetrics`) depending solely on `db-optz-kernel` |
 | `db-optz-pack-*` | Polyglot domain pack plugins (`saas` SQL+Mongo, `ai-sandbox` SQL+Mongo, `fintech` SQL) using `<optional>true</optional>` engine bridges |
 | `db-optz-spring-boot-starter` | Pure-kernel Spring Boot 3 starter (`db-optz-kernel` + `db-optz-micrometer` only; `DbOptzKernelAutoConfiguration` + optional `DbOptzSqlAutoConfiguration` + optional `DbOptzMongoAutoConfiguration`), `RulePack` / `MongoRulePack` discovery, unified `/actuator/dboptz`, AOP `@DbOptzBypass`, Flyway/Liquibase unwrapping |
@@ -385,13 +385,22 @@ FindingPublisher publisher = new FindingPublisher(
 DataSource guardedDs = new SmartDataSourceProxy(rawDs, engine, publisher);
 ```
 
-#### Opt-In Safe SQL Rewriter (`SafeSqlRewriter`)
+#### Opt-In Safe SQL Rewriter (`SafeSqlRewriter` — 11 Provably-Safe Rewrites)
 
-Verified by PostgreSQL differential tests (`DifferentialRewriteIT`):
-- Expands `SELECT *` / `alias.*` in exact `attnum` order when `SchemaMetadata` is complete.
-- Rewrites `NOT IN` -> `NOT EXISTS` only when both sides are proven `NOT NULL` and no `OUTER JOIN` is present.
-- Collapses `col = v1 OR col = v2 ...` into `col IN (v1, v2, ...)`.
-- Strips redundant subquery `ORDER BY` (preserving `LIMIT`/`OFFSET`, `DISTINCT`, `FOR UPDATE`, `?` params, and `string_agg`/`array_agg`).
+Verified by PostgreSQL differential tests (`DifferentialRewriteIT`) preserving SQL 3VL (`NULL`),
+bag cardinality, output column labels, and JDBC `?` positional parameter order (with recursion
+depth cap `64` and fail-safe fallback):
+- `SELECT_STAR_EXPANSION`: expands `SELECT *` / `alias.*` in exact `attnum` order when `SchemaMetadata` is complete.
+- `NOT_IN_TO_NOT_EXISTS`: rewrites `NOT IN` -> `NOT EXISTS` only when both sides are proven `NOT NULL` and no `OUTER JOIN` is present.
+- `OR_CHAIN_TO_IN`: collapses `col = v1 OR col = v2 ...` into `col IN (v1, v2, ...)`.
+- `REDUNDANT_SUBQUERY_ORDER_BY`: strips redundant subquery `ORDER BY` (preserving `LIMIT`/`OFFSET`, `DISTINCT`, `FOR UPDATE`, `?` params, and `string_agg`/`array_agg`).
+- `SCALAR_COUNT_TO_EXISTS` *(since 0.6.0)*: rewrites `(SELECT COUNT(*)/COUNT(1) FROM ...) > 0` / `= 0` (without `GROUP BY`/`HAVING`) into `[NOT] EXISTS (SELECT 1 FROM ...)`.
+- `COALESCE_NOT_NULL_ELIMINATION` *(since 0.6.0)*: simplifies `COALESCE(col, fallback...)` -> `col` on `NOT NULL` columns outside outer-join nullable sides (no `?`, no functions, no type-widening/integer overflow, preserving unaliased `SELECT` labels).
+- `SARGABLE_DATE_FUNC_REWRITE` *(since 0.6.0)*: rewrites `EXTRACT(YEAR FROM d) = YYYY` (`date`/`timestamp without time zone`) and `DATE_TRUNC('day'|'month'|'year', ts) = <midnight>` (`timestamp without time zone` only — **strictly forbidden on `timestamptz`** and PG implicit-tz casts) into half-open `[start, end)` ranges.
+- `REDUNDANT_DISTINCT_ELIMINATION` *(since 0.6.0)*: strips `SELECT DISTINCT` when projected columns cover a `PK` or `NOT NULL` / PG 15+ `UNIQUE NULLS NOT DISTINCT` key on a single table or 1:1/N:1 unique equi-join chain (never `DISTINCT ON` or SRFs).
+- `UNION_TO_UNION_ALL_DISJOINT` *(since 0.6.0)*: converts `UNION` -> `UNION ALL` only when **both** intra-branch uniqueness and inter-branch disjointness are mathematically proven.
+- `HAVING_PUSHDOWN_TO_WHERE` *(since 0.6.0)*: pushes literal-only non-aggregate `HAVING` conjuncts on plain `GROUP BY` columns into `WHERE` (parenthesizing `OR`, skipping `GROUPING SETS`/`ROLLUP`/`CUBE` and JDBC `?` params).
+- `LEFT_JOIN_TO_INNER_JOIN` *(since 0.6.0)*: converts `LEFT JOIN` -> `INNER JOIN` on top-level `AND` strictly null-rejecting `WHERE` predicates (never `IS NULL`, `COALESCE`, `IS DISTINCT FROM`, `OR`, or `NOT IN (SELECT ...)`).
 
 ```java
 SafeSqlRewriter rewriter = new SafeSqlRewriter();
@@ -432,10 +441,10 @@ See [docs/rules.md](docs/rules.md) for full rule semantics, modes, and configura
 |---|---|
 | **Core Guards (`GUARD`)** | `GUARD_MULTI_STATEMENT`, `GUARD_READ_ONLY`, `GUARD_TABLE_COLUMN_ALLOWLIST`, `GUARD_WRITE_WITHOUT_WHERE` |
 | **Core Lints (`LINT`)** | `LINT_SELECT_STAR`, `LINT_LEADING_WILDCARD`, `LINT_LARGE_OFFSET`, `LINT_FUNCTION_ON_INDEXED_COLUMN`, `LINT_IMPLICIT_TYPE_CAST`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST` |
-| **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `GUARD_LONG_TRANSACTION` |
-| **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS` |
+| **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `LINT_PLAN_CACHE_IN_LIST_THRASHING`, `GUARD_LONG_TRANSACTION` |
+| **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS`, `EXPLAIN_DISK_SPILL_RISK`, `OPT_COVERING_INDEX_OPPORTUNITY` |
 | **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
-| **MongoDB NoSQL (`db-optz-mongo`)** | [11 MongoDB Rules](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT` |
+| **MongoDB NoSQL (`db-optz-mongo`)** | [13 MongoDB Rules](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT`, `MONGO_OPT_ESR_VIOLATION`, `MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` |
 
 ---
 
