@@ -158,6 +158,9 @@ public final class BsonAnalyzer {
             if (projInfo.explicitIdExclude) {
                 optFlags |= MongoOperationInfo.FLAG_EXPLICIT_ID_EXCLUDE;
             }
+            if (projInfo.hasComputedExpr) {
+                optFlags |= MongoOperationInfo.FLAG_PROJECTION_HAS_COMPUTED_EXPR;
+            }
             Set<String> refs = collection == null || collection.isEmpty() ? Set.of() : Set.of(collection);
 
             return new MongoOperationInfo(
@@ -1396,7 +1399,11 @@ public final class BsonAnalyzer {
                     }
                 } else if (depth == 0 && "$match".equals(op) && val.isDocument()) {
                     summary.seenPriorMatch = true;
-                    if (summary.seenRowChangingStage && matchesRootField(val.asDocument(), summary.lookupAsFields)) {
+                    // Post-$group $match acts as SQL HAVING over grouped output fields and cannot be
+                    // pushed before $group; likewise filters on $lookup `as` fields or $unwind paths.
+                    if (!summary.seenGroup
+                            && summary.seenRowChangingStage
+                            && matchesRootField(val.asDocument(), summary.lookupAsFields, summary.unwoundPaths)) {
                         summary.optimizerFlags |= MongoOperationInfo.FLAG_LATE_MATCH_AFTER_LOOKUP_OR_UNWIND;
                     }
                 } else if (depth == 0 && ("$geoNear".equals(op) || "$search".equals(op) || "$vectorSearch".equals(op))) {
@@ -1520,6 +1527,10 @@ public final class BsonAnalyzer {
                     summary.optimizerFlags |= MongoOperationInfo.FLAG_HAS_UNWIND;
                     summary.seenRowChangingStage = true;
                     summary.limit = null; // $unwind multiplies rows, invalidating any earlier $limit
+                    String unwindPath = extractUnwindPath(val);
+                    if (unwindPath != null && !unwindPath.isEmpty()) {
+                        summary.unwoundPaths.add(unwindPath);
+                    }
                 } else if ("$sort".equals(op) && val.isDocument() && depth == 0) {
                     summary.optimizerFlags |= MongoOperationInfo.FLAG_HAS_SORT;
                     if (summary.sortFields.isEmpty() && !summary.seenRowChangingStage) {
@@ -1554,10 +1565,14 @@ public final class BsonAnalyzer {
                     int sk = raw > Integer.MAX_VALUE ? Integer.MAX_VALUE : (raw < 0 ? 0 : (int) raw);
                     summary.skip = summary.skip == null ? sk : Math.max(summary.skip, sk);
                 } else if ("$project".equals(op) && val.isDocument() && depth == 0) {
-                    if (summary.seenLookup) {
+                    BsonDocument projDoc = val.asDocument();
+                    if (!summary.seenLookup) {
+                        summary.seenProjectBeforeLookup = true;
+                    } else if (!summary.seenProjectBeforeLookup
+                            && !onlyProjectsLookupFields(projDoc, summary.lookupAsFields)) {
                         summary.optimizerFlags |= MongoOperationInfo.FLAG_LATE_PROJECT_AFTER_LOOKUP;
                     }
-                    ProjectionInfo p = extractProjection(val.asDocument());
+                    ProjectionInfo p = extractProjection(projDoc);
                     if (p.explicit) {
                         summary.hasExplicitProjection = true;
                         summary.projectedFields.addAll(p.included);
@@ -1569,9 +1584,13 @@ public final class BsonAnalyzer {
                         if (p.explicitIdExclude) {
                             summary.optimizerFlags |= MongoOperationInfo.FLAG_EXPLICIT_ID_EXCLUDE;
                         }
+                        if (p.hasComputedExpr) {
+                            summary.optimizerFlags |= MongoOperationInfo.FLAG_PROJECTION_HAS_COMPUTED_EXPR;
+                        }
                     }
                 } else if ("$group".equals(op) && depth == 0) {
                     summary.seenRowChangingStage = true;
+                    summary.seenGroup = true;
                     summary.hasExplicitProjection = true;
                     summary.finalInclusionProjection = true;
                 } else if (("$replaceRoot".equals(op) || "$replaceWith".equals(op)) && depth == 0) {
@@ -1688,7 +1707,7 @@ public final class BsonAnalyzer {
 
     private static ProjectionInfo extractProjection(BsonDocument proj) {
         if (proj == null || proj.isEmpty()) {
-            return new ProjectionInfo(false, false, Set.of(), Set.of(), false, false);
+            return new ProjectionInfo(false, false, Set.of(), Set.of(), false, false, false);
         }
         Set<String> included = new LinkedHashSet<>();
         Set<String> excluded = new LinkedHashSet<>();
@@ -1696,6 +1715,7 @@ public final class BsonAnalyzer {
         boolean hasNonIdExclusion = false;
         boolean explicitIdInclude = false;
         boolean explicitIdExclude = false;
+        boolean hasComputedExpr = false;
         for (Map.Entry<String, BsonValue> e : proj.entrySet()) {
             String field = e.getKey();
             BsonValue v = e.getValue();
@@ -1709,6 +1729,11 @@ public final class BsonAnalyzer {
                     hasNonIdExclusion = true;
                 }
             } else {
+                boolean isPureInclude = (v.isNumber() && v.asNumber().intValue() == 1)
+                        || (v.isBoolean() && v.asBoolean().getValue());
+                if (!isPureInclude) {
+                    hasComputedExpr = true;
+                }
                 included.add(field);
                 if ("_id".equals(field)) {
                     explicitIdInclude = true;
@@ -1718,7 +1743,7 @@ public final class BsonAnalyzer {
             }
         }
         boolean inclusion = hasNonIdInclusion && !hasNonIdExclusion;
-        return new ProjectionInfo(true, inclusion, included, excluded, explicitIdInclude, explicitIdExclude);
+        return new ProjectionInfo(true, inclusion, included, excluded, explicitIdInclude, explicitIdExclude, hasComputedExpr);
     }
 
     private static FilterEsrInfo extractFilterEsr(BsonDocument filter, int depth, int maxDepth) {
@@ -1830,7 +1855,39 @@ public final class BsonAnalyzer {
                 || first.containsKey("$vectorSearch"));
     }
 
-    private static boolean matchesRootField(BsonDocument matchDoc, Set<String> lookupAsFields) {
+    private static String extractUnwindPath(BsonValue val) {
+        String raw = null;
+        if (val.isString()) {
+            raw = val.asString().getValue();
+        } else if (val.isDocument()) {
+            raw = getStringOrNull(val.asDocument(), "path");
+        }
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        return trimmed.startsWith("$") ? trimmed.substring(1) : trimmed;
+    }
+
+    private static boolean onlyProjectsLookupFields(BsonDocument projDoc, Set<String> lookupAsFields) {
+        if (projDoc == null || projDoc.isEmpty() || lookupAsFields.isEmpty()) {
+            return false;
+        }
+        boolean sawAny = false;
+        for (String key : projDoc.keySet()) {
+            if ("_id".equals(key)) {
+                continue;
+            }
+            sawAny = true;
+            if (!matchesDerivedPath(key, lookupAsFields)) {
+                return false;
+            }
+        }
+        return sawAny;
+    }
+
+    private static boolean matchesRootField(
+            BsonDocument matchDoc, Set<String> lookupAsFields, Set<String> unwoundPaths) {
         if (matchDoc == null || matchDoc.isEmpty()) {
             return false;
         }
@@ -1838,14 +1895,17 @@ public final class BsonAnalyzer {
             if (key == null || key.isEmpty() || key.startsWith("$")) {
                 continue;
             }
-            boolean isLookupField = false;
-            for (String as : lookupAsFields) {
-                if (key.equals(as) || key.startsWith(as + ".")) {
-                    isLookupField = true;
-                    break;
-                }
+            if (matchesDerivedPath(key, lookupAsFields) || matchesDerivedPath(key, unwoundPaths)) {
+                continue;
             }
-            if (!isLookupField) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean matchesDerivedPath(String field, Set<String> prefixes) {
+        for (String prefix : prefixes) {
+            if (field.equals(prefix) || field.startsWith(prefix + ".")) {
                 return true;
             }
         }
@@ -1857,13 +1917,21 @@ public final class BsonAnalyzer {
     }
 
     BsonDocument toBsonDoc(Bson bson, CodecRegistry registry) {
+        return toBsonDoc(bson, registry, new int[] {config.maxBsonNodes()});
+    }
+
+    private BsonDocument toBsonDoc(Bson bson, CodecRegistry registry, int[] remainingNodes) {
         if (bson == null) {
             return null;
         }
         if (bson instanceof BsonDocument bd) {
+            if (remainingNodes[0] <= 0) {
+                throw new ComplexityExceededException("BSON node budget exceeded before conversion");
+            }
+            remainingNodes[0]--;
             return bd;
         }
-        checkRawDepthAndNodes(bson, 0, config.maxBsonDepth(), new int[] {config.maxBsonNodes()});
+        checkRawDepthAndNodes(bson, 0, config.maxBsonDepth(), remainingNodes);
         return bson.toBsonDocument(BsonDocument.class, registry);
     }
 
@@ -1871,10 +1939,14 @@ public final class BsonAnalyzer {
         if (list == null || list.isEmpty()) {
             return List.of();
         }
+        if (list.size() > config.maxBsonNodes()) {
+            throw new ComplexityExceededException("Pipeline stage count exceeded maxBsonNodes=" + config.maxBsonNodes());
+        }
+        int[] sharedRemainingNodes = new int[] {config.maxBsonNodes()};
         List<BsonDocument> out = new ArrayList<>(list.size());
         for (Bson item : list) {
             if (item != null) {
-                out.add(toBsonDoc(item, registry));
+                out.add(toBsonDoc(item, registry, sharedRemainingNodes));
             }
         }
         return out;
@@ -1930,6 +2002,10 @@ public final class BsonAnalyzer {
             }
         } else if (value instanceof Collection<?> col) {
             for (Object v : col) {
+                checkRawDepthAndNodes(v, depth + 1, maxDepth, remainingNodes);
+            }
+        } else if (value instanceof Object[] arr) {
+            for (Object v : arr) {
                 checkRawDepthAndNodes(v, depth + 1, maxDepth, remainingNodes);
             }
         }
@@ -1990,9 +2066,10 @@ public final class BsonAnalyzer {
             Set<String> included,
             Set<String> excluded,
             boolean explicitIdInclude,
-            boolean explicitIdExclude) {
+            boolean explicitIdExclude,
+            boolean hasComputedExpr) {
         ProjectionInfo(boolean explicit, boolean inclusion, Set<String> included, Set<String> excluded) {
-            this(explicit, inclusion, included, excluded, false, false);
+            this(explicit, inclusion, included, excluded, false, false, false);
         }
     }
 
@@ -2017,9 +2094,12 @@ public final class BsonAnalyzer {
         boolean finalInclusionProjection;
         boolean seenPriorMatch;
         boolean seenLookup;
+        boolean seenProjectBeforeLookup;
         boolean seenRowChangingStage;
+        boolean seenGroup;
         int optimizerFlags;
         final Set<String> lookupAsFields = new LinkedHashSet<>();
+        final Set<String> unwoundPaths = new LinkedHashSet<>();
         final Set<String> equalityFilterFields = new LinkedHashSet<>();
         final Set<String> rangeFilterFields = new LinkedHashSet<>();
         final Set<String> negativeFilterFields = new LinkedHashSet<>();

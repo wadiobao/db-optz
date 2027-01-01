@@ -79,8 +79,10 @@ public record MongoOperationInfo(
     public static final int FLAG_FACET_NO_PRIOR_MATCH = 1 << 8;
     /** Bitflag: {@code $match} targeting root fields appears after {@code $lookup}/{@code $unwind}/{@code $group}. */
     public static final int FLAG_LATE_MATCH_AFTER_LOOKUP_OR_UNWIND = 1 << 9;
-    /** Bitflag: {@code $project} appears after {@code $lookup}. */
+    /** Bitflag: {@code $project} appears after {@code $lookup} with no prior {@code $project}. */
     public static final int FLAG_LATE_PROJECT_AFTER_LOOKUP = 1 << 10;
+    /** Bitflag: projection contains a computed expression (e.g. {@code { a: "$b" }} or {@code $add}) rather than pure {@code 1}/{@code true} field inclusions. */
+    public static final int FLAG_PROJECTION_HAS_COMPUTED_EXPR = 1 << 11;
 
     public MongoOperationInfo {
         Objects.requireNonNull(kind, "kind");

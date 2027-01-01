@@ -198,24 +198,36 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
             metrics.record(Result.DROPPED_RATE_LIMIT);
             return false;
         }
+        // Atomic dedupe claim prevents concurrent stampede for identical shapes; invalidated on error/rejection.
+        if (!dedupeCache.putIfAbsent(dedupeKey, Boolean.TRUE)) {
+            releaseMinuteToken();
+            concurrencyGuard.release();
+            metrics.record(Result.DROPPED_DEDUPE);
+            return false;
+        }
         BsonDocument innerCmd;
         try {
             innerCmd = innerCmdSupplier.get();
         } catch (RuntimeException e) {
+            dedupeCache.invalidate(dedupeKey);
+            releaseMinuteToken();
             concurrencyGuard.release();
             return false;
         }
         if (innerCmd == null) {
+            dedupeCache.invalidate(dedupeKey);
+            releaseMinuteToken();
             concurrencyGuard.release();
             return false;
         }
-        // Gate 5: Bounded daemon queue (populate dedupeCache ONLY after executor accepts task)
+        // Gate 5: Bounded daemon queue (roll back dedupe & minute token if rejected)
         try {
             executor.execute(() -> runExplain(rawDatabase, collection, innerCmd, fingerprint, opInfo));
-            dedupeCache.put(dedupeKey, Boolean.TRUE);
             metrics.record(Result.SUBMITTED);
             return true;
         } catch (RejectedExecutionException rejected) {
+            dedupeCache.invalidate(dedupeKey);
+            releaseMinuteToken();
             concurrencyGuard.release();
             metrics.record(Result.DROPPED_BUSY);
             return false;
@@ -471,7 +483,8 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
             return false;
         }
         if (opInfo.hasOptimizerFlag(MongoOperationInfo.FLAG_EXPLICIT_ID_INCLUDE)
-                || opInfo.hasOptimizerFlag(MongoOperationInfo.FLAG_EXPLICIT_ID_EXCLUDE)) {
+                || opInfo.hasOptimizerFlag(MongoOperationInfo.FLAG_EXPLICIT_ID_EXCLUDE)
+                || opInfo.hasOptimizerFlag(MongoOperationInfo.FLAG_PROJECTION_HAS_COMPUTED_EXPR)) {
             return false;
         }
         if (ixscanKeys.containsKey("_id")) {
@@ -481,6 +494,10 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
         for (String field : opInfo.projectedFields()) {
             if ("_id".equals(field)) {
                 continue;
+            }
+            // Dotted embedded paths cannot be proven coverable without verifying non-array ancestry.
+            if (field.indexOf('.') >= 0) {
+                return false;
             }
             hasAnyProjected = true;
             if (!ixscanKeys.containsKey(field)) {
@@ -548,6 +565,22 @@ public final class MongoAsyncExplainAnalyzer implements AutoCloseable {
             }
             if (rateLimitState.compareAndSet(prev, next)) {
                 return true;
+            }
+        }
+    }
+
+    private void releaseMinuteToken() {
+        long currentMinute = clock.millis() / 60_000L;
+        while (true) {
+            long prev = rateLimitState.get();
+            long prevMin = prev >>> 32;
+            int prevCount = (int) prev;
+            if (prevMin != currentMinute || prevCount <= 0) {
+                return;
+            }
+            long next = (prevMin << 32) | ((prevCount - 1L) & 0xFFFF_FFFFL);
+            if (rateLimitState.compareAndSet(prev, next)) {
+                return;
             }
         }
     }

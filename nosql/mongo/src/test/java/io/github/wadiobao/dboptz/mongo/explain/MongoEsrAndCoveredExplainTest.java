@@ -251,6 +251,53 @@ class MongoEsrAndCoveredExplainTest {
                     new Document("tenantId", "t1"), null, new Document("createdAt", -1), null, 20, null, false, false, codecs);
             assertThat(MongoAsyncExplainAnalyzer.dedupeKeyFor(unsorted.shapeFingerprint(), unsorted))
                     .isNotEqualTo(MongoAsyncExplainAnalyzer.dedupeKeyFor(sorted.shapeFingerprint(), sorted));
+
+            // 10. M7: Hashed keyPattern, computed projection { tenantId: "$other" }, and dotted projection
+            //     must NOT emit false MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION
+            BsonDocument hashedExplain = BsonDocument.parse("""
+                    {
+                      "queryPlanner": {
+                        "winningPlan": {
+                          "stage": "FETCH",
+                          "inputStage": {
+                            "stage": "IXSCAN",
+                            "keyPattern": { "tenantId": "hashed" }
+                          }
+                        }
+                      }
+                    }
+                    """);
+            assertThat(explain.analyzeExplainDocument("orders", hashedExplain, op, "fp-hashed"))
+                    .noneMatch(f -> f.ruleId().equals(MongoAsyncExplainAnalyzer.RULE_UNCOVERED_MISSING_ID_EXCLUSION));
+
+            MongoOperationInfo computedProj = analyzer.analyzeFilterOp(
+                    MongoOperationKind.FIND, "shop", "orders",
+                    new Document("tenantId", "t1"),
+                    new Document("tenantId", "$otherField").append("amount", 1),
+                    null, null, 20, null, false, false, codecs);
+            assertThat(explain.analyzeExplainDocument("orders", fetchOverIxscan, computedProj, "fp-computed"))
+                    .noneMatch(f -> f.ruleId().equals(MongoAsyncExplainAnalyzer.RULE_UNCOVERED_MISSING_ID_EXCLUSION));
+
+            MongoOperationInfo dottedProj = analyzer.analyzeFilterOp(
+                    MongoOperationKind.FIND, "shop", "orders",
+                    new Document("tenantId", "t1"),
+                    new Document("addr.city", 1),
+                    null, null, 20, null, false, false, codecs);
+            BsonDocument dottedExplain = BsonDocument.parse("""
+                    {
+                      "queryPlanner": {
+                        "winningPlan": {
+                          "stage": "FETCH",
+                          "inputStage": {
+                            "stage": "IXSCAN",
+                            "keyPattern": { "addr.city": 1 }
+                          }
+                        }
+                      }
+                    }
+                    """);
+            assertThat(explain.analyzeExplainDocument("orders", dottedExplain, dottedProj, "fp-dotted"))
+                    .noneMatch(f -> f.ruleId().equals(MongoAsyncExplainAnalyzer.RULE_UNCOVERED_MISSING_ID_EXCLUSION));
         }
     }
 }

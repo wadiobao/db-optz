@@ -167,12 +167,21 @@ public final class MongoExplainPlanInspector {
                         && node.containsKey("keyPattern")
                         && node.get("keyPattern").isDocument()) {
                     LinkedHashMap<String, Integer> keys = new LinkedHashMap<>();
+                    boolean nonBtreeKey = false;
                     for (Map.Entry<String, BsonValue> e : node.getDocument("keyPattern").entrySet()) {
-                        if (e.getKey() != null && e.getValue().isNumber()) {
+                        if (e.getKey() == null) {
+                            continue;
+                        }
+                        if (e.getValue().isNumber()) {
                             keys.put(e.getKey(), e.getValue().asNumber().intValue() < 0 ? -1 : 1);
+                        } else {
+                            // Non-numeric keyPattern entries (e.g. "hashed", "2dsphere", "text") cannot
+                            // satisfy B-tree ESR ordering or covered projections.
+                            nonBtreeKey = true;
+                            break;
                         }
                     }
-                    if (!keys.isEmpty()) {
+                    if (!nonBtreeKey && !keys.isEmpty()) {
                         state.ixscanKeyPattern = keys;
                     }
                 }
