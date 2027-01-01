@@ -107,23 +107,23 @@ db-optz:
 
 | Rule ID | Severity | What It Detects & Key False-Positive Guardrails |
 |---|---|---|
-| `OPT_MIXED_DIRECTION_ORDER_BY` | `WARN` | Multi-column `ORDER BY` mixing `ASC`/`DESC` or non-default `NULLS FIRST/LAST` without a direction-matched B-tree index (`pg_index.indoption`). Never flags single-column `DESC` or equality-fixed leading columns (PG backward index scan is free). |
-| `OPT_ILIKE_WITHOUT_TRIGRAM` | `WARN` | `ILIKE` / `~*` (including prefix `ILIKE 'abc%'`) on tables `>= 10k` rows lacking `gin_trgm_ops`/`gist_trgm_ops`, `lower(col)` expression index, or indexed `citext`. |
-| `OPT_PARTIAL_INDEX_CANDIDATE` | `INFO` | Constant literal equality matching `< 5%` of `>= 50k` rows via SHA-256 hashed `pg_stats` MCVs (zero raw literals), skipping PK/UNIQUE columns and tables that already have partial indexes. |
-| `OPT_CROSS_TABLE_OR_JOIN` | `WARN` | `OR` inside `JOIN ON`, `OR` spanning `>= 2` tables in `WHERE`, or single-table `OR` missing a B-tree leading index on `>= 10k` rows (suppresses single-table `OR` when all columns are B-tree indexed for PG `BitmapOr`). |
+| `OPT_MIXED_DIRECTION_ORDER_BY` | `WARN` | Multi-column `ORDER BY` mixing `ASC`/`DESC` or non-default `NULLS FIRST/LAST` without a direction-matched B-tree index (`pg_index.indoption`, skipping expression-first indexes). Never flags single-column `DESC`, equality-fixed leading columns, or explicit PG defaults (`ASC NULLS LAST` / `DESC NULLS FIRST`). |
+| `OPT_ILIKE_WITHOUT_TRIGRAM` | `WARN` | `ILIKE` / `~*` (including prefix `ILIKE 'abc%'`) on tables `>= 10k` rows lacking a per-column `gin_trgm_ops`/`gist_trgm_ops` index or indexed `citext` (note: PG cannot use a `(lower(col))` expression index for `ILIKE` without rewriting to `lower(col) LIKE ...`). |
+| `OPT_PARTIAL_INDEX_CANDIDATE` | `INFO` | Constant literal equality matching `< 5%` of `>= 50k` rows via SHA-256 hashed `pg_stats` MCVs (zero raw literals; canonicalizes PG `boolean` `{t,f}` and `numeric` trailing zeros), skipping PK/UNIQUE columns and tables that already have partial indexes. |
+| `OPT_CROSS_TABLE_OR_JOIN` | `WARN` | `OR` inside `JOIN ON`, a single `WHERE` `OR` expression spanning `>= 2` tables, or single-table `OR` missing a B-tree leading index on `>= 10k` rows (never flags two separate single-table `OR`s joined by `AND`, or single-table `OR` when all columns are B-tree indexed for PG `BitmapOr`). |
 | `OPT_MULTI_ONE_TO_MANY_FANOUT_JOIN` | `WARN` | `>= 2` non-unique 1:N child tables joined onto the same parent (Hibernate multi-`JOIN FETCH` $N \times M$ fan-out). Skips 1:1 UNIQUE FK children. |
 | `OPT_NON_STRICT_OUTER_JOIN_PREDICATE` | `WARN` | Non-strict `COALESCE`/`IS NOT DISTINCT FROM`/`CASE` on `LEFT JOIN` right-side columns in `WHERE` (blocks PG `reduce_outer_joins`). Ignores strict `=` predicates. |
-| `OPT_REDUNDANT_COUNT_JOIN` | `WARN` | `COUNT(DISTINCT ...)` with unfiltered `LEFT JOIN` (Spring Data `Page<T>` count query that PG `analyzejoins.c` cannot prune). |
-| `OPT_UNUSED_LEFT_JOIN` | `INFO` | `LEFT JOIN` target unreferenced across `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, or downstream joins (skips `SELECT *`). |
+| `OPT_REDUNDANT_COUNT_JOIN` | `WARN` | `COUNT(DISTINCT ...)` with unfiltered `LEFT JOIN` (Spring Data `Page<T>` count query that PG `analyzejoins.c` cannot prune; exempts anti-joins `WHERE r.id IS NULL`, `LIKE`, and bridge joins). |
+| `OPT_UNUSED_LEFT_JOIN` | `INFO` | `LEFT JOIN` target unreferenced across `SELECT`, `WHERE` (including anti-joins `IS NULL`), `GROUP BY`, `HAVING` (including aggregates), `ORDER BY`, or downstream bridge joins (skips `SELECT *`). |
 | `OPT_CORRELATED_SELECT_SUBQUERY` | `WARN` | Correlated scalar subquery in `SELECT` (SQL-level N+1 `SubPlan`; PG 15–17 does not auto-decorrelate). Exempts small top-K queries (`LIMIT <= 20`). |
-| `OPT_NOT_IN_NULLABLE_SUBQUERY` | `WARN` | `NOT IN (SELECT ...)` where either side may be `NULL` (3VL empty-result trap + blocks `Hash Anti Join`). Skips when both sides are proven `NOT NULL` (or guarded with `IS NOT NULL`) with no outer join. |
+| `OPT_NOT_IN_NULLABLE_SUBQUERY` | `WARN` | `NOT IN (SELECT ...)` where either side may be `NULL` (3VL empty-result trap + blocks `Hash Anti Join`). Skips when both sides are proven `NOT NULL` (or guarded with `IS NOT NULL`) with no outer join or inner `JOIN`. |
 | `OPT_CTE_OPTIMIZATION_FENCE` | `WARN` | `WITH ... AS MATERIALIZED` or multi-ref (`>= 2`) non-recursive CTEs that block outer `WHERE` pushdown. Never flags single-ref CTEs (auto-inlined in PG 12–17). |
-| `OPT_COUNT_FOR_EXISTENCE` | `WARN` | Scalar `(SELECT COUNT(*) FROM ...) > 0` / `= 0` existence checks instead of short-circuiting `[NOT] EXISTS (SELECT 1 ...)`. |
-| `OPT_HAVING_NON_AGGREGATE` | `WARN` | Non-aggregate filter in `HAVING` on plain `GROUP BY` queries (skips no-`GROUP BY` and `ROLLUP`/`CUBE`/`GROUPING SETS`). |
+| `OPT_COUNT_FOR_EXISTENCE` | `WARN` | Scalar `(SELECT COUNT(*) FROM ...) > 0` / `0 < (SELECT COUNT(*) ...)` / `= 0` existence checks instead of short-circuiting `[NOT] EXISTS (SELECT 1 ...)` (never flags plain `HAVING COUNT(*) > 0` group filters). |
+| `OPT_HAVING_NON_AGGREGATE` | `WARN` | Non-aggregate filter in `HAVING` on actual `GROUP BY` columns (skips no-`GROUP BY`, `ROLLUP`/`CUBE`/`GROUPING SETS`, and `SELECT` aggregate aliases). |
 | `OPT_UNION_VS_UNION_ALL` | `INFO` | Deduplicating `UNION` without `ALL` forcing full `Unique`/`HashAggregate`. |
 | `OPT_TOAST_COLUMN_IN_LIST_QUERY` | `WARN` | Multi-row `SELECT` projecting wide/TOASTed columns (`text`/`jsonb`/`bytea`/arrays with `pg_stats.avg_width > 512B`). Skips PK/UNIQUE point lookups and `LIMIT <= 20`. |
-| `OPT_REDUNDANT_DISTINCT` | `INFO` | `SELECT DISTINCT` on a single base table already projecting `PK` or `NOT NULL` / PG 15+ `UNIQUE NULLS NOT DISTINCT`. Skips `DISTINCT ON`, SRFs, and nullable `UNIQUE`. |
-| `LINT_HIBERNATE_IN_MEMORY_PAGINATION` | `WARN` | Hibernate `HHH90003004` signature: unbounded `ORDER BY SELECT` with 1:N `LEFT JOIN` projecting both parent & child without SQL `LIMIT` on tables `>= 5k` rows. |
+| `OPT_REDUNDANT_DISTINCT` | `INFO` | `SELECT DISTINCT` on a single base table whose bare top-level projected columns cover `PK` or `NOT NULL` / PG 15+ `UNIQUE NULLS NOT DISTINCT`. Skips `DISTINCT ON`, SRFs, `GROUP BY`, aggregates, wrapped expressions like `(id % 2)`, and nullable `UNIQUE`. |
+| `LINT_HIBERNATE_IN_MEMORY_PAGINATION` | `WARN` | Hibernate `HHH90003004` signature: unbounded `ORDER BY SELECT` with 1:N `LEFT JOIN` projecting both parent & child without SQL `LIMIT` on tables `>= 5k` rows (exempts single-parent PK/UNIQUE lookups `WHERE parent.id = ?`). |
 
 ---
 
@@ -132,11 +132,11 @@ db-optz:
 | Rule ID | Severity | What It Detects & Key False-Positive Guardrails |
 |---|---|---|
 | `MONGO_OPT_UNINDEXED_LOOKUP` | `WARN` | `$lookup` joining on `foreignField != "_id"` (reminds to verify/create index on foreign collection; skips `_id`). |
-| `MONGO_OPT_STAGE_ORDER` | `WARN` | `$match` targeting root fields placed after `$lookup` / `$unwind` / `$group`. Never flags `$sort -> $match` or `$project -> $match` (auto-hoisted in MongoDB 5–8). |
+| `MONGO_OPT_STAGE_ORDER` | `WARN` | `$match` targeting root fields placed after `$lookup` or `$unwind`. Never flags `$sort -> $match` (auto-hoisted in MongoDB 5–8), `$group -> $match` (`HAVING`), or `$unwind -> $match` filtering the unwound path. |
 | `MONGO_OPT_PIPELINE_LOOKUP_NO_MATCH` | `WARN` | Pipeline-only `$lookup` (`let + pipeline`, no `foreignField`) missing a leading `$match` at stage 0. Never flags MongoDB 5+ concise `localField + foreignField + pipeline`. |
 | `MONGO_OPT_FACET_NO_PRIOR_MATCH` | `WARN` | `$facet` with no preceding `$match` / `$geoNear` / `$search` (sub-pipelines inside `$facet` cannot use indexes). |
 | `MONGO_OPT_MISSING_PROJECTION` | `INFO` | Multi-document `find()` omitting `.projection(...)` (`limit == null || limit > 1`). Skips single-doc `limit == 1`. |
-| `MONGO_OPT_LATE_PROJECT` | `INFO` | `$project` applied only after `$lookup`, carrying full outer documents through join buffers. |
+| `MONGO_OPT_LATE_PROJECT` | `INFO` | `$project` applied only after `$lookup` (with no earlier `$project` before `$lookup`, and not solely reshaping the joined `as` field), carrying full outer documents through join buffers. |
 
 ---
 

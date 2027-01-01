@@ -49,8 +49,8 @@ Add `db-optz-spring-boot-starter` (pure-kernel) + `db-optz-mongo` alongside your
 | `MONGO_LINT_N_PLUS_ONE` | `LINT` | Active (`threshold=10`) | Detects repeated identical literal-free BSON shape fingerprints within `MongoOperationTracker.openScope()` or a `ClientSession` transaction (auto-checked by `@AssertDbOptzClean`). |
 | `MONGO_LINT_COLLSCAN` | `LINT` | Opt-in (`explain.enabled`) | Background 5-gate backpressure `QUERY_PLANNER` explain detecting `COLLSCAN` across Classic, SBE (`queryPlan`), Sharded, and Aggregation (`$cursor`) plans. |
 | `MONGO_LINT_IN_MEMORY_SORT` | `LINT` | Opt-in (`explain.enabled`) | Background `QUERY_PLANNER` explain detecting blocking in-memory `SORT` / pipeline `$sort`. |
-| `MONGO_OPT_ESR_VIOLATION` | `LINT` | Opt-in (`explain.enabled`) | Background `QUERY_PLANNER` explain detecting a blocking in-memory `SORT` over `IXSCAN` (ESR index order violation) and suggesting an exact `createIndex(...)` ordered `Equality → Sort → Range` (placing multi-value `$in` after Sort). |
-| `MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` | `LINT` | Opt-in (`explain.enabled`) | Background `QUERY_PLANNER` explain detecting a `FETCH` over a non-multikey `IXSCAN` (without residual `FETCH.filter`) where all projected fields are already indexed and adding `_id: 0` unlocks a `PROJECTION_COVERED` index-only scan. |
+| `MONGO_OPT_ESR_VIOLATION` | `LINT` | Opt-in (`explain.enabled`) | Background `QUERY_PLANNER` explain (forwarding `let` & `collation`) detecting a blocking in-memory `SORT` over a B-tree `IXSCAN` (ESR index order violation) and suggesting an exact `createIndex(...)` ordered `Equality → Sort → Range` (placing multi-value `$in` after Sort). |
+| `MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` | `LINT` | Opt-in (`explain.enabled`) | Background `QUERY_PLANNER` explain detecting a `FETCH` over a non-multikey B-tree `IXSCAN` (without residual `FETCH.filter`, computed expressions, or dotted paths) where all projected top-level fields are already indexed and adding `_id: 0` unlocks a `PROJECTION_COVERED` index-only scan. |
 
 ## Optional Domain Pack Rules (`MongoRulePack` SPI)
 

@@ -76,28 +76,28 @@ When `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, or `EXPLAIN_INEFFICIENT_INDEX
 |---|---|---|
 | **ESR key ordering** | Eliminates both heap filtering and blocking `Sort` | Single-value `=` first → multi-value `IN`/`= ANY(?)` → `ORDER BY` (with `ASC`/`DESC` & `NULLS`) → range (`>`, `>=`, `<`, `<=`, `BETWEEN`). |
 | **Single-column `DESC` omission** | PG B-trees support free backward scans | Omits redundant `DESC` on single-column indexes; preserves mixed directions on multi-column indexes. |
-| **2,704-byte / TOAST limit** | B-trees reject oversized tuples & cannot TOAST out-of-line | Rejects `text`, `jsonb`, `json`, `bytea`, `xml`, `tsvector`, arrays, `varchar(>128)`, and `avg_width > 256` from `INCLUDE (...)`. |
+| **2,704-byte / TOAST limit** | B-trees reject oversized tuples & cannot TOAST out-of-line | Rejects `text`, `jsonb`, `json`, `bytea`, `xml`, `tsvector`, `bit`/`varbit`, arrays, unbounded/wide `varchar`/`char`/`bpchar(>128)`, and `avg_width > 256` from `INCLUDE (...)`. |
 | **HOT-update caveat** | Adding frequently updated columns to `INCLUDE` disables Heap-Only Tuples | Always appends a reminder to check write frequency before adding `INCLUDE` columns. |
-| **63-byte `NAMEDATALEN`** | PG silently truncates longer names, causing collisions | Truncates deterministically with an 8-hex SHA-256 suffix. |
+| **63-byte `NAMEDATALEN` & quoting** | PG truncates at 63 **UTF-8 bytes** and rejects unquoted reserved words | Truncates on UTF-8 byte boundaries with an 8-hex SHA-256 suffix and double-quotes PG reserved keywords (`"order"`, `"user"`, `"group"`). |
 | **Partitioned tables (`relkind = 'p'`)** | PG forbids `CREATE INDEX CONCURRENTLY` on partitioned parents | Emits `CREATE INDEX ... ON ONLY <parent>` + per-partition `CONCURRENTLY` + `ATTACH PARTITION`. |
-| **Redundancy check** | Avoids recommending duplicate indexes | Matches existing index columns, direction (`indoption`), and `NULLS FIRST/LAST`. |
+| **Redundancy check** | Avoids recommending duplicate indexes | Matches existing non-expression-leading B-tree index columns, direction (`indoption`), and `NULLS FIRST/LAST`. |
 
 ### PostgreSQL `work_mem` Disk-Spill & Covering Opportunities
 
-- **`EXPLAIN_DISK_SPILL_RISK` (`WARN`)** — Flags `Sort`, `Hash`, `Hash Join`, `HashAggregate`, `Materialize`, and `WindowAgg` nodes where `Plan Rows × Plan Width × 1.5 > work_mem` (read via `SHOW work_mem`, defaulting to `4 MB`). Guarded by `Double.isFinite(planRows)`.
-- **`OPT_COVERING_INDEX_OPPORTUNITY` (`INFO`)** — Flags single-table `Index Scan` nodes (not `Index Only Scan`) where adding 1–4 non-TOASTable projected columns to `INCLUDE (...)` unlocks an `Index Only Scan`.
+- **`EXPLAIN_DISK_SPILL_RISK` (`WARN`)** — Flags `Sort` and `Hash` nodes (excluding `Incremental Sort`, which buffers only prefix groups) where `Plan Rows × Plan Width > 80% of work_mem` (read via `SHOW work_mem` with transient-failure retry, defaulting to `4 MB`), emitting tailored sort vs. hash-join build-side advice. Guarded by `Double.isFinite(planRows)`.
+- **`OPT_COVERING_INDEX_OPPORTUNITY` (`INFO`)** — Flags single-table `Index Scan` nodes (not `Index Only Scan`, and with **no residual heap `Filter`**) projecting `<= 4` columns where adding 1–2 small non-TOASTable missing columns to `INCLUDE (...)` unlocks an `Index Only Scan`.
 
 ### MongoDB 5–8 (`MongoAsyncExplainAnalyzer` in `db-optz-mongo`)
 
-- **`MONGO_OPT_ESR_VIOLATION` (`WARN`)** — Detects blocking in-memory `SORT` over an `IXSCAN` and outputs `db.<coll>.createIndex(...)` following official MongoDB ESR rules:
+- **`MONGO_OPT_ESR_VIOLATION` (`WARN`)** — Detects blocking in-memory `SORT` over a B-tree `IXSCAN` (skipping non-B-tree `"hashed"`/`"2dsphere"`/`"text"` key patterns) and outputs `db.<coll>.createIndex(...)` following official MongoDB ESR rules:
   - Single-value `$in` (size `<= 1`) is classified as **Equality (`E`)**.
   - Multi-value `$in` (size `>= 2`) is classified as **Range (`R`)** and placed **after `Sort`** to prevent blocking `SORT` stages.
-- **`MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` (`INFO`)** — Detects `FETCH` over `IXSCAN` when all projected fields are already covered by `keyPattern` and only forgetting `_id: 0` prevents `PROJECTION_COVERED`. Automatically suppressed for:
+- **`MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` (`INFO`)** — Detects `FETCH` over `IXSCAN` when all projected top-level fields are already covered by a B-tree `keyPattern` and only forgetting `_id: 0` prevents `PROJECTION_COVERED`. Automatically suppressed for:
   - Already covered queries (`PROJECTION_COVERED`).
   - Explicit `_id: 1` or `_id: 0`.
   - Residual `FETCH.filter` predicates (adding `_id: 0` cannot eliminate `FETCH`).
-  - Multikey indexes (`IXSCAN.isMultiKey: true` — MongoDB can never cover multikey queries).
-- **Sort-aware dedupe & DoS bounds** — Appends `|s:<field>:<dir>` to explain dedupe keys so sorted queries are never dropped behind unsorted ones with the same filter; caps JSON explain traversal at `MAX_PLAN_NODES = 2,048`; gates async explain with `if (!op.parsed()) return;` to prevent Pre-Codec DoS bypasses.
+  - Multikey indexes (`IXSCAN.isMultiKey: true`), non-B-tree indexes (`hashed`/`2dsphere`/`text`), computed projection expressions (`{ status: "$other" }`), and dotted embedded paths (`addr.city`).
+- **Accurate explain context, anti-stampede dedupe & DoS bounds** — Forwards `let` variables and `Collation` documents to async `explain()`; uses atomic `putIfAbsent` dedupe with sort-aware keys (`|s:<field>:<dir>`) and rollback on rejection; shares a single pre-codec `maxBsonNodes` budget across all pipeline stages (including `Object[]` arrays); caps plan walking at `MAX_PLAN_NODES = 2,048`; gates async explain with `if (!op.parsed()) return;`.
 
 ---
 
@@ -105,8 +105,8 @@ When `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, or `EXPLAIN_INEFFICIENT_INDEX
 
 | Rule ID | Module | Trigger | Actionable Fix |
 |---|---|---|---|
-| `LINT_PLAN_CACHE_IN_LIST_THRASHING` | `db-optz-jdbc-proxy` | Same arity-normalized SQL template runs with `>= 10` distinct flat `IN (?, ...)` sizes inside a rolling 60s window (bounded to `1,024` templates / `4,096` fingerprint cache entries). | Switch to PostgreSQL `= ANY(?)` array binding or enable `hibernate.query.in_clause_parameter_padding=true`. |
-| `LINT_HIBERNATE_IN_MEMORY_PAGINATION` | `db-optz-pack-optimizer` | Unbounded `ORDER BY SELECT` with 1:N `LEFT JOIN` projecting both parent and child without SQL `LIMIT` on tables `>= 5,000` rows (Hibernate `HHH90003004`). | Paginate parent IDs first with SQL `LIMIT`/`Keyset`, then hydrate children with `WHERE parent_id = ANY(?)` or `@BatchSize`. |
+| `LINT_PLAN_CACHE_IN_LIST_THRASHING` | `db-optz-jdbc-proxy` | Same arity-normalized SQL template (respecting `'...'`, `E'...'`, `$$...$$`, `"..."`, and comments) runs with `>= 10` distinct flat `IN (?, ...)` sizes — including overflow sizes `> 128` — inside an atomic rolling 60s window (bounded to `1,024` templates / `4,096` fingerprint cache entries). | Switch to PostgreSQL `= ANY(?)` array binding or enable `hibernate.query.in_clause_parameter_padding=true`. |
+| `LINT_HIBERNATE_IN_MEMORY_PAGINATION` | `db-optz-pack-optimizer` | Unbounded `ORDER BY SELECT` with 1:N `LEFT JOIN` projecting both parent and child without SQL `LIMIT` on tables `>= 5,000` rows (Hibernate `HHH90003004`; exempts single-parent PK/UNIQUE lookups like `WHERE parent.id = ?`). | Paginate parent IDs first with SQL `LIMIT`/`Keyset`, then hydrate children with `WHERE parent_id = ANY(?)` or `@BatchSize`. |
 | `OPT_MULTI_ONE_TO_MANY_FANOUT_JOIN` | `db-optz-pack-optimizer` | `>= 2` non-unique 1:N child tables joined onto the same parent (Hibernate multi-`JOIN FETCH` $N \times M$ explosion). | Split into separate queries (`@BatchSize` / `= ANY(?)`) or pre-aggregate in `LATERAL`. |
 | `OPT_REDUNDANT_COUNT_JOIN` | `db-optz-pack-optimizer` | `COUNT(DISTINCT ...)` with unfiltered `LEFT JOIN` (Spring Data `Page<T>` count query). | Supply an explicit `@Query(countQuery = ...)` without the unused `LEFT JOIN`. |
 | `OPT_TOAST_COLUMN_IN_LIST_QUERY` | `db-optz-pack-optimizer` | Multi-row `SELECT` projecting wide/TOASTed columns (`avg_width > 512B`) on tables `>= 1,000` rows. | Use Spring Data Interface Projection / DTO or Deferred Join (Late Row Lookup). |
@@ -145,13 +145,18 @@ Use custom flags on `RewriteOptions` (backward-compatible 2-arg, 4-arg, and full
 | `EXTRACT(YEAR FROM timestamptz_col) = 2026` | Refused: session `TimeZone` & DST invalidate fixed boundaries. |
 | `DATE_TRUNC('day', date_col)` / `DATE_PART('year', date_col)` | Refused: PG lacks `(text, date)` overloads and promotes `date` to `timestamptz`. |
 | `SELECT DISTINCT nullable_unique_col` | Refused unless PG 15+ `UNIQUE NULLS NOT DISTINCT` or `NOT NULL`. |
-| `GROUP BY ROLLUP(...) HAVING ...` | Refused: `HAVING` filters synthesized subtotal/grand-total rows. |
-| `COALESCE(int_col, 9999999999)` / `COALESCE(col, ?)` | Refused: avoids narrowing return type or breaking JDBC `?` binding. |
-| `SELECT DISTINCT user_id FROM orders WHERE status='NEW' UNION ...` | Refused: disjoint source rows can still project overlapping `user_id` values. |
-| MongoDB `$sort → $match` / `$project → $match` | MongoDB 5–8 automatically hoists `$match` ahead of `$sort`/`$project`. |
+| `GROUP BY ROLLUP(...) HAVING ...` / `HAVING 100 / x > 1` / `HAVING x::int > 5` | Refused: `HAVING` filters synthesized subtotal rows, and pushing casts/division/modulo ahead of `WHERE` can raise runtime errors. |
+| `COALESCE(real_col, 0.5)` / `COALESCE(int_col, 9999999999)` / `COALESCE(col, ?)` | Refused: avoids narrowing return type (`float8`/`bigint`), breaking `GROUP BY`/`DISTINCT`, or breaking JDBC `?` binding. |
+| `LEFT JOIN r ... WHERE r.status <> ALL (SELECT ...)` | Refused: `NULL <> ALL (empty)` evaluates to `TRUE` under SQL 3VL (vacuous universal quantification). |
+| `UNION` on `uuid`/`numeric` string literals or swapped PK column positions | Refused: distinct string literals can parse to identical PG values (`'10'` == `'10.0'`), and swapped projections can collide across branches. |
+| `LEFT JOIN r ... WHERE r.id IS NULL` / `ORDER BY r.col` / `HAVING COUNT(r.id) > 0` | Exempt from `OPT_UNUSED_LEFT_JOIN` and `OPT_REDUNDANT_COUNT_JOIN`: right table is genuinely used as an anti-join, sort, or aggregate filter. |
+| `(a.x = 1 OR a.x = 2) AND (b.y = 3 OR b.y = 4)` | Exempt from `OPT_CROSS_TABLE_OR_JOIN`: each `OR` expression targets a single table. |
+| `SELECT DISTINCT (id % 2)` / `SELECT DISTINCT COUNT(id) ... GROUP BY` | Exempt from `OPT_REDUNDANT_DISTINCT`: non-injective expressions on a PK can produce duplicates. |
+| MongoDB `$sort → $match` / `$group → $match` / `$unwind → $match` (on unwound field) | MongoDB 5–8 hoists `$sort → $match`; post-`$group` (`HAVING`) and unwound-field `$match` cannot be moved earlier without changing results. |
+| MongoDB `$project → $lookup → $project` | Exempt from `MONGO_OPT_LATE_PROJECT`: early `$project` already pruned outer documents before `$lookup`. |
 | MongoDB `$lookup` with `localField + foreignField + pipeline` | MongoDB 5+ automatically pushes down equality joins into the sub-pipeline. |
 | MongoDB `$lookup` with `foreignField: "_id"` | `_id` is always uniquely indexed in every MongoDB collection. |
-| MongoDB `IXSCAN.isMultiKey: true` missing `_id: 0` | Multikey indexes can never produce a covered query in MongoDB. |
+| MongoDB `IXSCAN.isMultiKey: true`, `"hashed"` key, computed or dotted projection | Cannot be guaranteed covered by adding `_id: 0` alone. |
 
 ---
 
