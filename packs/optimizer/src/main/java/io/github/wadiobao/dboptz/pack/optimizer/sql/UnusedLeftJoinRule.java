@@ -12,7 +12,6 @@ import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.StatementInfo;
-import java.util.Locale;
 
 /**
  * Advises when a {@code LEFT JOIN} target is never referenced in {@code SELECT}, {@code WHERE},
@@ -86,13 +85,24 @@ public final class UnusedLeftJoinRule implements SqlRule {
                 return true;
             }
         }
+        for (ColumnRef ref : scope.havingColumns()) {
+            if (SqlOptimizerSupport.matchesInstance(ref, key, base, scope.tableInstances())) {
+                return true;
+            }
+        }
         for (ColumnRef ref : scope.havingNonAggregateColumns()) {
             if (SqlOptimizerSupport.matchesInstance(ref, key, base, scope.tableInstances())) {
                 return true;
             }
         }
         for (OrderByItem item : scope.orderByItems()) {
-            if (item.table() != null && item.table().toLowerCase(Locale.ROOT).equals(key)) {
+            if (SqlOptimizerSupport.matchesInstance(item.table(), key, base, scope.tableInstances())) {
+                return true;
+            }
+        }
+        // Covers all WHERE filters (anti-joins `WHERE r.id IS NULL`, LIKE, NOT BETWEEN, OR, functions).
+        for (ColumnRef ref : scope.whereFilterColumns()) {
+            if (SqlOptimizerSupport.matchesInstance(ref, key, base, scope.tableInstances())) {
                 return true;
             }
         }

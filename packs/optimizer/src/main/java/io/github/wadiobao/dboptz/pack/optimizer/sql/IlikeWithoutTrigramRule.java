@@ -104,16 +104,17 @@ public final class IlikeWithoutTrigramRule implements SqlRule {
     }
 
     private static boolean hasCaseInsensitiveIndex(TableMetadata table, String col) {
-        if (table.hasExpressionIndex("lower(" + col + ")")) {
-            return true;
-        }
+        // NOTE: PostgreSQL CANNOT use an expression index `(lower(col))` to satisfy `col ILIKE ...`
+        // unless the query itself is rewritten to `lower(col) LIKE ...`; only pg_trgm on `col`
+        // or a `citext` B-tree leading index satisfies `col ILIKE` / `col ~*` directly.
         ColumnMetadata cm = table.columns().get(col);
         boolean isCitext = cm != null && "citext".equalsIgnoreCase(cm.dataType().trim());
         for (IndexMetadata idx : table.indexes()) {
             if (!idx.columns().contains(col)) {
                 continue;
             }
-            if (idx.hasOperatorClass("gin_trgm_ops") || idx.hasOperatorClass("gist_trgm_ops")) {
+            if (idx.hasOperatorClassForColumn(col, "gin_trgm_ops")
+                    || idx.hasOperatorClassForColumn(col, "gist_trgm_ops")) {
                 return true;
             }
             if (isCitext && idx.isBtreeLeadingColumn(col)) {

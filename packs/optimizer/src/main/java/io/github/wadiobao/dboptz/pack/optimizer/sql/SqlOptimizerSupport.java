@@ -170,19 +170,23 @@ final class SqlOptimizerSupport {
 
     /**
      * Checks whether any B-tree index on {@code table} already serves {@code sortItems} (in exact
-     * forward or exact inverse direction) when all {@code sortItems} use default null ordering.
+     * forward or exact inverse direction) when all {@code sortItems} use PostgreSQL's default null
+     * ordering ({@code ASC NULLS LAST} or {@code DESC NULLS FIRST}).
      */
     static boolean hasMatchingBtreeForSort(TableMetadata table, List<OrderByItem> sortItems, Set<String> fixedEqCols) {
         if (table == null || sortItems.isEmpty()) {
             return false;
         }
         for (OrderByItem item : sortItems) {
-            if (item.nullsOrder() != OrderByItem.NullsOrder.DEFAULT) {
+            if (!isDefaultPostgresNullsOrder(item)) {
                 return false;
             }
         }
         for (IndexMetadata idx : table.indexes()) {
-            if (!"btree".equals(idx.accessMethod()) || idx.partial() || idx.columns().size() < sortItems.size()) {
+            if (!"btree".equals(idx.accessMethod())
+                    || idx.partial()
+                    || idx.leadingKeyIsExpression()
+                    || idx.columns().size() < sortItems.size()) {
                 continue;
             }
             // Skip any leading equality-fixed prefix columns in the index.
@@ -255,9 +259,19 @@ final class SqlOptimizerSupport {
         return resolved != null && matchesTableName(resolved, targetBaseTable);
     }
 
+    private static boolean isDefaultPostgresNullsOrder(OrderByItem item) {
+        OrderByItem.NullsOrder nulls = item.nullsOrder();
+        if (nulls == OrderByItem.NullsOrder.DEFAULT) {
+            return true;
+        }
+        return item.descending()
+                ? nulls == OrderByItem.NullsOrder.FIRST
+                : nulls == OrderByItem.NullsOrder.LAST;
+    }
+
     /**
      * Zero-allocation fast-path control-character sanitizer preventing log forging from quoted SQL
-     * identifiers containing CR/LF or control bytes.
+     * identifiers containing CR/LF, Unicode line/paragraph separators, or ISO control bytes.
      */
     static String sanitize(String raw) {
         if (raw == null || raw.isEmpty()) {
@@ -265,12 +279,12 @@ final class SqlOptimizerSupport {
         }
         for (int i = 0; i < raw.length(); i++) {
             char c = raw.charAt(i);
-            if (c < 0x20 || c == 0x7F) {
+            if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
                 StringBuilder sb = new StringBuilder(raw.length());
                 sb.append(raw, 0, i);
                 for (int j = i; j < raw.length(); j++) {
                     char ch = raw.charAt(j);
-                    sb.append(ch >= 0x20 && ch != 0x7F ? ch : ' ');
+                    sb.append((Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029') ? ' ' : ch);
                 }
                 return sb.toString();
             }

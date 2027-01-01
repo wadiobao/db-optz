@@ -409,5 +409,51 @@ class OptimizerSqlRulesTest {
                 assertThat(f.suggestion()).doesNotContain("\n").doesNotContain("\r");
             }
         });
+
+        // 6. H3: Anti-join (WHERE i.id IS NULL), aliased ORDER BY, and aggregate HAVING COUNT(i.id) > 0
+        //    must NOT falsely trigger OPT_UNUSED_LEFT_JOIN or OPT_REDUNDANT_COUNT_JOIN
+        Outcome antiJoin = eng.evaluate(
+                "SELECT o.id FROM orders o LEFT JOIN order_items i ON i.order_id = o.id WHERE i.id IS NULL");
+        assertThat(antiJoin.findings()).extracting(Finding::ruleId).doesNotContain(UnusedLeftJoinRule.RULE_ID);
+
+        Outcome antiJoinCount = eng.evaluate(
+                "SELECT COUNT(DISTINCT o.id) FROM orders o LEFT JOIN order_items i ON i.order_id = o.id WHERE i.id IS NULL");
+        assertThat(antiJoinCount.findings()).extracting(Finding::ruleId).doesNotContain(RedundantCountJoinRule.RULE_ID);
+
+        Outcome aliasedOrderBy = eng.evaluate(
+                "SELECT o.id FROM orders o LEFT JOIN order_items i ON i.order_id = o.id ORDER BY i.sku LIMIT 10");
+        assertThat(aliasedOrderBy.findings()).extracting(Finding::ruleId).doesNotContain(UnusedLeftJoinRule.RULE_ID);
+
+        Outcome havingAgg = eng.evaluate(
+                "SELECT o.id FROM orders o LEFT JOIN order_items i ON i.order_id = o.id GROUP BY o.id HAVING COUNT(i.id) > 0");
+        assertThat(havingAgg.findings()).extracting(Finding::ruleId).doesNotContain(UnusedLeftJoinRule.RULE_ID);
+
+        // 7. H4: Separate single-table ORs joined by AND must NOT trigger OPT_CROSS_TABLE_OR_JOIN
+        Outcome separateOrs = eng.evaluate(
+                "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id "
+                        + "WHERE (o.status = 'A' OR o.status = 'B') AND (c.id = 1 OR c.id = 2)");
+        assertThat(separateOrs.findings()).extracting(Finding::ruleId).doesNotContain(CrossTableOrJoinRule.RULE_ID);
+
+        // 8. H5: Non-injective expression on PK (id % 2) or GROUP BY aggregate must NOT trigger OPT_REDUNDANT_DISTINCT
+        Outcome nonInjectiveDistinct = eng.evaluate("SELECT DISTINCT (id % 2) FROM orders");
+        assertThat(nonInjectiveDistinct.findings()).extracting(Finding::ruleId)
+                .doesNotContain(RedundantDistinctRule.RULE_ID);
+
+        Outcome groupedDistinct = eng.evaluate("SELECT DISTINCT COUNT(id) FROM orders GROUP BY status");
+        assertThat(groupedDistinct.findings()).extracting(Finding::ruleId)
+                .doesNotContain(RedundantDistinctRule.RULE_ID);
+
+        // 9. H6: Single-parent PK detail lookup (WHERE o.id = ?) must NOT trigger LINT_HIBERNATE_IN_MEMORY_PAGINATION
+        Outcome singleParentFetch = eng.evaluate(
+                "SELECT o.id, o.status, i.id, i.sku FROM orders o "
+                        + "LEFT JOIN order_items i ON i.order_id = o.id WHERE o.id = ? ORDER BY i.sku");
+        assertThat(singleParentFetch.findings()).extracting(Finding::ruleId)
+                .doesNotContain(HibernateInMemoryPaginationRule.RULE_ID);
+
+        // 10. M9: Explicit PG default NULLS ordering (ASC NULLS LAST, DESC NULLS FIRST) matches B-tree index
+        Outcome explicitDefaultNulls = eng.evaluate(
+                "SELECT id FROM orders ORDER BY tenant_id ASC NULLS LAST, created_at DESC NULLS FIRST");
+        assertThat(explicitDefaultNulls.findings()).extracting(Finding::ruleId)
+                .doesNotContain(MixedDirectionOrderByRule.RULE_ID);
     }
 }

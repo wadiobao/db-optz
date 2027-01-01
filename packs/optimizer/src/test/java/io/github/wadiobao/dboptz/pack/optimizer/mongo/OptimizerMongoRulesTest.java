@@ -174,4 +174,55 @@ class OptimizerMongoRulesTest {
         assertThat(eval(lateProject)).extracting(Finding::ruleId)
                 .contains(MongoLateProjectRule.RULE_ID);
     }
+
+    @Test
+    void dualAuditRegressionsPreventGroupUnwindEarlyProjectFalsePositivesAndSharedBsonBudgetBypass() {
+        BsonAnalyzer analyzer = new BsonAnalyzer(MongoConfig.defaults());
+
+        // H11: Early $project before $lookup suppresses MONGO_OPT_LATE_PROJECT
+        MongoOperationInfo earlyProject = analyzer.analyzeAggregateOp("app", "orders", List.of(
+                new Document("$project", new Document("customerId", 1).append("status", 1)),
+                new Document("$lookup", new Document("from", "customers")
+                        .append("localField", "customerId")
+                        .append("foreignField", "_id")
+                        .append("as", "customer")),
+                new Document("$project", new Document("status", 1).append("customer", 1))),
+                false, REGISTRY);
+        assertThat(eval(earlyProject)).extracting(Finding::ruleId)
+                .doesNotContain(MongoLateProjectRule.RULE_ID);
+
+        // H12: $group -> $match (HAVING) and $unwind -> $match on unwound field must NOT fire MONGO_OPT_STAGE_ORDER
+        MongoOperationInfo groupHaving = analyzer.analyzeAggregateOp("app", "orders", List.of(
+                new Document("$group", new Document("_id", "$status").append("total", new Document("$sum", "$amount"))),
+                new Document("$match", new Document("total", new Document("$gt", 100)))),
+                false, REGISTRY);
+        assertThat(eval(groupHaving)).extracting(Finding::ruleId)
+                .doesNotContain(MongoStageOrderRule.RULE_ID);
+
+        MongoOperationInfo unwindMatch = analyzer.analyzeAggregateOp("app", "orders", List.of(
+                new Document("$unwind", "$items"),
+                new Document("$match", new Document("items.sku", "SKU-1"))),
+                false, REGISTRY);
+        assertThat(eval(unwindMatch)).extracting(Finding::ruleId)
+                .doesNotContain(MongoStageOrderRule.RULE_ID);
+
+        // H13: Shared BSON node budget across pipeline stages + Object[] traversal prevents DoS bypass
+        MongoConfig tight = new MongoConfig(8, 10, false, 1_000, 10, null, null, null);
+        BsonAnalyzer tightAnalyzer = new BsonAnalyzer(tight);
+        List<Document> manyStages = List.of(
+                new Document("$match", new Document("a", 1).append("b", 2)),
+                new Document("$match", new Document("c", 3).append("d", 4)),
+                new Document("$match", new Document("e", 5).append("f", 6)),
+                new Document("$match", new Document("g", 7).append("h", 8)));
+        MongoOperationInfo overBudget = tightAnalyzer.analyzeAggregateOp("app", "orders", manyStages, false, REGISTRY);
+        assertThat(overBudget.parsed()).isFalse();
+
+        Object[] deepArr = new Object[] { "leaf" };
+        for (int i = 0; i < 12; i++) {
+            deepArr = new Object[] { deepArr };
+        }
+        MongoOperationInfo deepObjArray = tightAnalyzer.analyzeFilterOp(
+                MongoOperationKind.FIND, "app", "orders", new Document("x", deepArr), null, null, null, false, REGISTRY);
+        assertThat(deepObjArray.parsed()).isFalse();
+    }
 }

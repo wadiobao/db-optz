@@ -48,11 +48,12 @@ public final class MongoUnindexedLookupRule implements MongoRule {
                     && !"_id".equals(ref.foreignField())) {
                 String from = sanitize(ref.fromCollection() != null ? ref.fromCollection() : "<collection>");
                 String foreign = sanitize(ref.foreignField());
+                String escapedForeign = foreign.replace("\\", "\\\\").replace("\"", "\\\"");
                 return RuleResult.report(
                         Severity.WARN,
                         "$lookup joins foreign collection '" + from + "' on non-_id field '" + foreign
                                 + "' — verify an index exists on the foreign collection to avoid repeated COLLSCANs",
-                        "Ensure index exists: db." + from + ".createIndex({ \"" + foreign + "\": 1 })");
+                        "Ensure index exists: db." + from + ".createIndex({ \"" + escapedForeign + "\": 1 })");
             }
         }
         return RuleResult.pass();
@@ -64,12 +65,12 @@ public final class MongoUnindexedLookupRule implements MongoRule {
         }
         for (int i = 0; i < raw.length(); i++) {
             char c = raw.charAt(i);
-            if (c < 0x20 || c == 0x7F) {
+            if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
                 StringBuilder sb = new StringBuilder(raw.length());
                 sb.append(raw, 0, i);
                 for (int j = i; j < raw.length(); j++) {
                     char ch = raw.charAt(j);
-                    sb.append(ch >= 0x20 && ch != 0x7F ? ch : ' ');
+                    sb.append((Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029') ? ' ' : ch);
                 }
                 return sb.toString();
             }

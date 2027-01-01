@@ -5,6 +5,7 @@ import io.github.wadiobao.dboptz.kernel.api.RuleResult;
 import io.github.wadiobao.dboptz.kernel.api.Severity;
 import io.github.wadiobao.dboptz.sql.api.ColumnRef;
 import io.github.wadiobao.dboptz.sql.api.FunctionOnColumnRef;
+import io.github.wadiobao.dboptz.sql.api.JoinKeyPair;
 import io.github.wadiobao.dboptz.sql.api.LeftJoinInfo;
 import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
@@ -69,6 +70,23 @@ public final class RedundantCountJoinRule implements SqlRule {
         String base = lj.rightTable();
         for (ColumnRef ref : scope.conjunctiveFilterColumns()) {
             if (SqlOptimizerSupport.matchesInstance(ref, key, base, scope.tableInstances())) {
+                return true;
+            }
+        }
+        // Covers all WHERE filters (anti-joins `WHERE r.id IS NULL`, LIKE, NOT BETWEEN, OR, functions)
+        // without accidentally matching the LEFT JOIN's own ON join-key columns.
+        for (ColumnRef ref : scope.whereFilterColumns()) {
+            if (SqlOptimizerSupport.matchesInstance(ref, key, base, scope.tableInstances())) {
+                return true;
+            }
+        }
+        // Check if used as a bridge table to another join in the same scope.
+        for (JoinKeyPair pair : scope.joinKeyPairs()) {
+            if (lj.onKeyPairs().contains(pair)) {
+                continue;
+            }
+            if (SqlOptimizerSupport.matchesInstance(pair.left(), key, base, scope.tableInstances())
+                    || SqlOptimizerSupport.matchesInstance(pair.right(), key, base, scope.tableInstances())) {
                 return true;
             }
         }

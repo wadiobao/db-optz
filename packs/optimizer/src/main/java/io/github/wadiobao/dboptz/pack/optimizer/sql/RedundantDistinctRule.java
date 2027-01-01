@@ -57,6 +57,8 @@ public final class RedundantDistinctRule implements SqlRule {
                         || scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_DISTINCT_ON)
                         || scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_SRF_IN_SELECT)
                         || scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_NON_TABLE_FROM)
+                        || scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_GROUP_BY)
+                        || scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_AGGREGATE_IN_SELECT)
                         || !scope.hasScopeFlag(QueryScopeInfo.SCOPE_SINGLE_BASE_TABLE)
                         || scope.tables().size() != 1) {
                     continue;
@@ -71,7 +73,9 @@ public final class RedundantDistinctRule implements SqlRule {
                 if (scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_SELECT_STAR)) {
                     projected.addAll(tm.columnOrder());
                 } else {
-                    for (ColumnRef ref : scope.projectedColumns()) {
+                    // Use bare top-level columns only so non-injective expressions like `(id % 2)`
+                    // or `CASE WHEN id > 10 ...` never masquerade as projecting the unique key.
+                    for (ColumnRef ref : scope.bareProjectedColumns()) {
                         projected.add(ref.column().toLowerCase(Locale.ROOT));
                     }
                 }

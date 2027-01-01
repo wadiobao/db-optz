@@ -62,7 +62,7 @@ public final class CrossTableOrJoinRule implements SqlRule {
     public RuleResult detect(RuleContext context) {
         SchemaMetadata schema = context.schemaMetadata();
         for (StatementInfo stmt : context.info().statements()) {
-            // 1. OR inside JOIN ON across tables always degrades join planning (nested-loop / full scan).
+            // 1. OR inside JOIN ON or a single WHERE OR spanning >= 2 tables blocks indexed join paths.
             for (QueryScopeInfo scope : stmt.scopes()) {
                 if (scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_OR_CROSS_TABLE_JOIN_ON)) {
                     return RuleResult.report(
@@ -71,6 +71,19 @@ public final class CrossTableOrJoinRule implements SqlRule {
                             "Split the disjunctive JOIN into UNION ALL branches (guarding branch 2 with "
                                     + "AND NOT COALESCE(<branch1_cond>, FALSE) to preserve 3VL deduplication)");
                 }
+                if (scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_OR_CROSS_TABLE_WHERE)) {
+                    Set<String> safeTables = new LinkedHashSet<>();
+                    for (String t : scope.tables()) {
+                        safeTables.add(SqlOptimizerSupport.sanitize(
+                                SqlOptimizerSupport.stripSchema(t).toLowerCase(Locale.ROOT)));
+                    }
+                    return RuleResult.report(
+                            Severity.WARN,
+                            "OR predicate spans multiple tables (" + String.join(", ", safeTables)
+                                    + "), preventing PostgreSQL from pushing index scans into each table",
+                            "Rewrite as UNION ALL of indexed branches (add AND NOT COALESCE(<branch1_cond>, FALSE) "
+                                    + "on the second branch to avoid duplicates under SQL 3VL)");
+                }
             }
 
             if (stmt.orPredicateColumns().isEmpty()) {
@@ -78,8 +91,9 @@ public final class CrossTableOrJoinRule implements SqlRule {
             }
             QueryScopeInfo outerScope = stmt.scopes().isEmpty() ? null : stmt.scopes().get(stmt.scopes().size() - 1);
 
-            // 2. Check whether OR predicate columns span >= 2 distinct base tables IN THE SAME MULTI-TABLE SCOPE.
-            // Prevents false positives on UNION ALL / multi-CTE queries where separate single-table scopes each have a local OR.
+            // 2. Single-table OR: only flag on single-scope queries when at least one branch column
+            // lacks a B-tree leading index on a non-trivial table (when ALL branches are indexed,
+            // PostgreSQL uses BitmapOr cleanly; skipping multi-scope avoids cross-branch misattribution).
             Set<String> orTables = new LinkedHashSet<>();
             for (ColumnRef ref : stmt.orPredicateColumns()) {
                 String t = SqlOptimizerSupport.resolveBaseTable(ref.table(), outerScope, stmt);
@@ -87,22 +101,6 @@ public final class CrossTableOrJoinRule implements SqlRule {
                     orTables.add(SqlOptimizerSupport.stripSchema(t).toLowerCase(Locale.ROOT));
                 }
             }
-            if (orTables.size() >= 2 && hasMultiTableScopeCovering(stmt, orTables)) {
-                Set<String> safeTables = new LinkedHashSet<>();
-                for (String t : orTables) {
-                    safeTables.add(SqlOptimizerSupport.sanitize(t));
-                }
-                return RuleResult.report(
-                        Severity.WARN,
-                        "OR predicate spans multiple tables (" + String.join(", ", safeTables)
-                                + "), preventing PostgreSQL from pushing index scans into each table",
-                        "Rewrite as UNION ALL of indexed branches (add AND NOT COALESCE(<branch1_cond>, FALSE) "
-                                + "on the second branch to avoid duplicates under SQL 3VL)");
-            }
-
-            // 3. Single-table OR: only flag on single-scope queries when at least one branch column
-            // lacks a B-tree leading index on a non-trivial table (when ALL branches are indexed,
-            // PostgreSQL uses BitmapOr cleanly; skipping multi-scope avoids cross-branch misattribution).
             if (orTables.size() == 1 && stmt.scopes().size() == 1 && schema != SchemaMetadata.EMPTY) {
                 String singleTable = orTables.iterator().next();
                 Optional<TableMetadata> tmOpt = schema.findTable(singleTable);
@@ -130,22 +128,5 @@ public final class CrossTableOrJoinRule implements SqlRule {
             }
         }
         return RuleResult.pass();
-    }
-
-    private static boolean hasMultiTableScopeCovering(StatementInfo stmt, Set<String> orTables) {
-        for (QueryScopeInfo scope : stmt.scopes()) {
-            if (scope.tables().size() < 2) {
-                continue;
-            }
-            int matched = 0;
-            for (String tbl : scope.tables()) {
-                if (orTables.contains(SqlOptimizerSupport.stripSchema(tbl).toLowerCase(Locale.ROOT))) {
-                    if (++matched >= 2) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
     }
 }

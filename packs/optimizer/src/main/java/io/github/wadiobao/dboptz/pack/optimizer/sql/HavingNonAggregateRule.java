@@ -8,7 +8,9 @@ import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.sql.api.SqlRule;
 import io.github.wadiobao.dboptz.sql.api.StatementInfo;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.StringJoiner;
 
 /**
@@ -52,9 +54,23 @@ public final class HavingNonAggregateRule implements SqlRule {
                         || scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_GROUPING_SETS)) {
                     continue;
                 }
+                Set<String> groupByColNames = new HashSet<>(scope.groupByColumns().size() * 2);
+                for (ColumnRef gbRef : scope.groupByColumns()) {
+                    groupByColNames.add(gbRef.column().toLowerCase(Locale.ROOT));
+                }
                 StringJoiner cols = new StringJoiner(", ");
+                boolean matchedGroupByCol = false;
                 for (ColumnRef ref : scope.havingNonAggregateColumns()) {
-                    cols.add(SqlOptimizerSupport.sanitize(ref.column().toLowerCase(Locale.ROOT)));
+                    String colName = ref.column().toLowerCase(Locale.ROOT);
+                    // Only flag HAVING columns that match an actual GROUP BY column (prevents
+                    // false positives on SELECT aggregate aliases like `HAVING cnt > 5` on MySQL).
+                    if (groupByColNames.contains(colName)) {
+                        cols.add(SqlOptimizerSupport.sanitize(colName));
+                        matchedGroupByCol = true;
+                    }
+                }
+                if (!matchedGroupByCol) {
+                    continue;
                 }
                 return RuleResult.report(
                         Severity.WARN,

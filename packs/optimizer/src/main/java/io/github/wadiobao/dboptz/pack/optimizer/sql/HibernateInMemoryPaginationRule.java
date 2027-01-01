@@ -14,9 +14,11 @@ import io.github.wadiobao.dboptz.sql.api.StatementKind;
 import io.github.wadiobao.dboptz.sql.api.metadata.SchemaMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Detects the classic Hibernate/JPA {@code HHH90003004} in-memory pagination anti-pattern:
@@ -118,6 +120,10 @@ public final class HibernateInMemoryPaginationRule implements SqlRule {
                         if (!SqlOptimizerSupport.isNonUniqueForeignKeyToParent(childTm, childCol, parentTm, parentCol)) {
                             continue;
                         }
+                        // Exempt single-parent detail fetches (e.g. WHERE parent.id = ? with LEFT JOIN FETCH + @OrderBy).
+                        if (isPinnedToSingleParentRow(scope, parentInst, parentTm)) {
+                            continue;
+                        }
                         boolean projectsBoth = scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_SELECT_STAR)
                                 || (projectsInstance(scope, parentInst, parentTm.tableName())
                                         && projectsInstance(scope, lj.rightInstanceKey(), childTm.tableName()));
@@ -137,6 +143,23 @@ public final class HibernateInMemoryPaginationRule implements SqlRule {
             }
         }
         return RuleResult.pass();
+    }
+
+    private static boolean isPinnedToSingleParentRow(
+            QueryScopeInfo scope, String parentInst, TableMetadata parentTm) {
+        if (scope.conjunctiveEqualityColumns().isEmpty()) {
+            return false;
+        }
+        Set<String> singleValCols = new HashSet<>();
+        for (ColumnRef ref : scope.conjunctiveEqualityColumns()) {
+            if (scope.multiValueEqualityColumns().contains(ref)) {
+                continue;
+            }
+            if (SqlOptimizerSupport.matchesInstance(ref, parentInst, parentTm.tableName(), scope.tableInstances())) {
+                singleValCols.add(ref.column().toLowerCase(Locale.ROOT));
+            }
+        }
+        return !singleValCols.isEmpty() && parentTm.hasUniqueOrPrimaryKeyCoveredBy(singleValCols);
     }
 
     private static boolean projectsInstance(QueryScopeInfo scope, String instanceKey, String baseTable) {
