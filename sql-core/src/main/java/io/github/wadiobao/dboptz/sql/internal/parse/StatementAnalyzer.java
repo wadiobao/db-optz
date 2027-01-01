@@ -469,8 +469,11 @@ final class StatementAnalyzer {
             List<RawJoinKeyPair> rawJoinKeyPairs;
             List<RawLeftJoinInfo> rawLeftJoins;
             List<RawColumn> rawHavingNonAggregateColumns;
+            List<RawColumn> rawHavingColumns;
+            List<RawColumn> rawWhereFilterColumns;
             List<RawColumn> rawGroupByColumns;
             List<RawColumn> rawProjectedColumns;
+            List<RawColumn> rawBareProjectedColumns;
             List<RawOrderByItem> rawOrderByItems;
             List<RawNotInSubquery> rawNotInSubqueries;
             List<RawColumn> rawNegativeFilterColumns;
@@ -847,6 +850,14 @@ final class StatementAnalyzer {
                             collectProjectedBareNames(expr, scope);
                             collectValueReturningColumns(expr, scope);
                             collectSelectListSignals(expr, scope);
+                            Expression unwrappedItem = unwrapSingleParens(expr);
+                            if (unwrappedItem instanceof Column bareCol && isRegularColumn(bareCol)) {
+                                if (scope.rawBareProjectedColumns == null) {
+                                    scope.rawBareProjectedColumns = new ArrayList<>(8);
+                                }
+                                scope.rawBareProjectedColumns.add(
+                                        new RawColumn(qualifierOf(bareCol), normalize(bareCol.getColumnName())));
+                            }
                             if (containsScalarSelectSubquery(expr)) {
                                 if (outerAliasesForSubquery == null) {
                                     outerAliasesForSubquery = collectDirectAliases(plainSelect);
@@ -857,8 +868,11 @@ final class StatementAnalyzer {
                                 }
                             }
                         }
-                        if (selectDepth == 1 && containsAggregate(expr)) {
-                            hasAggregateOrGroupBy = true;
+                        if (containsAggregate(expr)) {
+                            scope.scopeFlags |= QueryScopeInfo.SCOPE_HAS_AGGREGATE_IN_SELECT;
+                            if (selectDepth == 1) {
+                                hasAggregateOrGroupBy = true;
+                            }
                         }
                     }
                 }
@@ -877,6 +891,7 @@ final class StatementAnalyzer {
                 if (plainSelect.getWhere() != null) {
                     collectPredicateFunctions(plainSelect.getWhere(), true);
                     collectValueReturningColumns(plainSelect.getWhere(), scope);
+                    collectWhereColumnRefs(plainSelect.getWhere(), scope);
                 }
                 if (plainSelect.getHaving() != null) {
                     collectValueReturningColumns(plainSelect.getHaving(), scope);
@@ -886,6 +901,7 @@ final class StatementAnalyzer {
                     collectValueReturningColumns(plainSelect.getQualify(), scope);
                 }
                 if (plainSelect.getGroupBy() != null) {
+                    scope.scopeFlags |= QueryScopeInfo.SCOPE_HAS_GROUP_BY;
                     GroupByElement gb = plainSelect.getGroupBy();
                     if (gb.getGroupByExpressionList() != null) {
                         for (Expression gbExpr : gb.getGroupByExpressionList()) {
@@ -1810,8 +1826,12 @@ final class StatementAnalyzer {
                 return;
             }
             if (expr instanceof OrExpression or) {
-                collectOrBranchColumns(or.getLeftExpression(), scopes.peek());
-                collectOrBranchColumns(or.getRightExpression(), scopes.peek());
+                Scope curScope = scopes.peek();
+                if (hasCrossTableOrPredicate(or)) {
+                    curScope.scopeFlags |= QueryScopeInfo.SCOPE_HAS_OR_CROSS_TABLE_WHERE;
+                }
+                collectOrBranchColumns(or.getLeftExpression(), curScope);
+                collectOrBranchColumns(or.getRightExpression(), curScope);
                 collectPredicateFunctions(or.getLeftExpression(), false);
                 collectPredicateFunctions(or.getRightExpression(), false);
                 return;
@@ -2557,10 +2577,16 @@ final class StatementAnalyzer {
                 }
                 Set<ColumnRef> havingNonAgg = resolveLocalColumnSet(
                         closed, closed.rawHavingNonAggregateColumns, singleInstanceKey);
+                Set<ColumnRef> havingAll = resolveLocalColumnSet(
+                        closed, closed.rawHavingColumns, singleInstanceKey);
+                Set<ColumnRef> whereAll = resolveLocalColumnSet(
+                        closed, closed.rawWhereFilterColumns, singleInstanceKey);
                 Set<ColumnRef> groupByCols = resolveLocalColumnSet(
                         closed, closed.rawGroupByColumns, singleInstanceKey);
                 Set<ColumnRef> projectedCols = resolveLocalColumnSet(
                         closed, closed.rawProjectedColumns, singleInstanceKey);
+                Set<ColumnRef> bareProjectedCols = resolveLocalColumnSet(
+                        closed, closed.rawBareProjectedColumns, singleInstanceKey);
                 List<OrderByItem> orderItems = List.of();
                 if (closed.rawOrderByItems != null && !closed.rawOrderByItems.isEmpty()) {
                     List<OrderByItem> resolvedItems = new ArrayList<>(closed.rawOrderByItems.size());
@@ -2611,7 +2637,10 @@ final class StatementAnalyzer {
                         groupByCols,
                         projectedCols,
                         orderItems,
-                        flags));
+                        flags,
+                        bareProjectedCols,
+                        havingAll,
+                        whereAll));
             }
         }
 
@@ -2786,7 +2815,10 @@ final class StatementAnalyzer {
             boolean hasNotNull = false;
             Select unwrappedSel = subSelect instanceof ParenthesedSelect ps ? ps.getSelect() : subSelect;
             if (unwrappedSel instanceof PlainSelect inner) {
-                if (inner.getFromItem() instanceof Table t && t.getFullyQualifiedName() != null) {
+                // Only record subquery base table when there are no JOINs so nullability lookup
+                // never misattributes a joined table's column to the FROM table.
+                if ((inner.getJoins() == null || inner.getJoins().isEmpty())
+                        && inner.getFromItem() instanceof Table t && t.getFullyQualifiedName() != null) {
                     subTable = normalize(t.getFullyQualifiedName());
                 }
                 if (inner.getSelectItems() != null && inner.getSelectItems().size() == 1) {
@@ -2821,16 +2853,21 @@ final class StatementAnalyzer {
         }
 
         private static boolean isCountExistenceComparison(ComparisonOperator cmp) {
-            Expression left = unwrapSingleParens(cmp.getLeftExpression());
-            Expression right = unwrapSingleParens(cmp.getRightExpression());
-            if (isCountOrScalarCountSubquery(left) && isZeroOrOneExistenceThreshold(cmp, right, true)) {
-                return true;
-            }
-            return isCountOrScalarCountSubquery(right) && isZeroOrOneExistenceThreshold(cmp, left, false);
+            return isCountExistenceComparison(cmp, false);
         }
 
-        private static boolean isCountOrScalarCountSubquery(Expression expr) {
-            if (expr instanceof Function fn && fn.getName() != null && "count".equalsIgnoreCase(fn.getName())) {
+        private static boolean isCountExistenceComparison(ComparisonOperator cmp, boolean subqueryOnly) {
+            Expression left = unwrapSingleParens(cmp.getLeftExpression());
+            Expression right = unwrapSingleParens(cmp.getRightExpression());
+            if (isCountOrScalarCountSubquery(left, subqueryOnly) && isZeroOrOneExistenceThreshold(cmp, right, true)) {
+                return true;
+            }
+            return isCountOrScalarCountSubquery(right, subqueryOnly) && isZeroOrOneExistenceThreshold(cmp, left, false);
+        }
+
+        private static boolean isCountOrScalarCountSubquery(Expression expr, boolean subqueryOnly) {
+            if (!subqueryOnly && expr instanceof Function fn && fn.getName() != null
+                    && "count".equalsIgnoreCase(fn.getName())) {
                 return true;
             }
             if (expr instanceof ParenthesedSelect ps && ps.getSelect() instanceof PlainSelect inner) {
@@ -2854,7 +2891,9 @@ final class StatementAnalyzer {
             }
             double v = n.doubleValue();
             if (v == 0.0) {
-                return cmp instanceof GreaterThan || cmp instanceof NotEqualsTo || cmp instanceof EqualsTo;
+                return (countOnLeft ? (cmp instanceof GreaterThan) : (cmp instanceof MinorThan))
+                        || cmp instanceof NotEqualsTo
+                        || cmp instanceof EqualsTo;
             }
             if (v == 1.0) {
                 return countOnLeft ? (cmp instanceof GreaterThanEquals) : (cmp instanceof MinorThanEquals);
@@ -3016,6 +3055,35 @@ final class StatementAnalyzer {
             return found[0];
         }
 
+        private static void collectWhereColumnRefs(Expression where, Scope scope) {
+            if (where == null) {
+                return;
+            }
+            where.accept(new ExpressionVisitorAdapter<Void>() {
+                @Override
+                public <S> Void visit(Column col, S context) {
+                    if (isRegularColumn(col)) {
+                        if (scope.rawWhereFilterColumns == null) {
+                            scope.rawWhereFilterColumns = new ArrayList<>(4);
+                        }
+                        scope.rawWhereFilterColumns.add(
+                                new RawColumn(qualifierOf(col), normalize(col.getColumnName())));
+                    }
+                    return null;
+                }
+
+                @Override
+                public <S> Void visit(ParenthesedSelect select, S context) {
+                    return null;
+                }
+
+                @Override
+                public <S> Void visit(Select select, S context) {
+                    return null;
+                }
+            }, null);
+        }
+
         private void collectHavingSignals(Expression having, Scope scope) {
             if (having == null) {
                 return;
@@ -3026,31 +3094,37 @@ final class StatementAnalyzer {
                 collectHavingSignals(and.getRightExpression(), scope);
                 return;
             }
-            if (unwrapped instanceof ComparisonOperator cmp && isCountExistenceComparison(cmp)) {
+            // Only scalar COUNT subqueries in HAVING count as existence checks; plain HAVING COUNT(col) > 0
+            // is a standard post-GROUP BY group filter, not an EXISTS candidate.
+            if (unwrapped instanceof ComparisonOperator cmp && isCountExistenceComparison(cmp, true)) {
                 optimizerFlags |= StatementInfo.FLAG_COUNT_EXISTENCE_CHECK;
             }
-            if (!containsAggregate(unwrapped)) {
-                List<RawColumn> cols = new ArrayList<>(2);
-                unwrapped.accept(new ExpressionVisitorAdapter<Void>() {
-                    @Override
-                    public <S> Void visit(Column col, S context) {
-                        if (isRegularColumn(col)) {
-                            cols.add(new RawColumn(qualifierOf(col), normalize(col.getColumnName())));
-                        }
-                        return null;
+            List<RawColumn> cols = new ArrayList<>(2);
+            unwrapped.accept(new ExpressionVisitorAdapter<Void>() {
+                @Override
+                public <S> Void visit(Column col, S context) {
+                    if (isRegularColumn(col)) {
+                        cols.add(new RawColumn(qualifierOf(col), normalize(col.getColumnName())));
                     }
+                    return null;
+                }
 
-                    @Override
-                    public <S> Void visit(ParenthesedSelect select, S context) {
-                        return null;
-                    }
+                @Override
+                public <S> Void visit(ParenthesedSelect select, S context) {
+                    return null;
+                }
 
-                    @Override
-                    public <S> Void visit(Select select, S context) {
-                        return null;
-                    }
-                }, null);
-                if (!cols.isEmpty()) {
+                @Override
+                public <S> Void visit(Select select, S context) {
+                    return null;
+                }
+            }, null);
+            if (!cols.isEmpty()) {
+                if (scope.rawHavingColumns == null) {
+                    scope.rawHavingColumns = new ArrayList<>(cols.size());
+                }
+                scope.rawHavingColumns.addAll(cols);
+                if (!containsAggregate(unwrapped)) {
                     optimizerFlags |= StatementInfo.FLAG_HAVING_NON_AGGREGATE;
                     if (scope.rawHavingNonAggregateColumns == null) {
                         scope.rawHavingNonAggregateColumns = new ArrayList<>(cols.size());
@@ -3064,8 +3138,24 @@ final class StatementAnalyzer {
             if (gb == null) {
                 return false;
             }
-            String s = gb.toString().toUpperCase(Locale.ROOT);
-            return s.contains("ROLLUP") || s.contains("CUBE") || s.contains("GROUPING SETS");
+            if (gb.isMysqlWithRollup()) {
+                return true;
+            }
+            if (gb.getGroupingSets() != null && !gb.getGroupingSets().isEmpty()) {
+                return true;
+            }
+            ExpressionList<?> exprs = gb.getGroupByExpressionList();
+            if (exprs != null) {
+                for (Object item : exprs) {
+                    if (item instanceof Function fn && fn.getName() != null) {
+                        String name = fn.getName().toLowerCase(Locale.ROOT);
+                        if ("rollup".equals(name) || "cube".equals(name) || "grouping sets".equals(name)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
 
         private static void collectJoinKeyPairs(
@@ -3123,6 +3213,16 @@ final class StatementAnalyzer {
                             if (q != null) {
                                 qualifiers.add(normalize(q));
                             }
+                            return null;
+                        }
+
+                        @Override
+                        public <S2> Void visit(ParenthesedSelect select, S2 ctx2) {
+                            return null;
+                        }
+
+                        @Override
+                        public <S2> Void visit(Select select, S2 ctx2) {
                             return null;
                         }
                     }, null);

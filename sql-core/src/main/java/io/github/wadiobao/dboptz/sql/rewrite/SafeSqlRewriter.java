@@ -27,7 +27,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import net.sf.jsqlparser.expression.AnalyticExpression;
+import net.sf.jsqlparser.expression.AnyComparisonExpression;
 import net.sf.jsqlparser.expression.BinaryExpression;
+import net.sf.jsqlparser.expression.BooleanValue;
 import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.DateTimeLiteralExpression;
 import net.sf.jsqlparser.expression.DateValue;
@@ -44,6 +46,8 @@ import net.sf.jsqlparser.expression.SignedExpression;
 import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.TimeValue;
 import net.sf.jsqlparser.expression.TimestampValue;
+import net.sf.jsqlparser.expression.operators.arithmetic.Division;
+import net.sf.jsqlparser.expression.operators.arithmetic.Modulo;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
 import net.sf.jsqlparser.expression.operators.relational.Between;
@@ -452,7 +456,8 @@ public final class SafeSqlRewriter implements SqlRewriter {
         }
 
         // Condition 2: Inter-branch disjointness MUST hold across all branch pairs.
-        if (!areBranchesProvablyDisjoint(branches, branchBindings, expectedCols)) {
+        StringDialectMode stringMode = resolveStringDialectMode();
+        if (!areBranchesProvablyDisjoint(branches, branchBindings, expectedCols, stringMode)) {
             return RewriteResult.unchanged(originalSql,
                     "UNION branches are not provably mutually disjoint");
         }
@@ -487,13 +492,43 @@ public final class SafeSqlRewriter implements SqlRewriter {
         return isProjectionGuaranteedUnique(branch, bindings);
     }
 
+    private enum StringDialectMode {
+        /** PostgreSQL / Oracle: binary/case-sensitive text equality (never pads varchar/text). */
+        EXACT_CASE_SENSITIVE,
+        /** Generic fallback dialect: requires string literals to differ even case-insensitively & trimmed. */
+        CONSERVATIVE_CASE_INSENSITIVE,
+        /** MySQL / MariaDB / SQL Server: default *_ci / trailing-space collations can equate distinct strings. */
+        DISALLOW_STRINGS
+    }
+
+    private StringDialectMode resolveStringDialectMode() {
+        String key = dialect.parserDialectKey();
+        if (key == null || "postgresql".equalsIgnoreCase(key) || "postgres".equalsIgnoreCase(key)
+                || "oracle".equalsIgnoreCase(key)) {
+            return StringDialectMode.EXACT_CASE_SENSITIVE;
+        }
+        if ("mysql".equalsIgnoreCase(key) || "mariadb".equalsIgnoreCase(key)
+                || "sqlserver".equalsIgnoreCase(key) || "mssql".equalsIgnoreCase(key)) {
+            return StringDialectMode.DISALLOW_STRINGS;
+        }
+        return StringDialectMode.CONSERVATIVE_CASE_INSENSITIVE;
+    }
+
+    private static TypedLiteral canonicalKeyForDisjoint(TypedLiteral lit, StringDialectMode stringMode) {
+        if (lit.kind == LiteralKind.STRING && stringMode == StringDialectMode.CONSERVATIVE_CASE_INSENSITIVE) {
+            return new TypedLiteral(LiteralKind.STRING, lit.value.trim().toLowerCase(Locale.ROOT));
+        }
+        return lit;
+    }
+
     private static boolean areBranchesProvablyDisjoint(
             List<PlainSelect> branches,
             List<Map<String, TableBinding>> branchBindings,
-            int colCount) {
+            int colCount,
+            StringDialectMode stringMode) {
         // Method A: Constant discriminator literal at the same projection position across all branches.
         for (int pos = 0; pos < colCount; pos++) {
-            if (hasMutuallyDistinctLiteralsAtPosition(branches, pos)) {
+            if (hasMutuallyDistinctLiteralsAtPosition(branches, pos, stringMode)) {
                 return true;
             }
         }
@@ -506,15 +541,17 @@ public final class SafeSqlRewriter implements SqlRewriter {
 
         // Method B1: Projected column at position pos has mutually distinct top-level WHERE equality literals.
         for (int pos = 0; pos < colCount; pos++) {
-            if (hasDisjointProjectedColumnConstraints(branches, branchBindings, branchEqConstraints, pos)) {
+            if (hasDisjointProjectedColumnConstraints(branches, branchBindings, branchEqConstraints, pos, stringMode)) {
                 return true;
             }
         }
 
-        // Method B2: All branches query the exact same single base table, project a guaranteed-unique
-        // key of that table (so distinct source rows always yield distinct output tuples: r1 != r2 => pi(r1) != pi(r2)),
-        // and constrain the same column to mutually distinct literal values.
+        // Method B2: All branches query the exact same single base table, project the EXACT SAME
+        // guaranteed-unique key columns at the EXACT SAME 0-based SELECT positions (so distinct
+        // source rows cannot collide via column swapping across branches), and constrain the same
+        // strictly-typed column to mutually distinct literal values.
         TableMetadata commonTable = null;
+        List<Map<String, Integer>> branchKeyPosMaps = new ArrayList<>(branches.size());
         for (int i = 0; i < branches.size(); i++) {
             Map<String, TableBinding> b = branchBindings.get(i);
             if (b == null || b.size() != 1 || !isProjectionGuaranteedUnique(branches.get(i), b)) {
@@ -527,13 +564,15 @@ public final class SafeSqlRewriter implements SqlRewriter {
                     || !commonTable.tableName().equalsIgnoreCase(tm.tableName())) {
                 return false;
             }
+            branchKeyPosMaps.add(extractProjectedColumnPositions(branches.get(i), b));
         }
-        if (commonTable == null || branchEqConstraints.isEmpty()) {
+        if (commonTable == null || branchEqConstraints.isEmpty()
+                || !hasPositionAlignedUniqueKey(commonTable, branchKeyPosMaps)) {
             return false;
         }
         for (String colKey : branchEqConstraints.get(0).keySet()) {
             ColumnMetadata cm = commonTable.columns().get(colKey);
-            if (cm == null || isCaseInsensitiveOrPaddedType(cm.dataType())) {
+            if (cm == null) {
                 continue;
             }
             Set<TypedLiteral> seen = new HashSet<>();
@@ -541,7 +580,7 @@ public final class SafeSqlRewriter implements SqlRewriter {
             boolean allPresentAndDistinct = true;
             for (Map<String, TypedLiteral> map : branchEqConstraints) {
                 TypedLiteral lit = map.get(colKey);
-                if (lit == null) {
+                if (lit == null || !isSafeExactDisjointType(cm.dataType(), lit.kind, stringMode)) {
                     allPresentAndDistinct = false;
                     break;
                 }
@@ -551,12 +590,80 @@ public final class SafeSqlRewriter implements SqlRewriter {
                     allPresentAndDistinct = false;
                     break;
                 }
-                if (!seen.add(lit)) {
+                if (!seen.add(canonicalKeyForDisjoint(lit, stringMode))) {
                     allPresentAndDistinct = false;
                     break;
                 }
             }
             if (allPresentAndDistinct && seen.size() == branches.size()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Map<String, Integer> extractProjectedColumnPositions(
+            PlainSelect branch, Map<String, TableBinding> bindings) {
+        Map<String, Integer> colToPos = new HashMap<>();
+        List<SelectItem<?>> items = branch.getSelectItems();
+        if (items == null) {
+            return colToPos;
+        }
+        for (int pos = 0; pos < items.size(); pos++) {
+            Expression expr = unwrapParens(items.get(pos).getExpression());
+            if (expr instanceof Column col) {
+                ColumnResolution res = resolveColumn(col, bindings);
+                if (res != null) {
+                    colToPos.putIfAbsent(res.columnMetadata.name(), pos);
+                }
+            }
+        }
+        return colToPos;
+    }
+
+    private static boolean hasPositionAlignedUniqueKey(
+            TableMetadata table, List<Map<String, Integer>> branchKeyPosMaps) {
+        if (branchKeyPosMaps.isEmpty()) {
+            return false;
+        }
+        for (IndexMetadata idx : table.indexes()) {
+            if (!(idx.primaryKey() || idx.unique())
+                    || idx.partial()
+                    || !idx.expressions().isEmpty()
+                    || idx.columns().isEmpty()) {
+                continue;
+            }
+            if (!idx.primaryKey() && !idx.nullsNotDistinct()) {
+                boolean allNotNull = true;
+                for (String colName : idx.columns()) {
+                    ColumnMetadata cm = table.columns().get(colName);
+                    if (cm == null || cm.nullable()) {
+                        allNotNull = false;
+                        break;
+                    }
+                }
+                if (!allNotNull) {
+                    continue;
+                }
+            }
+            boolean alignedAcrossAllBranches = true;
+            for (String keyCol : idx.columns()) {
+                Integer expectedPos = branchKeyPosMaps.get(0).get(keyCol);
+                if (expectedPos == null) {
+                    alignedAcrossAllBranches = false;
+                    break;
+                }
+                for (int i = 1; i < branchKeyPosMaps.size(); i++) {
+                    if (!expectedPos.equals(branchKeyPosMaps.get(i).get(keyCol))) {
+                        alignedAcrossAllBranches = false;
+                        break;
+                    }
+                }
+                if (!alignedAcrossAllBranches) {
+                    break;
+                }
+            }
+            if (alignedAcrossAllBranches) {
                 return true;
             }
         }
@@ -586,7 +693,8 @@ public final class SafeSqlRewriter implements SqlRewriter {
         return null;
     }
 
-    private static boolean hasMutuallyDistinctLiteralsAtPosition(List<PlainSelect> branches, int pos) {
+    private static boolean hasMutuallyDistinctLiteralsAtPosition(
+            List<PlainSelect> branches, int pos, StringDialectMode stringMode) {
         Set<TypedLiteral> seen = new HashSet<>();
         LiteralKind kind = null;
         for (PlainSelect branch : branches) {
@@ -594,12 +702,15 @@ public final class SafeSqlRewriter implements SqlRewriter {
             if (lit == null) {
                 return false;
             }
+            if (lit.kind == LiteralKind.STRING && stringMode == StringDialectMode.DISALLOW_STRINGS) {
+                return false;
+            }
             if (kind == null) {
                 kind = lit.kind;
             } else if (kind != lit.kind) {
                 return false;
             }
-            if (!seen.add(lit)) {
+            if (!seen.add(canonicalKeyForDisjoint(lit, stringMode))) {
                 return false;
             }
         }
@@ -610,7 +721,8 @@ public final class SafeSqlRewriter implements SqlRewriter {
             List<PlainSelect> branches,
             List<Map<String, TableBinding>> branchBindings,
             List<Map<String, TypedLiteral>> branchEqConstraints,
-            int pos) {
+            int pos,
+            StringDialectMode stringMode) {
         Set<TypedLiteral> seen = new HashSet<>();
         LiteralKind kind = null;
         for (int i = 0; i < branches.size(); i++) {
@@ -623,14 +735,14 @@ public final class SafeSqlRewriter implements SqlRewriter {
                 return false;
             }
             ColumnResolution res = resolveColumn(col, bindings);
-            if (res == null || isCaseInsensitiveOrPaddedType(res.columnMetadata.dataType())) {
+            if (res == null) {
                 return false;
             }
             String key = bindings.size() == 1
                     ? res.columnMetadata.name()
                     : res.binding.qualifier.toLowerCase(Locale.ROOT) + "." + res.columnMetadata.name();
             TypedLiteral lit = branchEqConstraints.get(i).get(key);
-            if (lit == null) {
+            if (lit == null || !isSafeExactDisjointType(res.columnMetadata.dataType(), lit.kind, stringMode)) {
                 return false;
             }
             if (kind == null) {
@@ -638,11 +750,39 @@ public final class SafeSqlRewriter implements SqlRewriter {
             } else if (kind != lit.kind) {
                 return false;
             }
-            if (!seen.add(lit)) {
+            if (!seen.add(canonicalKeyForDisjoint(lit, stringMode))) {
                 return false;
             }
         }
         return seen.size() == branches.size();
+    }
+
+    /**
+     * Strict allowlist for provably-disjoint equality literal comparisons: refuses string coercion
+     * into non-text types (e.g. {@code uuid}, {@code numeric}, {@code boolean}, {@code timestamp},
+     * {@code inet}, {@code jsonb}) where syntactically distinct string literals can parse to the
+     * exact same PostgreSQL value, as well as padded {@code char}/{@code bpchar}, {@code citext},
+     * and non-PostgreSQL case-insensitive collations.
+     */
+    private static boolean isSafeExactDisjointType(
+            String dataType, LiteralKind kind, StringDialectMode stringMode) {
+        if (dataType == null || kind == null) {
+            return false;
+        }
+        String t = dataType.toLowerCase(Locale.ROOT).trim();
+        if (kind == LiteralKind.STRING) {
+            if (stringMode == StringDialectMode.DISALLOW_STRINGS) {
+                return false;
+            }
+            return t.equals("text")
+                    || t.equals("varchar")
+                    || t.equals("character varying")
+                    || t.startsWith("varchar(")
+                    || t.startsWith("character varying(");
+        }
+        return t.equals("smallint") || t.equals("int2")
+                || t.equals("integer") || t.equals("int4") || t.equals("int")
+                || t.equals("bigint") || t.equals("int8");
     }
 
     private static Map<String, TypedLiteral> extractTopLevelEqualityLiterals(
@@ -680,16 +820,6 @@ public final class SafeSqlRewriter implements SqlRewriter {
             out.putIfAbsent(key, lit);
         }
         return out;
-    }
-
-    private static boolean isCaseInsensitiveOrPaddedType(String dataType) {
-        if (dataType == null) {
-            return true;
-        }
-        String t = dataType.toLowerCase(Locale.ROOT).trim();
-        return t.equals("bpchar") || t.equals("char") || t.equals("character")
-                || t.startsWith("char(") || t.startsWith("character(")
-                || t.equals("citext");
     }
 
     // -------------------------------------------------------------------------
@@ -924,15 +1054,19 @@ public final class SafeSqlRewriter implements SqlRewriter {
             }
         }
 
-        if (ps.getSelectItems() != null) {
+        // When GROUP BY is present, rewriting SELECT or ORDER BY without matching GROUP BY
+        // expressions produces invalid SQL (column must appear in GROUP BY clause).
+        boolean hasGroupBy = ps.getGroupBy() != null;
+        if (!hasGroupBy && ps.getSelectItems() != null) {
             for (SelectItem<?> item : ps.getSelectItems()) {
                 if (item == null || item.getExpression() == null) {
                     continue;
                 }
                 Expression expr = item.getExpression();
-                // Preserve exact output column label: bare unaliased `SELECT COALESCE(col, ...)`
-                // has PostgreSQL label `coalesce`, whereas `SELECT col` would change it to `col`.
-                if (expr instanceof Function fn
+                Expression unwrapped = unwrapParens(expr);
+                // Preserve exact output column label: bare or parenthesized unaliased
+                // `SELECT (COALESCE(col, ...))` has PostgreSQL label `coalesce`, whereas `col` changes it.
+                if (unwrapped instanceof Function fn
                         && fn.getName() != null
                         && "coalesce".equalsIgnoreCase(fn.getName())
                         && item.getAlias() == null) {
@@ -951,7 +1085,9 @@ public final class SafeSqlRewriter implements SqlRewriter {
             }
         }
 
-        if (ps.getOrderByElements() != null) {
+        // With SELECT DISTINCT, ORDER BY expressions must match the SELECT list verbatim;
+        // skipping ORDER BY avoids breaking DISTINCT when an unaliased SELECT COALESCE was kept.
+        if (!hasGroupBy && ps.getDistinct() == null && ps.getOrderByElements() != null) {
             for (OrderByElement elem : ps.getOrderByElements()) {
                 if (elem != null && elem.getExpression() != null) {
                     ExprRewriteOutcome out = rewriteCoalesceInExpr(elem.getExpression(), bindings, nullableAliases);
@@ -1105,6 +1241,27 @@ public final class SafeSqlRewriter implements SqlRewriter {
                 unsafe.set(true);
                 return null;
             }
+
+            @Override
+            public <S> Void visit(CastExpression cast, S context) {
+                // Pushing a cast ahead of existing WHERE filters can raise invalid-input-syntax errors.
+                unsafe.set(true);
+                return null;
+            }
+
+            @Override
+            public <S> Void visit(Division division, S context) {
+                // Pushing division ahead of WHERE filters can raise division-by-zero errors.
+                unsafe.set(true);
+                return null;
+            }
+
+            @Override
+            public <S> Void visit(Modulo modulo, S context) {
+                // Pushing modulo ahead of WHERE filters can raise division-by-zero errors.
+                unsafe.set(true);
+                return null;
+            }
         }, null);
         return unsafe.get();
     }
@@ -1137,15 +1294,23 @@ public final class SafeSqlRewriter implements SqlRewriter {
             if (extractLongLiteral(e) != null) {
                 return true;
             }
+        } else if (t.equals("real") || t.equals("float4")) {
+            // PostgreSQL widens COALESCE(real, 0.5) to double precision (float8) and widens
+            // out-of-int4 integer literals to bigint/double; only int4-range integer literals stay real.
+            Long val = extractLongLiteral(e);
+            if (val != null && val >= Integer.MIN_VALUE && val <= Integer.MAX_VALUE) {
+                return true;
+            }
         } else if (t.startsWith("numeric") || t.startsWith("decimal")
-                || t.equals("real") || t.equals("float4")
                 || t.equals("double precision") || t.equals("float8")) {
             if (extractLongLiteral(e) != null || e instanceof DoubleValue) {
                 return true;
             }
         } else if (t.equals("boolean") || t.equals("bool")) {
-            if (e instanceof Column c && c.getTable() == null
-                    && ("true".equalsIgnoreCase(c.getColumnName()) || "false".equalsIgnoreCase(c.getColumnName()))) {
+            if (e instanceof BooleanValue
+                    || (e instanceof Column c && c.getTable() == null
+                            && ("true".equalsIgnoreCase(c.getColumnName())
+                                    || "false".equalsIgnoreCase(c.getColumnName())))) {
                 return true;
             }
         } else if (t.equals("date")) {
@@ -1812,6 +1977,27 @@ public final class SafeSqlRewriter implements SqlRewriter {
             }
 
             @Override
+            public <S> Void visit(CastExpression cast, S context) {
+                // Pushing a cast ahead of existing WHERE filters can raise invalid-input-syntax errors.
+                unsafe.set(true);
+                return null;
+            }
+
+            @Override
+            public <S> Void visit(Division division, S context) {
+                // Pushing division ahead of WHERE filters can raise division-by-zero errors.
+                unsafe.set(true);
+                return null;
+            }
+
+            @Override
+            public <S> Void visit(Modulo modulo, S context) {
+                // Pushing modulo ahead of WHERE filters can raise division-by-zero errors.
+                unsafe.set(true);
+                return null;
+            }
+
+            @Override
             public <S> Void visit(Column column, S context) {
                 String name = column.getColumnName();
                 if (column.getTable() == null && name != null
@@ -1938,6 +2124,12 @@ public final class SafeSqlRewriter implements SqlRewriter {
                 continue;
             }
             if (e instanceof ComparisonOperator cmp) {
+                // 3VL guard: `NULL <> ALL (SELECT ... WHERE false)` and `NULL = ALL (ARRAY[]::text[])`
+                // evaluate to TRUE (vacuous universal quantification) when the RHS is empty!
+                if (isQuantifiedExpression(cmp.getLeftExpression())
+                        || isQuantifiedExpression(cmp.getRightExpression())) {
+                    continue;
+                }
                 if (isColumnOfQualifier(cmp.getLeftExpression(), targetQualifier)
                         || isColumnOfQualifier(cmp.getRightExpression(), targetQualifier)) {
                     return true;
@@ -1964,6 +2156,18 @@ public final class SafeSqlRewriter implements SqlRewriter {
                     return true;
                 }
             }
+        }
+        return false;
+    }
+
+    private static boolean isQuantifiedExpression(Expression expr) {
+        Expression e = unwrapParens(expr);
+        if (e instanceof AnyComparisonExpression) {
+            return true;
+        }
+        if (e instanceof Function fn && fn.getName() != null) {
+            String name = fn.getName().toLowerCase(Locale.ROOT);
+            return "all".equals(name) || "any".equals(name) || "some".equals(name);
         }
         return false;
     }
@@ -2075,9 +2279,16 @@ public final class SafeSqlRewriter implements SqlRewriter {
     }
 
     private static OrCollapseOutcome collapseOrChains(Expression expr) {
+        return collapseOrChains(expr, 0);
+    }
+
+    private static OrCollapseOutcome collapseOrChains(Expression expr, int depth) {
+        if (expr == null || depth > MAX_RECURSION_DEPTH) {
+            return new OrCollapseOutcome(false, expr);
+        }
         if (expr instanceof AndExpression and) {
-            OrCollapseOutcome left = collapseOrChains(and.getLeftExpression());
-            OrCollapseOutcome right = collapseOrChains(and.getRightExpression());
+            OrCollapseOutcome left = collapseOrChains(and.getLeftExpression(), depth + 1);
+            OrCollapseOutcome right = collapseOrChains(and.getRightExpression(), depth + 1);
             if (left.rewritten || right.rewritten) {
                 and.setLeftExpression(left.expression);
                 and.setRightExpression(right.expression);
@@ -2087,7 +2298,7 @@ public final class SafeSqlRewriter implements SqlRewriter {
         }
         if (expr instanceof ParenthesedExpressionList<?> pel && pel.size() == 1) {
             Expression inner = pel.get(0);
-            OrCollapseOutcome sub = collapseOrChains(inner);
+            OrCollapseOutcome sub = collapseOrChains(inner, depth + 1);
             if (sub.rewritten) {
                 return new OrCollapseOutcome(true, new ParenthesedExpressionList<>(sub.expression));
             }
@@ -2095,7 +2306,7 @@ public final class SafeSqlRewriter implements SqlRewriter {
         }
         if (expr instanceof OrExpression) {
             List<Expression> branches = new ArrayList<>();
-            flattenOr(expr, branches);
+            flattenOr(expr, branches, 0);
             if (branches.size() >= 2) {
                 InExpression collapsed = tryCollapseBranches(branches);
                 if (collapsed != null) {
@@ -2106,14 +2317,18 @@ public final class SafeSqlRewriter implements SqlRewriter {
         return new OrCollapseOutcome(false, expr);
     }
 
-    private static void flattenOr(Expression expr, List<Expression> out) {
+    private static void flattenOr(Expression expr, List<Expression> out, int depth) {
+        if (depth > MAX_RECURSION_DEPTH) {
+            out.add(expr);
+            return;
+        }
         if (expr instanceof ParenthesedExpressionList<?> pel && pel.size() == 1) {
-            flattenOr(pel.get(0), out);
+            flattenOr(pel.get(0), out, depth + 1);
             return;
         }
         if (expr instanceof OrExpression or) {
-            flattenOr(or.getLeftExpression(), out);
-            flattenOr(or.getRightExpression(), out);
+            flattenOr(or.getLeftExpression(), out, depth + 1);
+            flattenOr(or.getRightExpression(), out, depth + 1);
             return;
         }
         out.add(expr);
@@ -2208,59 +2423,72 @@ public final class SafeSqlRewriter implements SqlRewriter {
     }
 
     private static boolean stripSubqueryOrderBy(PlainSelect outer, Set<String> orderSensitiveAggregates) {
+        return stripSubqueryOrderBy(outer, orderSensitiveAggregates, 0);
+    }
+
+    private static boolean stripSubqueryOrderBy(
+            PlainSelect outer, Set<String> orderSensitiveAggregates, int depth) {
+        if (outer == null || depth > MAX_RECURSION_DEPTH) {
+            return false;
+        }
         boolean changed = false;
         boolean outerDependsOnFromOrder = outerDependsOnInputOrder(outer, orderSensitiveAggregates);
 
         if (!outerDependsOnFromOrder) {
             if (outer.getFromItem() instanceof ParenthesedSelect ps
                     && ps.getSelect() instanceof PlainSelect sub) {
-                changed |= stripOrderByInSubselect(sub, orderSensitiveAggregates);
+                changed |= stripOrderByInSubselect(sub, orderSensitiveAggregates, depth + 1);
             }
             if (outer.getJoins() != null) {
                 for (Join join : outer.getJoins()) {
                     if (join.getFromItem() instanceof ParenthesedSelect ps
                             && ps.getSelect() instanceof PlainSelect sub) {
-                        changed |= stripOrderByInSubselect(sub, orderSensitiveAggregates);
+                        changed |= stripOrderByInSubselect(sub, orderSensitiveAggregates, depth + 1);
                     }
                 }
             }
         }
         if (outer.getWhere() != null) {
-            changed |= stripOrderByInPredicateSubqueries(outer.getWhere(), orderSensitiveAggregates);
+            changed |= stripOrderByInPredicateSubqueries(outer.getWhere(), orderSensitiveAggregates, depth + 1);
         }
         return changed;
     }
 
-    private static boolean stripOrderByInPredicateSubqueries(Expression expr, Set<String> orderSensitiveAggregates) {
-        if (expr == null) {
+    private static boolean stripOrderByInPredicateSubqueries(
+            Expression expr, Set<String> orderSensitiveAggregates, int depth) {
+        if (expr == null || depth > MAX_RECURSION_DEPTH) {
             return false;
         }
         boolean changed = false;
         if (expr instanceof AndExpression and) {
-            changed |= stripOrderByInPredicateSubqueries(and.getLeftExpression(), orderSensitiveAggregates);
-            changed |= stripOrderByInPredicateSubqueries(and.getRightExpression(), orderSensitiveAggregates);
+            changed |= stripOrderByInPredicateSubqueries(and.getLeftExpression(), orderSensitiveAggregates, depth + 1);
+            changed |= stripOrderByInPredicateSubqueries(and.getRightExpression(), orderSensitiveAggregates, depth + 1);
         } else if (expr instanceof OrExpression or) {
-            changed |= stripOrderByInPredicateSubqueries(or.getLeftExpression(), orderSensitiveAggregates);
-            changed |= stripOrderByInPredicateSubqueries(or.getRightExpression(), orderSensitiveAggregates);
+            changed |= stripOrderByInPredicateSubqueries(or.getLeftExpression(), orderSensitiveAggregates, depth + 1);
+            changed |= stripOrderByInPredicateSubqueries(or.getRightExpression(), orderSensitiveAggregates, depth + 1);
         } else if (expr instanceof ParenthesedExpressionList<?> pel) {
             for (Object item : pel) {
                 if (item instanceof Expression child) {
-                    changed |= stripOrderByInPredicateSubqueries(child, orderSensitiveAggregates);
+                    changed |= stripOrderByInPredicateSubqueries(child, orderSensitiveAggregates, depth + 1);
                 }
             }
         } else if (expr instanceof InExpression inExpr
                 && inExpr.getRightExpression() instanceof ParenthesedSelect ps
                 && ps.getSelect() instanceof PlainSelect sub) {
-            changed |= stripOrderByInSubselect(sub, orderSensitiveAggregates);
+            changed |= stripOrderByInSubselect(sub, orderSensitiveAggregates, depth + 1);
         } else if (expr instanceof ExistsExpression exists
                 && exists.getRightExpression() instanceof ParenthesedSelect ps
                 && ps.getSelect() instanceof PlainSelect sub) {
-            changed |= stripOrderByInSubselect(sub, orderSensitiveAggregates);
+            changed |= stripOrderByInSubselect(sub, orderSensitiveAggregates, depth + 1);
         }
         return changed;
     }
 
-    private static boolean stripOrderByInSubselect(PlainSelect sub, Set<String> orderSensitiveAggregates) {
+    private static boolean stripOrderByInSubselect(
+            PlainSelect sub, Set<String> orderSensitiveAggregates, int depth) {
+        if (sub == null || depth > MAX_RECURSION_DEPTH) {
+            return false;
+        }
         boolean changed = false;
         if (sub.getOrderByElements() != null
                 && !sub.getOrderByElements().isEmpty()
@@ -2273,7 +2501,7 @@ public final class SafeSqlRewriter implements SqlRewriter {
             sub.setOrderByElements(null);
             changed = true;
         }
-        changed |= stripSubqueryOrderBy(sub, orderSensitiveAggregates);
+        changed |= stripSubqueryOrderBy(sub, orderSensitiveAggregates, depth + 1);
         return changed;
     }
 
@@ -2468,9 +2696,20 @@ public final class SafeSqlRewriter implements SqlRewriter {
             Expression expr,
             Map<String, TableBinding> outerBindings,
             SchemaMetadata schema) {
+        return rewriteNotInExpression(expr, outerBindings, schema, 0);
+    }
+
+    private static NotInOutcome rewriteNotInExpression(
+            Expression expr,
+            Map<String, TableBinding> outerBindings,
+            SchemaMetadata schema,
+            int depth) {
+        if (expr == null || depth > MAX_RECURSION_DEPTH) {
+            return new NotInOutcome(false, expr, null);
+        }
         if (expr instanceof AndExpression and) {
-            NotInOutcome left = rewriteNotInExpression(and.getLeftExpression(), outerBindings, schema);
-            NotInOutcome right = rewriteNotInExpression(and.getRightExpression(), outerBindings, schema);
+            NotInOutcome left = rewriteNotInExpression(and.getLeftExpression(), outerBindings, schema, depth + 1);
+            NotInOutcome right = rewriteNotInExpression(and.getRightExpression(), outerBindings, schema, depth + 1);
             if (left.rewritten || right.rewritten) {
                 and.setLeftExpression(left.expression);
                 and.setRightExpression(right.expression);
@@ -2496,11 +2735,17 @@ public final class SafeSqlRewriter implements SqlRewriter {
                 || !(parenthesed.getSelect() instanceof PlainSelect subSelect)) {
             return new NotInOutcome(false, inExpr, "NOT IN right-hand side is not a plain SELECT subquery");
         }
+        boolean hasDistinctOn = subSelect.getDistinct() != null
+                && subSelect.getDistinct().getOnSelectItems() != null
+                && !subSelect.getDistinct().getOnSelectItems().isEmpty();
         if (subSelect.getGroupBy() != null
                 || subSelect.getHaving() != null
                 || subSelect.getLimit() != null
                 || subSelect.getOffset() != null
                 || subSelect.getFetch() != null
+                || subSelect.getForMode() != null
+                || subSelect.getForUpdateTable() != null
+                || hasDistinctOn
                 || (subSelect.getJoins() != null && !subSelect.getJoins().isEmpty())
                 || subSelect.getSelectItems() == null
                 || subSelect.getSelectItems().size() != 1

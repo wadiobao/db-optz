@@ -168,7 +168,16 @@ class OptimizerIrExtractionTest {
                         + "HAVING status = 'PAID' AND COUNT(*) > 0 ORDER BY status ASC NULLS FIRST, created_at DESC NULLS LAST")
                 .statements().get(0);
         assertThat(havingAndOrder.hasOptimizerFlag(StatementInfo.FLAG_HAVING_NON_AGGREGATE)).isTrue();
-        assertThat(havingAndOrder.hasOptimizerFlag(StatementInfo.FLAG_COUNT_EXISTENCE_CHECK)).isTrue();
+        // Plain HAVING COUNT(*) > 0 is a post-GROUP BY group filter, NOT a scalar EXISTS candidate.
+        assertThat(havingAndOrder.hasOptimizerFlag(StatementInfo.FLAG_COUNT_EXISTENCE_CHECK)).isFalse();
+        StatementInfo reversedCountExistence = parser.parse(
+                "SELECT id FROM users u WHERE 0 < (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id)")
+                .statements().get(0);
+        assertThat(reversedCountExistence.hasOptimizerFlag(StatementInfo.FLAG_COUNT_EXISTENCE_CHECK)).isTrue();
+        StatementInfo falseReversedCount = parser.parse(
+                "SELECT id FROM users u WHERE 0 > (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id)")
+                .statements().get(0);
+        assertThat(falseReversedCount.hasOptimizerFlag(StatementInfo.FLAG_COUNT_EXISTENCE_CHECK)).isFalse();
         QueryScopeInfo scope = havingAndOrder.scopes().get(0);
         assertThat(scope.hasScopeFlag(QueryScopeInfo.SCOPE_SINGLE_BASE_TABLE)).isTrue();
         assertThat(scope.hasScopeFlag(QueryScopeInfo.SCOPE_HAS_DISTINCT)).isTrue();

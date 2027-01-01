@@ -239,9 +239,9 @@ public record PlanNode(
 
     private static void collectDiskSpillCandidates(
             PlanNode node, double thresholdBytes, long minRowsThreshold, List<PlanNode> out) {
-        if (("Sort".equals(node.nodeType)
-                || "Incremental Sort".equals(node.nodeType)
-                || "Hash".equals(node.nodeType))
+        // Exclude Incremental Sort because it sorts small prefix groups incrementally rather than
+        // buffering all `planRows * planWidth` tuples in work_mem simultaneously.
+        if (("Sort".equals(node.nodeType) || "Hash".equals(node.nodeType))
                 && Double.isFinite(node.planRows)
                 && node.planRows >= minRowsThreshold
                 && node.planWidth > 0
@@ -254,7 +254,9 @@ public record PlanNode(
     }
 
     private static void collectIndexScansWithoutOnly(PlanNode node, List<PlanNode> out) {
+        // A residual heap Filter means PostgreSQL must fetch heap tuples anyway (cannot become Index Only Scan via INCLUDE alone).
         if ("Index Scan".equals(node.nodeType)
+                && (node.filter == null || node.filter.isBlank())
                 && node.relationName != null && !node.relationName.isBlank()
                 && node.indexName != null && !node.indexName.isBlank()) {
             out.add(node);

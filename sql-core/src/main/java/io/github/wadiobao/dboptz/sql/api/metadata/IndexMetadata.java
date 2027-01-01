@@ -33,8 +33,11 @@ import java.util.Set;
  * @param nullsNotDistinct {@code true} if a PostgreSQL 15+ {@code UNIQUE NULLS NOT DISTINCT} index
  * @param descendingKeys   per-key-position descending flags ({@code true} for {@code DESC}) aligned
  *                         with {@link #columns()}; empty when direction metadata is unavailable
- * @param operatorClasses  per-key-position lowercase operator class names (e.g. {@code gin_trgm_ops});
- *                         empty when unavailable
+ * @param operatorClasses        per-key-position lowercase operator class names (e.g. {@code gin_trgm_ops})
+ *                               aligned with {@link #columns()}; empty when unavailable
+ * @param leadingKeyIsExpression {@code true} when key position 0 of this index is a functional
+ *                               expression ({@code indkey[0] == 0}), so {@link #columns()}{@code .get(0)}
+ *                               is NOT the leading B-tree key
  * @since 0.1.0
  */
 public record IndexMetadata(
@@ -48,7 +51,8 @@ public record IndexMetadata(
         List<String> includedColumns,
         boolean nullsNotDistinct,
         List<Boolean> descendingKeys,
-        List<String> operatorClasses) {
+        List<String> operatorClasses,
+        boolean leadingKeyIsExpression) {
 
     public IndexMetadata {
         Objects.requireNonNull(name, "name");
@@ -62,6 +66,23 @@ public record IndexMetadata(
                 ? List.of() : List.copyOf(descendingKeys);
         operatorClasses = operatorClasses == null || operatorClasses.isEmpty()
                 ? List.of() : List.copyOf(operatorClasses);
+    }
+
+    /** Backward-compatible 11-arg constructor assuming key position 0 is a plain column. */
+    public IndexMetadata(
+            String name,
+            String accessMethod,
+            List<String> columns,
+            Set<String> expressions,
+            boolean unique,
+            boolean primaryKey,
+            boolean partial,
+            List<String> includedColumns,
+            boolean nullsNotDistinct,
+            List<Boolean> descendingKeys,
+            List<String> operatorClasses) {
+        this(name, accessMethod, columns, expressions, unique, primaryKey, partial,
+                includedColumns, nullsNotDistinct, descendingKeys, operatorClasses, false);
     }
 
     /** Backward-compatible 7-arg constructor without covering/direction/opclass extensions. */
@@ -97,6 +118,7 @@ public record IndexMetadata(
      */
     public boolean isBtreeLeadingColumn(String normalizedColumn) {
         return "btree".equals(accessMethod)
+                && !leadingKeyIsExpression
                 && !columns.isEmpty()
                 && columns.get(0).equals(normalizedColumn);
     }
@@ -154,5 +176,31 @@ public record IndexMetadata(
             }
         }
         return false;
+    }
+
+    /**
+     * Tells whether the specific key column {@code normalizedColumn} uses {@code opClass}
+     * (checking exact column position when {@link #operatorClasses()} is aligned with
+     * {@link #columns()}, preventing composite indexes from matching a different column's opclass).
+     *
+     * @param normalizedColumn lowercase column name
+     * @param opClass          operator class name (e.g. {@code "gin_trgm_ops"})
+     * @return {@code true} if {@code normalizedColumn} is indexed with {@code opClass}
+     * @since 0.6.0
+     */
+    public boolean hasOperatorClassForColumn(String normalizedColumn, String opClass) {
+        if (normalizedColumn == null || opClass == null || operatorClasses.isEmpty()) {
+            return false;
+        }
+        int colIdx = columns.indexOf(normalizedColumn);
+        if (colIdx < 0) {
+            return false;
+        }
+        String lower = opClass.toLowerCase(Locale.ROOT);
+        if (operatorClasses.size() == columns.size()) {
+            return lower.equals(operatorClasses.get(colIdx));
+        }
+        // Fallback when caller supplied a single-element opclass list for a single-column index.
+        return columns.size() == 1 && lower.equals(operatorClasses.get(0));
     }
 }

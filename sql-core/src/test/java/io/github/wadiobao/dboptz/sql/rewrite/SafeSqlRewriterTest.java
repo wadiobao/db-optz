@@ -532,4 +532,79 @@ class SafeSqlRewriterTest {
         RewriteResult deepRes = rewriter.rewrite(deep.toString(), richSchema(), RewriteOptions.allSafe());
         assertThat(deepRes).isNotNull();
     }
+
+    @Test
+    void dualAuditCriticalRegressionsPreventUnionCoercionSwappedKeysQuantifiedAllCoalesceGroupByAndHavingErrors() {
+        Map<String, ColumnMetadata> cols = new LinkedHashMap<>();
+        cols.put("id", new ColumnMetadata("id", "bigint", false));
+        cols.put("other_id", new ColumnMetadata("other_id", "bigint", false));
+        cols.put("ext_uuid", new ColumnMetadata("ext_uuid", "uuid", false));
+        cols.put("amount", new ColumnMetadata("amount", "numeric", false));
+        cols.put("score", new ColumnMetadata("score", "real", false));
+        cols.put("active", new ColumnMetadata("active", "boolean", false));
+        cols.put("status", new ColumnMetadata("status", "text", false));
+        TableMetadata tbl = new TableMetadata(
+                "public", "records", cols, List.copyOf(cols.keySet()),
+                List.of(new IndexMetadata("records_pkey", "btree", List.of("id"), Set.of(), true, true)));
+        SchemaMetadata schema = (s, t) -> "records".equalsIgnoreCase(t) ? Optional.of(tbl) : Optional.empty();
+
+        // C1: UNION on UUID/numeric string literals that parse to identical PG values MUST NOT rewrite
+        String uuidUnion = "SELECT id FROM records WHERE ext_uuid = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' "
+                + "UNION SELECT id FROM records WHERE ext_uuid = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'";
+        assertThat(rewriter.rewrite(uuidUnion, schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        String numericStrUnion = "SELECT id FROM records WHERE amount = '10' "
+                + "UNION SELECT id FROM records WHERE amount = '10.0'";
+        assertThat(rewriter.rewrite(numericStrUnion, schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        // C2: Method B2 with swapped column positions (id, other_id) vs (other_id, id) MUST NOT rewrite
+        String swappedUnion = "SELECT id, other_id FROM records WHERE status = 'A' "
+                + "UNION SELECT other_id, id FROM records WHERE status = 'B'";
+        assertThat(rewriter.rewrite(swappedUnion, schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        // C3: LEFT JOIN with vacuous universal quantification `<> ALL (...)` MUST NOT become INNER JOIN
+        String leftJoinAllSub = "SELECT a.id FROM records a LEFT JOIN records b ON b.other_id = a.id "
+                + "WHERE b.status <> ALL (SELECT status FROM records WHERE id = -1)";
+        assertThat(rewriter.rewrite(leftJoinAllSub, schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        String leftJoinAllArr = "SELECT a.id FROM records a LEFT JOIN records b ON b.other_id = a.id "
+                + "WHERE b.status <> ALL (ARRAY['X'])";
+        assertThat(rewriter.rewrite(leftJoinAllArr, schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        // C4: COALESCE with GROUP BY / SELECT DISTINCT ORDER BY / parenthesized unaliased SELECT
+        String coalesceGroupBy = "SELECT COALESCE(status, 'X') AS st, COUNT(*) FROM records GROUP BY COALESCE(status, 'X')";
+        assertThat(rewriter.rewrite(coalesceGroupBy, schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        String coalesceDistinctOrder = "SELECT DISTINCT COALESCE(status, 'X') FROM records ORDER BY COALESCE(status, 'X')";
+        assertThat(rewriter.rewrite(coalesceDistinctOrder, schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        String parenCoalesceLabel = "SELECT (COALESCE(status, 'X')) FROM records";
+        assertThat(rewriter.rewrite(parenCoalesceLabel, schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+
+        // H1: COALESCE(real, 0.5) widens float4 -> float8 -> MUST refuse; boolean literal true -> safe
+        assertThat(rewriter.rewrite(
+                "SELECT COALESCE(score, 0.5) AS s FROM records", schema, RewriteOptions.allSafe()).rewritten())
+                .isFalse();
+        assertThat(rewriter.rewrite(
+                "SELECT COALESCE(active, true) AS a FROM records", schema, RewriteOptions.allSafe()).rewritten())
+                .isTrue();
+
+        // H2: HAVING pushdown MUST reject CastExpression, Division, and Modulo
+        RewriteOptions havingOnly = new RewriteOptions(
+                false, false, false, false, false, false, false, false, false, true, false);
+        assertThat(rewriter.rewrite(
+                "SELECT status FROM records GROUP BY status HAVING status::int > 5",
+                schema, havingOnly).rewritten()).isFalse();
+        assertThat(rewriter.rewrite(
+                "SELECT other_id FROM records GROUP BY other_id HAVING 100 / other_id > 1",
+                schema, havingOnly).rewritten()).isFalse();
+        assertThat(rewriter.rewrite(
+                "SELECT other_id FROM records GROUP BY other_id HAVING 100 % other_id = 0",
+                schema, havingOnly).rewritten()).isFalse();
+
+        // L1: NOT IN subquery with FOR UPDATE must NOT rewrite
+        assertThat(rewriter.rewrite(
+                "SELECT a.id FROM records a WHERE a.other_id NOT IN (SELECT b.id FROM records b FOR UPDATE)",
+                schema, RewriteOptions.allSafe()).rewritten()).isFalse();
+    }
 }

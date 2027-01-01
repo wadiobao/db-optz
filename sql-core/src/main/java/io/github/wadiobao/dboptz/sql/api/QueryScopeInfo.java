@@ -57,6 +57,12 @@ import java.util.Set;
  * @param projectedColumns             columns directly referenced in this block's {@code SELECT} list
  * @param orderByItems                 structured {@code ORDER BY} items (direction + {@code NULLS FIRST/LAST})
  * @param scopeFlags                   compact bitmask of per-scope structural signals (see {@code SCOPE_*} constants)
+ * @param bareProjectedColumns         columns projected bare (top-level {@code Column} expressions,
+ *                                     not wrapped inside arithmetic/functions/CASE) in {@code SELECT}
+ * @param havingColumns                all columns referenced anywhere in this block's {@code HAVING}
+ *                                     clause (including inside aggregate functions)
+ * @param whereFilterColumns           all columns referenced anywhere in this block's {@code WHERE}
+ *                                     clause (excluding {@code JOIN ON} and nested subqueries)
  * @since 0.4.0
  */
 public record QueryScopeInfo(
@@ -82,7 +88,10 @@ public record QueryScopeInfo(
         Set<ColumnRef> groupByColumns,
         Set<ColumnRef> projectedColumns,
         List<OrderByItem> orderByItems,
-        int scopeFlags) {
+        int scopeFlags,
+        Set<ColumnRef> bareProjectedColumns,
+        Set<ColumnRef> havingColumns,
+        Set<ColumnRef> whereFilterColumns) {
 
     /** Bitflag: block queries a single base table with no JOINs or non-table FROM items. */
     public static final int SCOPE_SINGLE_BASE_TABLE = 1 << 0;
@@ -108,6 +117,12 @@ public record QueryScopeInfo(
     public static final int SCOPE_HAS_LIMIT = 1 << 10;
     /** Bitflag: block specifies an {@code OFFSET} clause. */
     public static final int SCOPE_HAS_OFFSET = 1 << 11;
+    /** Bitflag: a single {@code WHERE} {@code OR} expression spans {@code >= 2} distinct table qualifiers in this scope. */
+    public static final int SCOPE_HAS_OR_CROSS_TABLE_WHERE = 1 << 12;
+    /** Bitflag: block specifies a {@code GROUP BY} clause. */
+    public static final int SCOPE_HAS_GROUP_BY = 1 << 13;
+    /** Bitflag: block's {@code SELECT} list invokes an aggregate function. */
+    public static final int SCOPE_HAS_AGGREGATE_IN_SELECT = 1 << 14;
 
     public QueryScopeInfo {
         Objects.requireNonNull(kind, "kind");
@@ -147,6 +162,46 @@ public record QueryScopeInfo(
                 ? Set.of() : Set.copyOf(projectedColumns);
         orderByItems = orderByItems == null || orderByItems.isEmpty()
                 ? List.of() : List.copyOf(orderByItems);
+        bareProjectedColumns = bareProjectedColumns == null || bareProjectedColumns.isEmpty()
+                ? Set.of() : Set.copyOf(bareProjectedColumns);
+        havingColumns = havingColumns == null || havingColumns.isEmpty()
+                ? Set.of() : Set.copyOf(havingColumns);
+        whereFilterColumns = whereFilterColumns == null || whereFilterColumns.isEmpty()
+                ? Set.of() : Set.copyOf(whereFilterColumns);
+    }
+
+    /** Backward-compatible 23-arg constructor (v0.6.0-alpha). */
+    public QueryScopeInfo(
+            StatementKind kind,
+            Set<String> tables,
+            Map<String, String> tableInstances,
+            Set<ColumnRef> conjunctiveEqualityColumns,
+            Set<ColumnRef> conjunctiveFilterColumns,
+            Set<String> insertTargetColumns,
+            Set<String> insertNullColumns,
+            boolean hasExplicitInsertColumns,
+            boolean hasOuterJoin,
+            Set<ColumnRef> updateTargetColumns,
+            Set<ColumnRef> multiValueEqualityColumns,
+            Set<ColumnRef> selfReferencingUpdateColumns,
+            Set<ColumnRef> conjunctiveLowerBoundColumns,
+            Map<ColumnRef, BoundColumnValues> conjunctiveBoundValues,
+            Map<String, BoundColumnValues> insertBoundValues,
+            Set<FunctionOnColumnRef> nonSargableExprColumns,
+            List<JoinKeyPair> joinKeyPairs,
+            List<LeftJoinInfo> leftJoins,
+            Set<ColumnRef> havingNonAggregateColumns,
+            Set<ColumnRef> groupByColumns,
+            Set<ColumnRef> projectedColumns,
+            List<OrderByItem> orderByItems,
+            int scopeFlags) {
+        this(kind, tables, tableInstances, conjunctiveEqualityColumns, conjunctiveFilterColumns,
+                insertTargetColumns, insertNullColumns, hasExplicitInsertColumns, hasOuterJoin,
+                updateTargetColumns, multiValueEqualityColumns, selfReferencingUpdateColumns,
+                conjunctiveLowerBoundColumns, conjunctiveBoundValues, insertBoundValues,
+                nonSargableExprColumns, joinKeyPairs, leftJoins, havingNonAggregateColumns,
+                groupByColumns, projectedColumns, orderByItems, scopeFlags,
+                projectedColumns, havingNonAggregateColumns, conjunctiveFilterColumns);
     }
 
     /** Returns {@code true} when all bits in {@code flag} are set on {@link #scopeFlags()}. */
