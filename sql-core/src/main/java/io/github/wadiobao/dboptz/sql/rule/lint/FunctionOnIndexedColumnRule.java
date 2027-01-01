@@ -1,6 +1,7 @@
 package io.github.wadiobao.dboptz.sql.rule.lint;
 
 import io.github.wadiobao.dboptz.sql.api.FunctionOnColumnRef;
+import io.github.wadiobao.dboptz.sql.api.QueryScopeInfo;
 import io.github.wadiobao.dboptz.kernel.api.RuleCategory;
 import io.github.wadiobao.dboptz.sql.api.RuleContext;
 import io.github.wadiobao.dboptz.kernel.api.RuleResult;
@@ -12,14 +13,14 @@ import io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata;
 import java.util.Optional;
 
 /**
- * Advises against wrapping an indexed column in a function inside a {@code WHERE} or
- * {@code JOIN ON} predicate (for example {@code WHERE LOWER(email) = ?} or
- * {@code WHERE DATE_TRUNC('day', created_at) = ?}).
+ * Advises against wrapping an indexed column in a function or non-sargable arithmetic/concat/cast
+ * expression inside a {@code WHERE} or {@code JOIN ON} predicate (for example
+ * {@code WHERE LOWER(email) = ?}, {@code WHERE DATE_TRUNC('day', created_at) = ?},
+ * {@code WHERE price + 10 > ?}, or {@code WHERE id::text = ?}).
  *
- * <p>Wrapping a column in a function makes the predicate non-sargable and prevents PostgreSQL
- * from using a standard B-tree index leading with that column. If the table already defines a
- * matching PostgreSQL functional/expression index (for example {@code CREATE INDEX ON users
- * (LOWER(email))}), no finding is reported.
+ * <p>Wrapping a column in a function or operator makes the predicate non-sargable and prevents
+ * PostgreSQL from using a standard B-tree index leading with that column. If the table already
+ * defines a matching functional/expression index, no finding is reported.
  *
  * @since 0.1.0
  */
@@ -48,26 +49,56 @@ public final class FunctionOnIndexedColumnRule implements SqlRule {
         }
         for (StatementInfo statement : context.info().statements()) {
             for (FunctionOnColumnRef ref : statement.functionsOnColumns()) {
-                Optional<TableMetadata> tableOpt = resolveTable(metadata, statement, ref);
-                if (tableOpt.isEmpty()) {
-                    continue;
+                RuleResult hit = checkRef(metadata, statement, ref, false);
+                if (hit != null) {
+                    return hit;
                 }
-                TableMetadata table = tableOpt.get();
-                if (table.hasExpressionIndex(ref.normalizedExpression())) {
-                    // Covered by an existing functional/expression index; no false positive.
-                    continue;
-                }
-                if (table.hasBtreeLeadingIndex(ref.column())) {
-                    return RuleResult.report(
-                            Severity.WARN,
-                            "function '" + ref.functionName() + "' wraps indexed column '" + ref.column()
-                                    + "' on table '" + table.tableName() + "', preventing B-tree index usage",
-                            "Rewrite as a sargable range predicate, or add an expression index on "
-                                    + ref.normalizedExpression());
+            }
+            for (QueryScopeInfo scope : statement.scopes()) {
+                for (FunctionOnColumnRef ref : scope.nonSargableExprColumns()) {
+                    RuleResult hit = checkRef(metadata, statement, ref, true);
+                    if (hit != null) {
+                        return hit;
+                    }
                 }
             }
         }
         return RuleResult.pass();
+    }
+
+    private static RuleResult checkRef(
+            SchemaMetadata metadata,
+            StatementInfo statement,
+            FunctionOnColumnRef ref,
+            boolean operatorExpr) {
+        Optional<TableMetadata> tableOpt = resolveTable(metadata, statement, ref);
+        if (tableOpt.isEmpty()) {
+            return null;
+        }
+        TableMetadata table = tableOpt.get();
+        if (table.hasExpressionIndex(ref.normalizedExpression())) {
+            // Covered by an existing functional/expression index; no false positive.
+            return null;
+        }
+        if (table.hasBtreeLeadingIndex(ref.column())) {
+            if (operatorExpr) {
+                return RuleResult.report(
+                        Severity.WARN,
+                        "non-sargable expression '" + ref.normalizedExpression()
+                                + "' wraps indexed column '" + ref.column()
+                                + "' on table '" + table.tableName() + "', preventing B-tree index usage",
+                        "Move arithmetic or type casting to the parameter/literal side so '"
+                                + ref.column() + "' remains bare, or add an expression index on ("
+                                + ref.normalizedExpression() + ")");
+            }
+            return RuleResult.report(
+                    Severity.WARN,
+                    "function '" + ref.functionName() + "' wraps indexed column '" + ref.column()
+                            + "' on table '" + table.tableName() + "', preventing B-tree index usage",
+                    "Rewrite as a sargable range predicate, or add an expression index on "
+                            + ref.normalizedExpression());
+        }
+        return null;
     }
 
     private static Optional<TableMetadata> resolveTable(

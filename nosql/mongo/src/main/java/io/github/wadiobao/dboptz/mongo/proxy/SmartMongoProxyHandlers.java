@@ -11,6 +11,7 @@ import com.mongodb.client.MongoCluster;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.MongoIterable;
+import com.mongodb.client.model.Collation;
 import com.mongodb.client.model.CountOptions;
 import com.mongodb.client.model.DeleteManyModel;
 import com.mongodb.client.model.DeleteOneModel;
@@ -629,6 +630,7 @@ final class SmartMongoProxyHandlers {
         private Bson letVars;
         private Integer limit;
         private Integer skip;
+        private Collation collation;
         private boolean hasCollation;
 
         FindIterableHandler(
@@ -679,6 +681,7 @@ final class SmartMongoProxyHandlers {
                 } else if ("skip".equals(name) && args[0] instanceof Integer i) {
                     this.skip = i;
                 } else if ("collation".equals(name)) {
+                    this.collation = args[0] instanceof Collation c ? c : null;
                     this.hasCollation = args[0] != null;
                 }
             }
@@ -707,7 +710,7 @@ final class SmartMongoProxyHandlers {
         private void evaluateCurrent(boolean executionExplain, boolean submitAsyncExplain) {
             MongoOperationInfo op = analyzer.analyzeFilterOp(
                     MongoOperationKind.FIND, dbName, collName,
-                    filter, projection, letVars, limit, skip, hasCollation, executionExplain, codecs);
+                    filter, projection, sort, letVars, limit, skip, hasCollation, executionExplain, codecs);
             engine.evaluate(op, session);
             if (submitAsyncExplain) {
                 maybeSubmitFindExplain(op);
@@ -716,11 +719,15 @@ final class SmartMongoProxyHandlers {
 
         private void maybeSubmitFindExplain(MongoOperationInfo op) {
             MongoAsyncExplainAnalyzer explain = engine.explainAnalyzer();
-            if (explain == null || !explain.isEnabled() || rawDatabase == null || session != null || collName.isEmpty()) {
+            if (explain == null || !explain.isEnabled() || !op.parsed()
+                    || rawDatabase == null || session != null || collName.isEmpty()) {
                 return;
             }
             Bson capturedFilter = this.filter;
             Bson capturedSort = this.sort;
+            Bson capturedProjection = this.projection;
+            Bson capturedLet = this.letVars;
+            Collation capturedCollation = this.collation;
             explain.submitIfEligible(rawDatabase, collName, () -> {
                 BsonDocument cmd = new BsonDocument("find", new BsonString(collName));
                 if (capturedFilter != null) {
@@ -729,8 +736,17 @@ final class SmartMongoProxyHandlers {
                 if (capturedSort != null) {
                     cmd.append("sort", capturedSort.toBsonDocument(BsonDocument.class, codecs));
                 }
+                if (capturedProjection != null) {
+                    cmd.append("projection", capturedProjection.toBsonDocument(BsonDocument.class, codecs));
+                }
+                if (capturedLet != null) {
+                    cmd.append("let", capturedLet.toBsonDocument(BsonDocument.class, codecs));
+                }
+                if (capturedCollation != null) {
+                    cmd.append("collation", capturedCollation.asDocument());
+                }
                 return cmd;
-            }, op.shapeFingerprint());
+            }, op);
         }
     }
 
@@ -767,6 +783,7 @@ final class SmartMongoProxyHandlers {
         private final MongoRuleEngine engine;
         private final BsonAnalyzer analyzer;
 
+        private Collation collation;
         private boolean hasCollation;
         private Bson letVars;
 
@@ -804,6 +821,7 @@ final class SmartMongoProxyHandlers {
             String name = method.getName();
             if (args != null && args.length == 1) {
                 if ("collation".equals(name)) {
+                    this.collation = args[0] instanceof Collation c ? c : null;
                     this.hasCollation = args[0] != null;
                 } else if ("let".equals(name)) {
                     this.letVars = (Bson) args[0];
@@ -838,10 +856,12 @@ final class SmartMongoProxyHandlers {
 
         private void maybeSubmitAggregateExplain(MongoOperationInfo op) {
             MongoAsyncExplainAnalyzer explain = engine.explainAnalyzer();
-            if (explain == null || !explain.isEnabled() || rawDatabase == null || session != null
+            if (explain == null || !explain.isEnabled() || !op.parsed() || rawDatabase == null || session != null
                     || collName.isEmpty() || op.hasWritePipelineStage() || pipeline == null) {
                 return;
             }
+            Bson capturedLet = this.letVars;
+            Collation capturedCollation = this.collation;
             explain.submitIfEligible(rawDatabase, collName, () -> {
                 BsonArray arr = new BsonArray();
                 for (Bson stage : pipeline) {
@@ -849,10 +869,17 @@ final class SmartMongoProxyHandlers {
                         arr.add(stage.toBsonDocument(BsonDocument.class, codecs));
                     }
                 }
-                return new BsonDocument("aggregate", new BsonString(collName))
+                BsonDocument cmd = new BsonDocument("aggregate", new BsonString(collName))
                         .append("pipeline", arr)
                         .append("cursor", new BsonDocument());
-            }, op.shapeFingerprint());
+                if (capturedLet != null) {
+                    cmd.append("let", capturedLet.toBsonDocument(BsonDocument.class, codecs));
+                }
+                if (capturedCollation != null) {
+                    cmd.append("collation", capturedCollation.asDocument());
+                }
+                return cmd;
+            }, op);
         }
     }
 

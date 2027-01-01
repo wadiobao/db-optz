@@ -42,6 +42,12 @@ import java.util.Set;
  *                               {@code DROP}, {@code ALTER}, {@code SELECT INTO}, {@code COPY FROM})
  * @param hasReturning           {@code true} if the statement has a {@code RETURNING} clause
  *                               (or {@code COPY ... TO} row export)
+ * @param optimizerFlags         compact bitmask of query-optimization AST signals (see {@code FLAG_*} constants)
+ * @param notInSubqueries        {@code NOT IN (SELECT ...)} references for 3VL nullable anti-join analysis
+ * @param negativeFilterColumns  columns constrained by negative operators ({@code !=}, {@code <>},
+ *                               {@code NOT IN}, {@code NOT LIKE})
+ * @param orPredicateColumns     columns referenced inside {@code OR} predicate branches
+ * @param ilikeColumns           columns tested with case-insensitive {@code ILIKE} or {@code ~*}
  * @since 0.1.0
  */
 public record StatementInfo(
@@ -68,7 +74,29 @@ public record StatementInfo(
         QueryComplexity complexity,
         Set<ColumnRef> valueReturningColumns,
         Set<String> unscopedModifiedTables,
-        boolean hasReturning) {
+        boolean hasReturning,
+        int optimizerFlags,
+        List<NotInSubqueryRef> notInSubqueries,
+        Set<ColumnRef> negativeFilterColumns,
+        Set<ColumnRef> orPredicateColumns,
+        Set<ColumnRef> ilikeColumns) {
+
+    /** Bitflag: scalar subquery in a {@code SELECT} list referencing an enclosing outer alias. */
+    public static final int FLAG_CORRELATED_SELECT_SUBQUERY = 1 << 0;
+    /** Bitflag: statement contains a {@code NOT IN (SELECT ...)} predicate. */
+    public static final int FLAG_NOT_IN_SUBQUERY = 1 << 1;
+    /** Bitflag: {@code HAVING} clause contains a non-aggregate filter expression. */
+    public static final int FLAG_HAVING_NON_AGGREGATE = 1 << 2;
+    /** Bitflag: statement uses deduplicating {@code UNION} (without {@code ALL}). */
+    public static final int FLAG_UNION_DISTINCT = 1 << 3;
+    /** Bitflag: {@code COUNT(*)} compared against {@code 0} for existence checking. */
+    public static final int FLAG_COUNT_EXISTENCE_CHECK = 1 << 4;
+    /** Bitflag: CTE explicitly marked {@code AS MATERIALIZED}. */
+    public static final int FLAG_MATERIALIZED_CTE = 1 << 5;
+    /** Bitflag: non-recursive CTE referenced 2 or more times in the statement. */
+    public static final int FLAG_MULTI_REF_CTE = 1 << 6;
+    /** Bitflag: predicate uses {@code ILIKE} or case-insensitive regex ({@code ~*}). */
+    public static final int FLAG_ILIKE_OR_IREGEX = 1 << 7;
 
     public StatementInfo {
         Objects.requireNonNull(kind, "kind");
@@ -86,6 +114,53 @@ public record StatementInfo(
         complexity = complexity == null ? QueryComplexity.EMPTY : complexity;
         valueReturningColumns = valueReturningColumns == null ? Set.of() : Set.copyOf(valueReturningColumns);
         unscopedModifiedTables = unscopedModifiedTables == null ? Set.of() : Set.copyOf(unscopedModifiedTables);
+        notInSubqueries = notInSubqueries == null || notInSubqueries.isEmpty()
+                ? List.of() : List.copyOf(notInSubqueries);
+        negativeFilterColumns = negativeFilterColumns == null || negativeFilterColumns.isEmpty()
+                ? Set.of() : Set.copyOf(negativeFilterColumns);
+        orPredicateColumns = orPredicateColumns == null || orPredicateColumns.isEmpty()
+                ? Set.of() : Set.copyOf(orPredicateColumns);
+        ilikeColumns = ilikeColumns == null || ilikeColumns.isEmpty()
+                ? Set.of() : Set.copyOf(ilikeColumns);
+    }
+
+    /** Returns {@code true} when all bits in {@code flag} are set on {@link #optimizerFlags()}. */
+    public boolean hasOptimizerFlag(int flag) {
+        return (optimizerFlags & flag) == flag;
+    }
+
+    /** Backward-compatible 24-arg constructor (v0.5.0). */
+    public StatementInfo(
+            StatementKind kind,
+            Set<String> tables,
+            Set<String> modifiedTables,
+            Set<ColumnRef> columns,
+            Set<FunctionOnColumnRef> functionsOnColumns,
+            boolean hasWhere,
+            boolean hasLimit,
+            boolean selectsAllColumns,
+            boolean hasLeadingWildcardLike,
+            Set<Integer> likeParamIndexes,
+            boolean hasUnsafeWrite,
+            Long maxOffset,
+            Set<Integer> offsetParamIndexes,
+            Effects effects,
+            Set<ColumnRef> filterColumns,
+            Set<ColumnComparisonRef> columnComparisons,
+            boolean hasAggregateOrGroupBy,
+            int maxInListSize,
+            List<String> orderByColumns,
+            List<QueryScopeInfo> scopes,
+            QueryComplexity complexity,
+            Set<ColumnRef> valueReturningColumns,
+            Set<String> unscopedModifiedTables,
+            boolean hasReturning) {
+        this(kind, tables, modifiedTables, columns, functionsOnColumns, hasWhere, hasLimit,
+                selectsAllColumns, hasLeadingWildcardLike, likeParamIndexes, hasUnsafeWrite,
+                maxOffset, offsetParamIndexes, effects, filterColumns, columnComparisons,
+                hasAggregateOrGroupBy, maxInListSize, orderByColumns, scopes, complexity,
+                valueReturningColumns, unscopedModifiedTables, hasReturning,
+                0, List.of(), Set.of(), Set.of(), Set.of());
     }
 
     /** Backward-compatible 22-arg constructor (v0.5.0). */

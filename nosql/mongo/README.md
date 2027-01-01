@@ -37,7 +37,7 @@ Add `db-optz-spring-boot-starter` (pure-kernel) + `db-optz-mongo` alongside your
 
 ---
 
-## Core Built-in Rules (8 Universal Rules)
+## Core Built-in Rules (10 Universal Rules)
 
 | Rule ID | Category | Default Behavior | What It Protects Against |
 |---|---|---|---|
@@ -49,6 +49,8 @@ Add `db-optz-spring-boot-starter` (pure-kernel) + `db-optz-mongo` alongside your
 | `MONGO_LINT_N_PLUS_ONE` | `LINT` | Active (`threshold=10`) | Detects repeated identical literal-free BSON shape fingerprints within `MongoOperationTracker.openScope()` or a `ClientSession` transaction (auto-checked by `@AssertDbOptzClean`). |
 | `MONGO_LINT_COLLSCAN` | `LINT` | Opt-in (`explain.enabled`) | Background 5-gate backpressure `QUERY_PLANNER` explain detecting `COLLSCAN` across Classic, SBE (`queryPlan`), Sharded, and Aggregation (`$cursor`) plans. |
 | `MONGO_LINT_IN_MEMORY_SORT` | `LINT` | Opt-in (`explain.enabled`) | Background `QUERY_PLANNER` explain detecting blocking in-memory `SORT` / pipeline `$sort`. |
+| `MONGO_OPT_ESR_VIOLATION` | `LINT` | Opt-in (`explain.enabled`) | Background `QUERY_PLANNER` explain (forwarding `let` & `collation`) detecting a blocking in-memory `SORT` over a B-tree `IXSCAN` (ESR index order violation) and suggesting an exact `createIndex(...)` ordered `Equality → Sort → Range` (placing multi-value `$in` after Sort). |
+| `MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` | `LINT` | Opt-in (`explain.enabled`) | Background `QUERY_PLANNER` explain detecting a `FETCH` over a non-multikey B-tree `IXSCAN` (without residual `FETCH.filter`, computed expressions, or dotted paths) where all projected top-level fields are already indexed and adding `_id: 0` unlocks a `PROJECTION_COVERED` index-only scan. |
 
 ## Optional Domain Pack Rules (`MongoRulePack` SPI)
 
@@ -59,6 +61,7 @@ Auto-discovered via `java.util.ServiceLoader` (`META-INF/services/io.github.wadi
 | `MONGO_GUARD_TENANT_ISOLATION` | [`db-optz-pack-saas`](../../packs/saas/README.md) | Requires conjunctive `tenantId` equality on reads/updates/deletes/replaces/counts/distincts/aggregations (including `$lookup`/`$unionWith`/`$graphLookup`), blocks tenant field tampering & `estimatedDocumentCount()`, and verifies bound values against `OptzTenantContext` (Anti-IDOR). |
 | `MONGO_GUARD_TENANT_INSERT_REQUIRED` | [`db-optz-pack-saas`](../../packs/saas/README.md) | Requires non-null `tenantId` matching active `OptzTenantContext` on every `insertOne`, `insertMany`, `bulkWrite(InsertOneModel)`, `replaceOne`, and `findOneAndReplace`. |
 | `MONGO_GUARD_AI_SANDBOX` | [`db-optz-pack-ai-sandbox`](../../packs/ai-sandbox/README.md) | Fail-closed Text-to-MQL sandbox: collection allowlist/denylist, denies `$out`/`$merge`/`$documents`/admin stages/metadata commands/`explain`, enforces `limit <= maxRows`, `skip <= maxSkip`, `pipelineStages`, `$lookup` budget, and blocks leaking sensitive `deniedFields` across projections, aliases, filters, and `distinct`. |
+| `MONGO_OPT_*` (6 rules) | [`db-optz-pack-optimizer`](../../packs/optimizer/README.md) | Opt-in (`db-optz.packs.optimizer.enabled=true`) deep MongoDB 5–8 advisories: `MONGO_OPT_UNINDEXED_LOOKUP`, `MONGO_OPT_STAGE_ORDER`, `MONGO_OPT_PIPELINE_LOOKUP_NO_MATCH`, `MONGO_OPT_FACET_NO_PRIOR_MATCH`, `MONGO_OPT_MISSING_PROJECTION`, `MONGO_OPT_LATE_PROJECT`. |
 
 ---
 

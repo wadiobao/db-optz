@@ -66,4 +66,16 @@ public interface MetadataDialect {
     default List<WarmedTable> bulkLoadTaggedTables(Connection conn, int maxTables) throws SQLException {
         return List.of();
     }
+
+    /**
+     * Optional one-time lookup of the session's sort/hash memory budget in bytes (for example
+     * PostgreSQL {@code work_mem}) used by EXPLAIN disk-spill heuristics.
+     *
+     * @param conn active JDBC connection; never {@code null}
+     * @return memory limit in bytes, or {@code -1L} if unsupported or unavailable
+     * @since 0.6.0
+     */
+    default long queryWorkMemBytes(Connection conn) {
+        return -1L;
+    }
 }

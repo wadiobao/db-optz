@@ -15,7 +15,7 @@
 
 [English](README.md) | **Tiếng Việt**
 
-[Bắt đầu nhanh](#bắt-đầu-nhanh-2-phút) • [MongoDB NoSQL](#quản-trị-nosql-mongodb) • [Anti-IDOR](#phòng-thủ-anti-idor-xuyên-sql--mongodb) • [Domain Packs](#các-gói-luật-đa-domain-rule-packs) • [Kiến trúc & SPI](#kiến-trúc--độc-lập-spi) • [Benchmark](#hiệu-năng--bộ-nhớ) • [Danh sách Rule](docs/rules.md) • [Demo](#chạy-demo-polyglot-full-stack)
+[Bắt đầu nhanh](#bắt-đầu-nhanh-2-phút) • [Tối ưu Truy vấn](#bộ-tối-ưu-truy-vấn--db-optz-giúp-tối-ưu-những-gì) • [MongoDB NoSQL](#quản-trị-nosql-mongodb) • [Anti-IDOR](#phòng-thủ-anti-idor-xuyên-sql--mongodb) • [Domain Packs](#các-gói-luật-đa-domain-rule-packs) • [Kiến trúc & SPI](#kiến-trúc--độc-lập-spi) • [Benchmark](#hiệu-năng--bộ-nhớ) • [Danh sách Rule](docs/rules.md) • [Demo](#chạy-demo-polyglot-full-stack)
 
 </div>
 
@@ -27,7 +27,7 @@ Phần lớn sự cố CSDL nghiêm trọng lọt qua phân tích tĩnh và code
 
 - **Bảo vệ Fail-Closed đa mô hình (SQL & NoSQL):** Chặn xóa/sửa thiếu điều kiện hoặc hằng đúng (`1 = 1`, `$or: [..., {$nor: []}]`), SQL multi-statement injection, JavaScript phía server trên MongoDB (`$where`, `$function`, `$accumulator`), tấn công DoS BSON DAG/độ sâu trước Codec, và cú pháp bất định *trước khi* chạm PostgreSQL/MongoDB (`GuardViolation`).
 - **Phòng thủ Anti-IDOR thời gian thực xuyên CSDL (`OptzTenantContext`):** Gắn tenant đã xác thực 1 lần ở tầng Filter; `db-optz` tự đối chiếu tham số JDBC `?` (gồm cả `addBatch()`), literal SQL (qua SHA-256), và bộ lọc/ghi BSON trên MongoDB **tại chỗ trong RAM mà tuyệt đối không ghi dữ liệu thật ra log**.
-- **Trí tuệ hiệu năng độc quyền tầng Driver:** Phát hiện ép kiểu ngầm JDBC (`ParamType` vs `pg_attribute`), vi phạm cột dẫn đầu composite index, khóa ngoại thiếu index, `$regex` không neo/`i`/`m` trên MongoDB, `OFFSET`/`.skip()` sâu, vòng lặp N+1 (cả SQL & MongoDB), giao dịch mở quá lâu / `idle in transaction`, và phân tích `EXPLAIN` nền không thực thi thật (`EXPLAIN (FORMAT JSON)` trên PostgreSQL + phễu 5 cổng `QUERY_PLANNER` cho Classic/SBE/Sharded/Aggregate trên MongoDB 5–8).
+- **Trí tuệ hiệu năng độc quyền tầng Driver:** Phát hiện biểu thức non-sargable (`price * 2 > ?`, `id::text = ?`), ép kiểu ngầm tham số JDBC & lệch họ kiểu khóa `JOIN` (`ParamType` & `JoinKeyPair` vs `pg_attribute`), vi phạm cột dẫn đầu composite index, khóa ngoại thiếu index, băm nát plan cache do `IN (...)` biến thiên độ dài (`LINT_PLAN_CACHE_IN_LIST_THRASHING`), `$regex` không neo/`i`/`m` trên MongoDB, `OFFSET`/`.skip()` sâu, vòng lặp N+1 (cả SQL & MongoDB), giao dịch mở quá lâu / `idle in transaction`, và phân tích `EXPLAIN` nền không thực thi thật (`EXPLAIN (FORMAT JSON)` trên PostgreSQL kèm sinh DDL ESR/covering `INCLUDE` & cảnh báo tràn đĩa `work_mem` + phễu 5 cổng `QUERY_PLANNER` cho Classic/SBE/Sharded/Aggregate kèm gợi ý ESR & `_id: 0` trên MongoDB 5–8).
 - **Giám sát Zero-Literal & Mặt phẳng Điều khiển hợp nhất:** Chỉ ghi dấu vân tay SHA-256 (an toàn PCI-DSS/GDPR), xuất JSON audit SIEM, và dùng chung **1 endpoint `/actuator/dboptz`** điều khiển sống Kill-Switch / Dry-Run / chế độ từng luật cho **cả SQL lẫn MongoDB** (mặc định khóa thao tác ghi bằng `db-optz.actuator.allow-write=false`).
 - **Microkernel + Domain Rule Packs cắm-là-chạy:** Cắm thêm gói [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), [Fintech](packs/fintech/README.md) và [MongoDB NoSQL](nosql/mongo/README.md) — kèm cổng CI `@AssertDbOptzClean` (`db-optz-junit`).
 
@@ -36,7 +36,7 @@ flowchart LR
     App["Ứng dụng Spring Boot / Java\n(OptzTenantContext · OptzBypass)"] --> SQLP["SmartDataSourceProxy\n(JDBC · ~1.7 µs)"]
     App --> MongoP["SmartMongoClientProxy\n(Proxy 5 tầng Lazy Gate)"]
     SQLP --> SQLE["SQL RuleEngine + Packs\n+ N+1 / Transaction theo Connection"]
-    MongoP --> MongoE["MongoRuleEngine (8 Luật lõi + Packs)\n+ Pre-Codec DoS + BSON Shape"]
+    MongoP --> MongoE["MongoRuleEngine (10 Luật lõi + Packs)\n+ Pre-Codec DoS + BSON Shape"]
     SQLE -->|Chặn| Reject["GuardViolation\n(Chưa chạm DB · 0 I/O)"]
     MongoE -->|Chặn| Reject
     SQLE -->|Hợp lệ| PG[("PostgreSQL 15–17")]
@@ -58,7 +58,7 @@ flowchart LR
 | **Chỉ dùng PostgreSQL** (0 MongoDB) | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` |
 | **Chỉ dùng MongoDB** (0 SQL / JSqlParser) | `db-optz-spring-boot-starter` + `db-optz-mongo` |
 | **Đa DB (PostgreSQL + MongoDB)** | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` + `db-optz-mongo` |
-| **+ Domain Packs tùy chọn** (tự nhận qua `ServiceLoader`) | `db-optz-pack-saas` (SQL + Mongo), `db-optz-pack-ai-sandbox` (SQL + Mongo), `db-optz-pack-fintech` (SQL) |
+| **+ Domain Packs tùy chọn** (tự nhận qua `ServiceLoader`) | `db-optz-pack-saas` (SQL + Mongo), `db-optz-pack-ai-sandbox` (SQL + Mongo), `db-optz-pack-optimizer` (SQL + Mongo), `db-optz-pack-fintech` (SQL) |
 
 **Maven (Ví dụ PostgreSQL)**
 ```xml
@@ -163,6 +163,22 @@ db-optz:
 
 ---
 
+## Bộ Tối ưu Truy vấn — `db-optz` Giúp Tối ưu Những Gì?
+
+Không chỉ là tường lửa bảo mật, `db-optz` còn là **hệ thống cố vấn tối ưu hiệu năng thời gian thực & bộ viết lại SQL chứng minh an toàn** trên **5 trụ cột** cho **PostgreSQL 15–17**, **Hibernate / Spring Data JPA** và **MongoDB 5–8** — kết hợp phân tích AST/BSON 1 lượt, metadata catalog/thống kê nền (`pg_index`, `pg_stats`, `SHOW work_mem`) và `EXPLAIN` bất đồng bộ chỉ chạy Planner:
+
+| Trụ cột Tối ưu | PostgreSQL 15–17 & Hibernate/JPA | MongoDB 5–8 |
+|---|---|---|
+| **1. Tối ưu Index & Tự sinh DDL chuẩn ESR** | • Phát hiện hàm/toán tử/ép kiểu phá index (`LOWER(email)`, `price * 2 > ?`, `id::text = ?`), lệch kiểu tham số JDBC & lệch họ khóa `JOIN`, vi phạm cột dẫn đầu composite index, `ORDER BY` trộn chiều (`ASC, DESC`), `ILIKE` thiếu `pg_trgm`, cột lệch tần suất (`pg_stats` MCV `< 5%`) cho Partial Index, và `OR` vắt ngang nhiều bảng.<br>• Tự tổng hợp DDL **`CREATE INDEX CONCURRENTLY ... INCLUDE (...)`** chuẩn **ESR (`Equality → Sort → Range`)** tôn trọng trần B-Tree 2.704 byte/TOAST, đánh đổi HOT-update, giới hạn 63 byte `NAMEDATALEN` và bảng phân vùng (`ON ONLY`). | • Phát hiện `$regex` không neo / cờ `i` / `m` phá B-Tree, `COLLSCAN`, và `SORT` in-memory nằm trên `IXSCAN` (`MONGO_OPT_ESR_VIOLATION`).<br>• Tự sinh lệnh `db.<coll>.createIndex(...)` đúng chuẩn **ESR** (xếp `$in` đa trị sau `Sort`). |
+| **2. Tối ưu JOIN & Chống Bùng nổ Fan-Out** | • Bắt khóa ngoại thiếu index, **nối đa nhánh 1:N** (lỗi Hibernate 2× `JOIN FETCH` nhân $N \times M$), điều kiện `WHERE` non-strict trên `LEFT JOIN` (`COALESCE`/`CASE` chặn `reduce_outer_joins`), `COUNT(DISTINCT)` + `LEFT JOIN` thừa của Spring Data `Page<T>`, và `LEFT JOIN` không dùng. | • Bắt `$lookup` trên `foreignField != "_id"` (`MONGO_OPT_UNINDEXED_LOOKUP`) và `$match` trường gốc đặt muộn sau `$lookup`/`$unwind`/`$group` (`MONGO_OPT_STAGE_ORDER`). |
+| **3. Giảm Subquery & Phá Rào CTE** | • Bắt correlated scalar subquery trong `SELECT` (N+1 ở tầng SQL / `SubPlan`), `NOT IN (SELECT ...)` dính bẫy 3VL `NULL`, CTE `AS MATERIALIZED` hoặc tham chiếu `>= 2` lần, `(SELECT COUNT(*) ...) > 0`, lọc phi-aggregate trong `HAVING`, và `UNION` thiếu `ALL`. | • Bắt pipeline-only `$lookup` thiếu `$match` ở stage 0 và `$facet` thiếu `$match` phía trước (đưa cả collection vào nhánh không dùng được index). |
+| **4. Chọn lọc Trường & Giảm Payload TOAST** | • Phát hiện `SELECT *`, **cơ hội Covering Index** (`Index Scan` → `Index Only Scan`), **cột TOAST rộng** (`text`/`jsonb`/`bytea`, `avg_width > 512B`) trong API danh sách ORM, và `SELECT DISTINCT` thừa (tôn trọng PG 15+ `UNIQUE NULLS NOT DISTINCT`). | • Phát hiện **quên `_id: 0`** làm mất `PROJECTION_COVERED` index-only scan (tự loại trừ multikey index), `find()` thiếu `.projection(...)`, và `$project` đặt muộn sau `$lookup`. |
+| **5. Sát thủ ORM Runtime & Bộ Rewrite An toàn** | • Bắt **Hibernate `HHH90003004` phân trang trên RAM**, **vòng lặp N+1**, **băm nát Plan Cache do `IN (...)`** (`>= 10` độ dài/60s), **`OFFSET` sâu** (tự sinh mẫu Keyset Pagination), giao dịch `idle in transaction`, và **nguy cơ tràn đĩa tạm `work_mem`** (`EXPLAIN_DISK_SPILL_RISK`).<br>• **`SafeSqlRewriter`** hỗ trợ **11 phép biến đổi chứng minh toán học** (bảo toàn 3VL `NULL`, số lượng dòng trùng, nhãn cột và thứ tự `?` JDBC: `SCALAR_COUNT_TO_EXISTS`, `COALESCE_NOT_NULL_ELIMINATION`, `SARGABLE_DATE_FUNC_REWRITE` trên `date`/`timestamp`, `REDUNDANT_DISTINCT_ELIMINATION`, `UNION_TO_UNION_ALL_DISJOINT`, `HAVING_PUSHDOWN_TO_WHERE`, `LEFT_JOIN_TO_INNER_JOIN`). | • Bắt `.skip(N)` sâu, **vòng lặp N+1** theo session/scope, và chạy phễu 5 cổng `QUERY_PLANNER` trên đủ 4 định dạng Classic, SBE (6–8), Sharded và Aggregate. |
+
+> **Hiểu sâu Planner hiện đại — Chống báo nhầm (Zero False Positives):** Không bao giờ báo nhầm `ORDER BY col DESC` đơn cột (PG backward scan miễn phí), CTE tham chiếu 1 lần (PG 12–17 tự inline), `JOIN` `int4 = int8` / `varchar = text`, `OR` đơn bảng đã có đủ B-Tree (`BitmapOr`), không rewrite hàm ngày trên `timestamptz`, bỏ qua `$sort → $match` (Mongo 5–8 tự hoist) và `$lookup` dạng `localField + foreignField + pipeline`. Bật trọn 23 luật tư vấn chuyên sâu bằng cách thêm `db-optz-pack-optimizer` (`db-optz.packs.optimizer.enabled: true`) — xem [packs/optimizer/README.md](packs/optimizer/README.md).
+
+---
+
 ## Quản trị NoSQL MongoDB
 
 Chỉ cần thêm `db-optz-mongo` cùng `db-optz-spring-boot-starter` — **0 SQL, 0 `jsqlparser`, 0 JDBC** bị kéo vào dự án. Chỉ thêm `db-optz-pack-saas` hoặc `db-optz-pack-ai-sandbox` nếu bạn cần Multi-Tenant Anti-IDOR hoặc AI Sandbox trên MongoDB (tự phát hiện qua `MongoRulePack` SPI; nếu bật trong YAML mà thiếu JAR pack thì hệ thống fail-fast ngay lúc khởi động):
@@ -241,6 +257,7 @@ Các luật nghiệp vụ chuyên ngành được đóng gói độc lập với
 | **Multi-Tenant SaaS** | `db-optz-pack-saas` | SQL + MongoDB | `GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_TENANT_ISOLATION`, `MONGO_GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
 | **AI / Text-to-Query Sandbox** | `db-optz-pack-ai-sandbox` | SQL + MongoDB | `GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`, `MONGO_GUARD_AI_SANDBOX` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
 | **Fintech & Banking** | `db-optz-pack-fintech` | SQL | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS`, `GUARD_BALANCE_ATOMIC_UPDATE`, `GUARD_PII_BULK_EXPORT`, `AUDIT_PII_READ` | [packs/fintech/README.md](packs/fintech/README.md) |
+| **Query Optimizer Suite** | `db-optz-pack-optimizer` | SQL + MongoDB | 17 luật tối ưu SQL/PG/Hibernate (`OPT_MIXED_DIRECTION_ORDER_BY`, `OPT_MULTI_ONE_TO_MANY_FANOUT_JOIN`, `OPT_CORRELATED_SELECT_SUBQUERY`, `OPT_TOAST_COLUMN_IN_LIST_QUERY`, `LINT_HIBERNATE_IN_MEMORY_PAGINATION`, ...) + 6 luật MongoDB (`MONGO_OPT_UNINDEXED_LOOKUP`, `MONGO_OPT_STAGE_ORDER`, `MONGO_OPT_FACET_NO_PRIOR_MATCH`, ...) | [packs/optimizer/README.md](packs/optimizer/README.md) |
 
 ### Gắn thẻ Ngữ nghĩa trực tiếp trên PostgreSQL (`COMMENT ON TABLE / COLUMN`)
 
@@ -267,7 +284,7 @@ Bật `db-optz.metadata.warmup-tagged-tables: true` để tự động nạp tr�
 | `db-optz-sql-core` | Cổng phân tích cú pháp SQL (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), `RuleEngine` fail-closed, bộ luật SQL phổ quát và `SafeSqlRewriter` |
 | `db-optz-jdbc-proxy` | `SmartDataSourceProxy`, `JdbcMetadataExtractor` bất đồng bộ SWR (`MetadataDialect` SPI), `ConnectionTransactionTracker`, và `AsyncExplainAnalyzer` 5 cổng điều áp (`ExplainDialect` SPI) |
 | `db-optz-dialect-postgres` | Provider PostgreSQL cho `SqlDialect`, `MetadataDialect` (`pg_catalog` + nạp trước `@dboptz:*` / `@sqloptz:*`), và `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), tự đăng ký qua `META-INF/services/` |
-| `db-optz-mongo` | Plugin NoSQL bản địa cho MongoDB chỉ phụ thuộc `db-optz-kernel` (`SmartMongoClientProxy`, 8 luật phổ quát, `MongoRulePack` SPI, phân tích BSON zero-literal, N+1, và 5-gate async `QUERY_PLANNER` `COLLSCAN` — [nosql/mongo/README.md](nosql/mongo/README.md)) |
+| `db-optz-mongo` | Plugin NoSQL bản địa cho MongoDB chỉ phụ thuộc `db-optz-kernel` (`SmartMongoClientProxy`, 10 luật phổ quát, `MongoRulePack` SPI, phân tích BSON zero-literal, N+1, và 5-gate async `QUERY_PLANNER` `COLLSCAN`/ESR/covered — [nosql/mongo/README.md](nosql/mongo/README.md)) |
 | `db-optz-micrometer` | Adapter Micrometer dùng chung cho mọi DB (`MicrometerOptzMetrics`), chỉ phụ thuộc `db-optz-kernel` |
 | `db-optz-pack-*` | Các plugin gói luật domain đa-DB (`saas` SQL+Mongo, `ai-sandbox` SQL+Mongo, `fintech` SQL) dùng dependency `<optional>true</optional>` cho từng engine |
 | `db-optz-spring-boot-starter` | Starter Spring Boot 3 thuần kernel (`db-optz-kernel` + `db-optz-micrometer`; `DbOptzKernelAutoConfiguration` + `DbOptzSqlAutoConfiguration` tùy chọn + `DbOptzMongoAutoConfiguration` tùy chọn), tự phát hiện `RulePack`/`MongoRulePack`, `/actuator/dboptz` hợp nhất, AOP `@DbOptzBypass`, tự unwrap Flyway/Liquibase |
@@ -385,13 +402,22 @@ FindingPublisher publisher = new FindingPublisher(
 DataSource guardedDs = new SmartDataSourceProxy(rawDs, engine, publisher);
 ```
 
-#### Rewrite SQL an toàn (`SafeSqlRewriter`)
+#### Rewrite SQL an toàn (`SafeSqlRewriter` — 11 phép biến đổi chứng minh toán học)
 
-Kiểm chứng vi sai trên PostgreSQL thật (`DifferentialRewriteIT`):
-- Mở rộng `SELECT *` / `alias.*` đúng thứ tự `attnum` khi biết đầy đủ `SchemaMetadata`.
-- Chuyển `NOT IN` -> `NOT EXISTS` chỉ khi cả 2 vế đều `NOT NULL` và không có `OUTER JOIN`.
-- Gom chuỗi `col = v1 OR col = v2 ...` thành `col IN (v1, v2, ...)`.
-- Xóa `ORDER BY` thừa trong subquery (giữ nguyên khi có `LIMIT`/`OFFSET`, `DISTINCT`, `FOR UPDATE`, tham số `?`, hoặc `string_agg`/`array_agg`).
+Kiểm chứng vi sai trên PostgreSQL thật (`DifferentialRewriteIT`), bảo toàn tuyệt đối 3VL (`NULL`),
+số lượng dòng trùng lặp (bag cardinality), nhãn cột đầu ra và thứ tự vị trí `?` JDBC (có trần đệ
+quy `64` và cơ chế fail-safe):
+- `SELECT_STAR_EXPANSION`: mở rộng `SELECT *` / `alias.*` đúng thứ tự `attnum` khi biết đầy đủ `SchemaMetadata`.
+- `NOT_IN_TO_NOT_EXISTS`: chuyển `NOT IN` -> `NOT EXISTS` chỉ khi cả 2 vế đều `NOT NULL` và không có `OUTER JOIN`.
+- `OR_CHAIN_TO_IN`: gom chuỗi `col = v1 OR col = v2 ...` thành `col IN (v1, v2, ...)`.
+- `REDUNDANT_SUBQUERY_ORDER_BY`: xóa `ORDER BY` thừa trong subquery (giữ nguyên khi có `LIMIT`/`OFFSET`, `DISTINCT`, `FOR UPDATE`, tham số `?`, hoặc `string_agg`/`array_agg`).
+- `SCALAR_COUNT_TO_EXISTS` *(từ 0.6.0)*: chuyển `(SELECT COUNT(*)/COUNT(1) FROM ...) > 0` / `= 0` (không `GROUP BY`/`HAVING`) thành `[NOT] EXISTS (SELECT 1 FROM ...)`.
+- `COALESCE_NOT_NULL_ELIMINATION` *(từ 0.6.0)*: rút gọn `COALESCE(col, fallback...)` -> `col` trên cột `NOT NULL` ngoài nhánh nullable của outer join (cấm `?`, cấm hàm/subquery, kiểm tra chặt biên kiểu tránh thu hẹp `bigint`/`integer`, giữ nguyên nhãn cột `SELECT` chưa đặt alias).
+- `SARGABLE_DATE_FUNC_REWRITE` *(từ 0.6.0)*: chuyển `EXTRACT(YEAR FROM d) = YYYY` (`date`/`timestamp without time zone`) và `DATE_TRUNC('day'|'month'|'year', ts) = <00:00:00>` (chỉ `timestamp without time zone` — **cấm tuyệt đối trên `timestamptz`** và các hàm PG tự ép sang `timestamptz`) thành khoảng nửa mở `[start, end)`.
+- `REDUNDANT_DISTINCT_ELIMINATION` *(từ 0.6.0)*: xóa `SELECT DISTINCT` khi cột chiếu phủ `PK` hoặc `UNIQUE` (`NOT NULL` / PG 15+ `NULLS NOT DISTINCT`) trên 1 bảng hoặc chuỗi equi-join 1:1/N:1 (bỏ qua `DISTINCT ON` và SRF).
+- `UNION_TO_UNION_ALL_DISJOINT` *(từ 0.6.0)*: chuyển `UNION` -> `UNION ALL` chỉ khi chứng minh **đồng thời** tính duy nhất nội nhánh (intra-branch) và tách rời liên nhánh (inter-branch).
+- `HAVING_PUSHDOWN_TO_WHERE` *(từ 0.6.0)*: đẩy nhánh `AND` phi-aggregate trong `HAVING` thuộc cột `GROUP BY` thường lên `WHERE` (bọc ngoặc `OR`, bỏ qua `GROUPING SETS`/`ROLLUP`/`CUBE` và tham số `?`).
+- `LEFT_JOIN_TO_INNER_JOIN` *(từ 0.6.0)*: chuyển `LEFT JOIN` -> `INNER JOIN` khi `WHERE` có nhánh `AND` ngoài cùng strictly null-rejecting trên bảng phải (bỏ qua `IS NULL`, `COALESCE`, `IS DISTINCT FROM`, `OR`, và `NOT IN (SELECT ...)`).
 
 ```java
 SafeSqlRewriter rewriter = new SafeSqlRewriter();
@@ -432,10 +458,10 @@ Xem chi tiết từng luật, mức độ và cấu hình tại [docs/rules.md](
 |---|---|
 | **Core Guards (`GUARD`)** | `GUARD_MULTI_STATEMENT`, `GUARD_READ_ONLY`, `GUARD_TABLE_COLUMN_ALLOWLIST`, `GUARD_WRITE_WITHOUT_WHERE` |
 | **Core Lints (`LINT`)** | `LINT_SELECT_STAR`, `LINT_LEADING_WILDCARD`, `LINT_LARGE_OFFSET`, `LINT_FUNCTION_ON_INDEXED_COLUMN`, `LINT_IMPLICIT_TYPE_CAST`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST` |
-| **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `GUARD_LONG_TRANSACTION` |
-| **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS` |
-| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
-| **MongoDB NoSQL (`db-optz-mongo`)** | [11 Luật MongoDB](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT` |
+| **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `LINT_PLAN_CACHE_IN_LIST_THRASHING`, `GUARD_LONG_TRANSACTION` |
+| **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS`, `EXPLAIN_DISK_SPILL_RISK`, `OPT_COVERING_INDEX_OPPORTUNITY` |
+| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`), [Query Optimizer](packs/optimizer/README.md) (17 luật SQL + 6 luật MongoDB chuyên sâu) |
+| **MongoDB NoSQL (`db-optz-mongo`)** | [13 Luật MongoDB](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT`, `MONGO_OPT_ESR_VIOLATION`, `MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` |
 
 ---
 
@@ -471,6 +497,6 @@ Yêu cầu **Java 17+**:
 
 ## Tài liệu & Quản trị mã nguồn mở
 
-- [Danh sách Rule](docs/rules.md) • [Ranh giới bảo mật](docs/limitations.md)
+- [Danh sách Rule](docs/rules.md) • [Hướng dẫn Tối ưu Truy vấn](docs/query-optimization.md) • [Ranh giới bảo mật](docs/limitations.md)
 - [Observability, Metrics & Cảnh báo](docs/observability.md) • [Playbook triển khai Production](docs/rollout-playbook.md)
 - [Changelog](CHANGELOG.md) • [Chính sách bảo mật](SECURITY.md) • [Hướng dẫn đóng góp](CONTRIBUTING.md) • [Giấy phép Apache-2.0](LICENSE)

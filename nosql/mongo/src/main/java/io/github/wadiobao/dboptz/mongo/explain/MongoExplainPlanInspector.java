@@ -1,5 +1,7 @@
 package io.github.wadiobao.dboptz.mongo.explain;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
@@ -16,16 +18,46 @@ import org.bson.BsonValue;
 public final class MongoExplainPlanInspector {
 
     private static final int MAX_PLAN_DEPTH = 48;
+    private static final int MAX_PLAN_NODES = 2_048;
 
     private MongoExplainPlanInspector() {
     }
 
-    /** Normalized signals extracted from a MongoDB {@code QUERY_PLANNER} explain document. */
-    public record ExplainSignals(boolean hasCollscan, boolean hasInMemorySort) {
-        public static final ExplainSignals CLEAN = new ExplainSignals(false, false);
+    /**
+     * Normalized signals extracted from a MongoDB {@code QUERY_PLANNER} explain document.
+     *
+     * @param hasCollscan          {@code true} when a full collection scan ({@code COLLSCAN}) is chosen
+     * @param hasInMemorySort      {@code true} when a blocking in-memory {@code SORT} stage is required
+     * @param hasFetchOverIxscan   {@code true} when a filter-less {@code FETCH} stage sits over an {@code IXSCAN}
+     * @param hasProjectionCovered {@code true} when MongoDB satisfies the query purely from the index
+     *                             ({@code PROJECTION_COVERED})
+     * @param ixscanMultiKey       {@code true} when the winning {@code IXSCAN} uses a multikey (array) index,
+     *                             which can never satisfy a covered query even with {@code _id: 0}
+     * @param ixscanKeyPattern     ordered {@code keyPattern} of the winning {@code IXSCAN} stage (empty if none)
+     */
+    public record ExplainSignals(
+            boolean hasCollscan,
+            boolean hasInMemorySort,
+            boolean hasFetchOverIxscan,
+            boolean hasProjectionCovered,
+            boolean ixscanMultiKey,
+            Map<String, Integer> ixscanKeyPattern) {
+
+        public static final ExplainSignals CLEAN = new ExplainSignals(false, false, false, false, false, Map.of());
+
+        public ExplainSignals {
+            ixscanKeyPattern = ixscanKeyPattern == null || ixscanKeyPattern.isEmpty()
+                    ? Map.of()
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(ixscanKeyPattern));
+        }
+
+        /** Backward-compatible 2-arg constructor (v0.5.0). */
+        public ExplainSignals(boolean hasCollscan, boolean hasInMemorySort) {
+            this(hasCollscan, hasInMemorySort, false, false, false, Map.of());
+        }
     }
 
-    /** Inspects a MongoDB explain result document for {@code COLLSCAN} and blocking in-memory {@code SORT}. */
+    /** Inspects a MongoDB explain result document for {@code COLLSCAN}, {@code SORT}, {@code IXSCAN} key order, and covered-query signals. */
     public static ExplainSignals inspect(BsonDocument explainDoc) {
         if (explainDoc == null || explainDoc.isEmpty()) {
             return ExplainSignals.CLEAN;
@@ -57,7 +89,13 @@ public final class MongoExplainPlanInspector {
             }
         }
 
-        return new ExplainSignals(state.collscan, state.inMemorySort);
+        return new ExplainSignals(
+                state.collscan,
+                state.inMemorySort,
+                state.fetchOverIxscan,
+                state.projectionCovered,
+                state.ixscanMultiKey,
+                state.ixscanKeyPattern == null ? Map.of() : state.ixscanKeyPattern);
     }
 
     private static void inspectStagesArray(BsonArray stages, int depth, State state) {
@@ -92,7 +130,7 @@ public final class MongoExplainPlanInspector {
     }
 
     private static void inspectPlanNode(BsonDocument node, int depth, State state) {
-        if (node == null || depth > MAX_PLAN_DEPTH) {
+        if (node == null || depth > MAX_PLAN_DEPTH || !state.consumeNode()) {
             return;
         }
 
@@ -107,6 +145,46 @@ public final class MongoExplainPlanInspector {
                 state.collscan = true;
             } else if ("SORT".equalsIgnoreCase(stage) || "SORT_DEFAULT".equalsIgnoreCase(stage)) {
                 state.inMemorySort = true;
+            } else if ("PROJECTION_COVERED".equalsIgnoreCase(stage)) {
+                state.projectionCovered = true;
+            } else if ("FETCH".equalsIgnoreCase(stage)) {
+                boolean hasResidualFilter = node.containsKey("filter")
+                        && node.get("filter").isDocument()
+                        && !node.getDocument("filter").isEmpty();
+                if (!hasResidualFilter
+                        && node.containsKey("inputStage")
+                        && node.get("inputStage").isDocument()
+                        && containsIxscan(node.getDocument("inputStage"), 0)) {
+                    state.fetchOverIxscan = true;
+                }
+            } else if ("IXSCAN".equalsIgnoreCase(stage)) {
+                if (node.containsKey("isMultiKey")
+                        && node.get("isMultiKey").isBoolean()
+                        && node.getBoolean("isMultiKey").getValue()) {
+                    state.ixscanMultiKey = true;
+                }
+                if (state.ixscanKeyPattern == null
+                        && node.containsKey("keyPattern")
+                        && node.get("keyPattern").isDocument()) {
+                    LinkedHashMap<String, Integer> keys = new LinkedHashMap<>();
+                    boolean nonBtreeKey = false;
+                    for (Map.Entry<String, BsonValue> e : node.getDocument("keyPattern").entrySet()) {
+                        if (e.getKey() == null) {
+                            continue;
+                        }
+                        if (e.getValue().isNumber()) {
+                            keys.put(e.getKey(), e.getValue().asNumber().intValue() < 0 ? -1 : 1);
+                        } else {
+                            // Non-numeric keyPattern entries (e.g. "hashed", "2dsphere", "text") cannot
+                            // satisfy B-tree ESR ordering or covered projections.
+                            nonBtreeKey = true;
+                            break;
+                        }
+                    }
+                    if (!nonBtreeKey && !keys.isEmpty()) {
+                        state.ixscanKeyPattern = keys;
+                    }
+                }
             }
         }
 
@@ -141,8 +219,35 @@ public final class MongoExplainPlanInspector {
         }
     }
 
+    private static boolean containsIxscan(BsonDocument node, int depth) {
+        if (node == null || depth > 8) {
+            return false;
+        }
+        if (node.containsKey("stage") && node.get("stage").isString()
+                && "IXSCAN".equalsIgnoreCase(node.getString("stage").getValue())) {
+            return true;
+        }
+        if (node.containsKey("inputStage") && node.get("inputStage").isDocument()) {
+            return containsIxscan(node.getDocument("inputStage"), depth + 1);
+        }
+        return false;
+    }
+
     private static final class State {
         boolean collscan;
         boolean inMemorySort;
+        boolean fetchOverIxscan;
+        boolean projectionCovered;
+        boolean ixscanMultiKey;
+        LinkedHashMap<String, Integer> ixscanKeyPattern;
+        int remainingNodes = MAX_PLAN_NODES;
+
+        boolean consumeNode() {
+            if (remainingNodes <= 0) {
+                return false;
+            }
+            remainingNodes--;
+            return true;
+        }
     }
 }

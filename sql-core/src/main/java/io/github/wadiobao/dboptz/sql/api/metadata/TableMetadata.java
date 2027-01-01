@@ -30,9 +30,10 @@ public final class TableMetadata {
     private final Map<String, Set<String>> columnsBySemanticTag;
     private final Set<String> btreeLeadingColumns;
     private final Set<String> indexedColumns;
+    private final boolean partitioned;
 
     /**
-     * Full constructor for table metadata.
+     * Full constructor for table metadata, including partitioned-table flag ({@code relkind = 'p'}).
      *
      * @param schema              normalised lowercase schema name; never {@code null}
      * @param tableName           normalised lowercase table name; never {@code null}
@@ -43,6 +44,10 @@ public final class TableMetadata {
      * @param outgoingForeignKeys foreign keys defined on this table referencing parent tables
      * @param incomingForeignKeys foreign keys on child tables referencing this table
      * @param semanticTags        schema-level {@code @dboptz:*} / {@code @sqloptz:*} semantic tags
+     * @param partitioned         {@code true} when backed by a declarative partitioned parent table
+     *                            ({@code relkind = 'p'}), where {@code CREATE INDEX CONCURRENTLY}
+     *                            is unsupported directly on the parent
+     * @since 0.6.0
      */
     public TableMetadata(
             String schema,
@@ -53,7 +58,8 @@ public final class TableMetadata {
             TableStatsMetadata stats,
             List<ForeignKeyMetadata> outgoingForeignKeys,
             List<ForeignKeyMetadata> incomingForeignKeys,
-            Map<String, String> semanticTags) {
+            Map<String, String> semanticTags,
+            boolean partitioned) {
         this.schema = Objects.requireNonNull(schema, "schema");
         this.tableName = Objects.requireNonNull(tableName, "tableName");
         this.columns = Map.copyOf(columns);
@@ -63,6 +69,7 @@ public final class TableMetadata {
         this.outgoingForeignKeys = outgoingForeignKeys == null ? List.of() : List.copyOf(outgoingForeignKeys);
         this.incomingForeignKeys = incomingForeignKeys == null ? List.of() : List.copyOf(incomingForeignKeys);
         this.semanticTags = semanticTags == null ? Map.of() : Map.copyOf(semanticTags);
+        this.partitioned = partitioned;
 
         Set<String> taggedCols = null;
         Map<String, Set<String>> byTag = null;
@@ -109,6 +116,21 @@ public final class TableMetadata {
         }
         this.btreeLeadingColumns = btreeLeaders == null ? Set.of() : Set.copyOf(btreeLeaders);
         this.indexedColumns = allIndexed == null ? Set.of() : Set.copyOf(allIndexed);
+    }
+
+    /** Backward-compatible 9-arg constructor assuming a non-partitioned table (v0.4.0). */
+    public TableMetadata(
+            String schema,
+            String tableName,
+            Map<String, ColumnMetadata> columns,
+            List<String> columnOrder,
+            List<IndexMetadata> indexes,
+            TableStatsMetadata stats,
+            List<ForeignKeyMetadata> outgoingForeignKeys,
+            List<ForeignKeyMetadata> incomingForeignKeys,
+            Map<String, String> semanticTags) {
+        this(schema, tableName, columns, columnOrder, indexes, stats,
+                outgoingForeignKeys, incomingForeignKeys, semanticTags, false);
     }
 
     /** Backward-compatible 8-arg constructor without semantic tags (v0.3.0). */
@@ -191,6 +213,16 @@ public final class TableMetadata {
     /** Returns schema-level semantic tags parsed from table comments. */
     public Map<String, String> semanticTags() {
         return semanticTags;
+    }
+
+    /**
+     * Returns {@code true} when this table is a declarative partitioned parent table
+     * ({@code relkind = 'p'} in PostgreSQL).
+     *
+     * @since 0.6.0
+     */
+    public boolean partitioned() {
+        return partitioned;
     }
 
     /**
@@ -372,13 +404,14 @@ public final class TableMetadata {
                 && stats.equals(that.stats)
                 && outgoingForeignKeys.equals(that.outgoingForeignKeys)
                 && incomingForeignKeys.equals(that.incomingForeignKeys)
-                && semanticTags.equals(that.semanticTags);
+                && semanticTags.equals(that.semanticTags)
+                && partitioned == that.partitioned;
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(schema, tableName, columns, columnOrder, indexes, stats,
-                outgoingForeignKeys, incomingForeignKeys, semanticTags);
+                outgoingForeignKeys, incomingForeignKeys, semanticTags, partitioned);
     }
 
     @Override
@@ -392,6 +425,7 @@ public final class TableMetadata {
                 + ", outgoingForeignKeys=" + outgoingForeignKeys
                 + ", incomingForeignKeys=" + incomingForeignKeys
                 + ", semanticTags=" + semanticTags
+                + ", partitioned=" + partitioned
                 + "]";
     }
 }

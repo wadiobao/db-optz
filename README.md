@@ -15,7 +15,7 @@
 
 **English** | [Tiếng Việt](README.vi.md)
 
-[Quick Start](#quick-start-2-minutes) • [MongoDB NoSQL](#mongodb-nosql-governance) • [Anti-IDOR](#runtime-anti-idor-across-sql--mongodb) • [Domain Packs](#pluggable-domain-packs) • [Architecture](#architecture--spi-independence) • [Benchmarks](#performance--memory-footprint) • [Rule Reference](docs/rules.md) • [Demo](#full-stack-polyglot-demo)
+[Quick Start](#quick-start-2-minutes) • [Query Optimization](#query-optimization-suite--what-db-optz-optimizes) • [MongoDB NoSQL](#mongodb-nosql-governance) • [Anti-IDOR](#runtime-anti-idor-across-sql--mongodb) • [Domain Packs](#pluggable-domain-packs) • [Architecture](#architecture--spi-independence) • [Benchmarks](#performance--memory-footprint) • [Rule Reference](docs/rules.md) • [Demo](#full-stack-polyglot-demo)
 
 </div>
 
@@ -27,7 +27,7 @@ Most dangerous database bugs slip past static analysis and code review because O
 
 - **Polyglot Fail-Closed Security (SQL & NoSQL):** Blocks unscoped/tautological writes (`1 = 1`, `$or: [..., {$nor: []}]`), multi-statement SQL injection, MongoDB server-side JS (`$where`, `$function`, `$accumulator`), pre-codec BSON DAG/depth DoS, and unparseable syntax *before* a single byte hits PostgreSQL or MongoDB (`GuardViolation`).
 - **Runtime Cross-DB Anti-IDOR (`OptzTenantContext`):** Bind the authenticated tenant once per HTTP request; `db-optz` verifies bound JDBC `?` parameters (including `addBatch()`), PostgreSQL literals (via SHA-256 hashes), and MongoDB BSON filters/inserts/updates in-place with **zero raw literals logged**.
-- **Driver-Exclusive Performance Intelligence:** Catches JDBC implicit type casts (`ParamType` vs `pg_attribute`), composite index leftmost-prefix misses, unindexed foreign keys, unanchored/`i`/`m` MongoDB `$regex`, deep `OFFSET`/`.skip()`, N+1 loops (both SQL & MongoDB), long/`idle in transaction` sessions, and planner-only async `EXPLAIN` (`EXPLAIN (FORMAT JSON)` on PostgreSQL + 5-gate `QUERY_PLANNER` across Classic/SBE/Sharded/Aggregate on MongoDB 5–8).
+- **Driver-Exclusive Performance Intelligence:** Catches non-sargable arithmetic/casts (`price * 2 > ?`, `id::text = ?`), JDBC parameter & cross-family JOIN-key implicit type casts (`ParamType` & `JoinKeyPair` vs `pg_attribute`), composite index leftmost-prefix misses, unindexed foreign keys, `IN`-list plan-cache thrashing (`LINT_PLAN_CACHE_IN_LIST_THRASHING`), unanchored/`i`/`m` MongoDB `$regex`, deep `OFFSET`/`.skip()`, N+1 loops (both SQL & MongoDB), long/`idle in transaction` sessions, and planner-only async `EXPLAIN` (`EXPLAIN (FORMAT JSON)` on PostgreSQL with ESR/covering `INCLUDE` DDL synthesis & `work_mem` disk-spill detection + 5-gate `QUERY_PLANNER` across Classic/SBE/Sharded/Aggregate with ESR & covered `_id: 0` advice on MongoDB 5–8).
 - **Zero-Literal Observability & Unified Live Control Plane:** Emits only SHA-256 query/BSON shape fingerprints (PCI-DSS/GDPR safe), structured SIEM JSON audit streams, and one unified `/actuator/dboptz` kill-switch / dry-run / per-rule override endpoint covering **both SQL and MongoDB** (write mutations disabled by default via `db-optz.actuator.allow-write=false`).
 - **Microkernel + Pluggable Domain Packs:** Drop in [Multi-Tenant SaaS](packs/saas/README.md), [AI / Text-to-SQL Sandbox](packs/ai-sandbox/README.md), [Fintech](packs/fintech/README.md), and [MongoDB NoSQL](nosql/mongo/README.md) — plus Shift-Left CI enforcement with `@AssertDbOptzClean` (`db-optz-junit`).
 
@@ -36,7 +36,7 @@ flowchart LR
     App["Spring Boot / Java App\n(OptzTenantContext · OptzBypass)"] --> SQLP["SmartDataSourceProxy\n(JDBC · ~1.7 µs)"]
     App --> MongoP["SmartMongoClientProxy\n(5-Tier Lazy Gate)"]
     SQLP --> SQLE["SQL RuleEngine + Packs\n+ Per-Connection N+1 / Tx"]
-    MongoP --> MongoE["MongoRuleEngine (8 Core + Packs)\n+ Pre-Codec DoS + BSON Shape"]
+    MongoP --> MongoE["MongoRuleEngine (10 Core + Packs)\n+ Pre-Codec DoS + BSON Shape"]
     SQLE -->|Blocked| Reject["GuardViolation\n(Before DB · 0 I/O)"]
     MongoE -->|Blocked| Reject
     SQLE -->|Allowed| PG[("PostgreSQL 15–17")]
@@ -58,7 +58,7 @@ flowchart LR
 | **PostgreSQL only** (zero MongoDB) | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` |
 | **MongoDB only** (zero SQL / JSqlParser) | `db-optz-spring-boot-starter` + `db-optz-mongo` |
 | **Polyglot (PostgreSQL + MongoDB)** | `db-optz-spring-boot-starter` + `db-optz-dialect-postgres` + `db-optz-mongo` |
-| **+ Optional Domain Packs** (auto-discovered via `ServiceLoader`) | `db-optz-pack-saas` (SQL + Mongo), `db-optz-pack-ai-sandbox` (SQL + Mongo), `db-optz-pack-fintech` (SQL) |
+| **+ Optional Domain Packs** (auto-discovered via `ServiceLoader`) | `db-optz-pack-saas` (SQL + Mongo), `db-optz-pack-ai-sandbox` (SQL + Mongo), `db-optz-pack-optimizer` (SQL + Mongo), `db-optz-pack-fintech` (SQL) |
 
 **Maven (PostgreSQL Example)**
 ```xml
@@ -163,6 +163,22 @@ db-optz:
 
 ---
 
+## Query Optimization Suite — What `db-optz` Optimizes
+
+Beyond security firewalls, `db-optz` acts as a **runtime query optimizer advisor & provably-safe SQL rewriter** across **5 optimization pillars** for **PostgreSQL 15–17**, **Hibernate / Spring Data JPA**, and **MongoDB 5–8** — combining single-pass AST/BSON analysis, background catalog/statistics metadata (`pg_index`, `pg_stats`, `SHOW work_mem`), and planner-only async `EXPLAIN`:
+
+| Pillar | PostgreSQL 15–17 & Hibernate/JPA | MongoDB 5–8 |
+|---|---|---|
+| **1. Index Design & ESR DDL Synthesis** | • Catches non-sargable functions/arithmetic/casts (`LOWER(email)`, `price * 2 > ?`, `id::text = ?`), JDBC parameter & cross-family `JOIN` type mismatches, composite leftmost-prefix misses, mixed-direction `ORDER BY` (`ASC, DESC`), `ILIKE` without `pg_trgm`, skewed partial-index candidates (`pg_stats` MCV `< 5%`), and cross-table `OR`.<br>• Auto-synthesizes **ESR (`Equality → Sort → Range`) + Covering `INCLUDE (...)`** `CREATE INDEX CONCURRENTLY` DDL respecting PostgreSQL's 2,704-byte/TOAST limit, HOT-update caveat, 63-byte `NAMEDATALEN`, and partitioned parents (`ON ONLY`). | • Catches unanchored/`i`/`m` `$regex` breaking B-tree bounds, `COLLSCAN`, and in-memory `SORT` over `IXSCAN` (`MONGO_OPT_ESR_VIOLATION`).<br>• Auto-synthesizes `db.<coll>.createIndex(...)` strictly following MongoDB **ESR** (placing multi-value `$in` after `Sort`). |
+| **2. JOIN & Fan-Out Optimization** | • Detects unindexed foreign keys, **multi 1:N fan-out JOINs** (Hibernate 2× `JOIN FETCH` $N \times M$ explosion), non-strict outer-join `WHERE` predicates (`COALESCE`/`CASE` blocking `reduce_outer_joins`), Spring Data `COUNT(DISTINCT)` + `LEFT JOIN` traps, and unused `LEFT JOIN`s. | • Detects `$lookup` on non-`_id` `foreignField` (`MONGO_OPT_UNINDEXED_LOOKUP`) and late root `$match` placed after `$lookup`/`$unwind`/`$group` (`MONGO_OPT_STAGE_ORDER`). |
+| **3. Subquery & CTE Optimization** | • Catches correlated scalar subqueries in `SELECT` (SQL-level N+1 `SubPlan`), nullable `NOT IN (SELECT ...)` 3VL traps, `AS MATERIALIZED` / multi-ref CTE fences, `(SELECT COUNT(*) ...) > 0`, non-aggregate `HAVING`, and deduplicating `UNION`. | • Catches pipeline-only `$lookup` lacking a stage-0 `$match` and `$facet` without a prior `$match` (index-blind fan-out). |
+| **4. Field Selection & Payload Reduction** | • Flags `SELECT *`, **Covering Index opportunities** (`Index Scan` → `Index Only Scan`), **TOAST wide-row columns** (`text`/`jsonb`/`bytea`, `avg_width > 512B`) in multi-row ORM list queries, and redundant `SELECT DISTINCT` (respecting PG 15+ `UNIQUE NULLS NOT DISTINCT`). | • Detects **missing `_id: 0`** preventing `PROJECTION_COVERED` index-only scans (suppressing non-coverable multikey indexes), missing `.projection(...)`, and late `$project` after `$lookup`. |
+| **5. Runtime ORM Killers & Provably-Safe Rewriter** | • Catches **Hibernate `HHH90003004` in-memory pagination**, **N+1 loops**, **`IN`-list plan-cache thrashing** (`>= 10` arities/60s), **deep `OFFSET`** (generating Keyset Pagination templates), long/`idle in transaction` sessions, and **`work_mem` temp-file disk spills** (`EXPLAIN_DISK_SPILL_RISK`).<br>• **`SafeSqlRewriter`** applies **11 mathematically-proven rewrites** (preserving 3VL `NULL`, bag cardinality, column labels, and JDBC `?` order — e.g. `SCALAR_COUNT_TO_EXISTS`, `COALESCE_NOT_NULL_ELIMINATION`, `SARGABLE_DATE_FUNC_REWRITE` on `date`/`timestamp`, `REDUNDANT_DISTINCT_ELIMINATION`, `UNION_TO_UNION_ALL_DISJOINT`, `HAVING_PUSHDOWN_TO_WHERE`, `LEFT_JOIN_TO_INNER_JOIN`). | • Catches deep `.skip(N)` pagination, session/scope **N+1 loops**, and runs 5-gate backpressure `QUERY_PLANNER` explain across Classic, SBE (6–8), Sharded, and Aggregate plans. |
+
+> **Zero-False-Positive Planner Awareness:** Built specifically around modern engine internals — never warns on single-column `ORDER BY col DESC` (free PG backward index scan), single-ref CTEs (auto-inlined in PG 12–17), `int4 = int8` / `varchar = text` JOINs, indexed single-table `BitmapOr`, `timestamptz` date-function rewrites, MongoDB 5–8 `$sort → $match` hoisting, or concise `localField + foreignField + pipeline` `$lookup`. Enable the 23 deep advisory rules anytime via `db-optz-pack-optimizer` (`db-optz.packs.optimizer.enabled: true`) — see [packs/optimizer/README.md](packs/optimizer/README.md).
+
+---
+
 ## MongoDB NoSQL Governance
 
 Add `db-optz-mongo` alongside `db-optz-spring-boot-starter` — **zero SQL, zero `jsqlparser`, zero JDBC** pulled in. Add `db-optz-pack-saas` / `db-optz-pack-ai-sandbox` only if you want Multi-Tenant Anti-IDOR or AI Sandbox guards on MongoDB (auto-discovered via `MongoRulePack` SPI; enabling them in YAML without the pack JAR fails fast at startup):
@@ -241,6 +257,7 @@ Domain rules live in standalone zero-bloat modules (with `<optional>true</option
 | **Multi-Tenant SaaS** | `db-optz-pack-saas` | SQL + MongoDB | `GUARD_TENANT_ISOLATION`, `GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_TENANT_ISOLATION`, `MONGO_GUARD_TENANT_INSERT_REQUIRED` | [packs/saas/README.md](packs/saas/README.md) |
 | **AI / Text-to-Query Sandbox** | `db-optz-pack-ai-sandbox` | SQL + MongoDB | `GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`, `MONGO_GUARD_AI_SANDBOX` | [packs/ai-sandbox/README.md](packs/ai-sandbox/README.md) |
 | **Fintech & Banking** | `db-optz-pack-fintech` | SQL | `GUARD_LEDGER_APPEND_ONLY`, `GUARD_PII_COLUMN_ACCESS` / `LINT_PII_COLUMN_ACCESS`, `GUARD_BALANCE_ATOMIC_UPDATE`, `GUARD_PII_BULK_EXPORT`, `AUDIT_PII_READ` | [packs/fintech/README.md](packs/fintech/README.md) |
+| **Query Optimizer Suite** | `db-optz-pack-optimizer` | SQL + MongoDB | 17 SQL/PG/Hibernate rules (`OPT_MIXED_DIRECTION_ORDER_BY`, `OPT_MULTI_ONE_TO_MANY_FANOUT_JOIN`, `OPT_CORRELATED_SELECT_SUBQUERY`, `OPT_TOAST_COLUMN_IN_LIST_QUERY`, `LINT_HIBERNATE_IN_MEMORY_PAGINATION`, ...) + 6 MongoDB rules (`MONGO_OPT_UNINDEXED_LOOKUP`, `MONGO_OPT_STAGE_ORDER`, `MONGO_OPT_FACET_NO_PRIOR_MATCH`, ...) | [packs/optimizer/README.md](packs/optimizer/README.md) |
 
 ### PostgreSQL Semantic Tagging (`COMMENT ON TABLE / COLUMN`)
 
@@ -267,7 +284,7 @@ Enable `db-optz.metadata.warmup-tagged-tables: true` to pre-load tagged tables a
 | `db-optz-sql-core` | Dialect-aware SQL AST parser port (`SqlStatementParser`, `SqlParserBackend`), `SqlDialect` SPI (`GenericSqlDialect`), fail-closed `RuleEngine`, universal guard/lint rules, and `SafeSqlRewriter` |
 | `db-optz-jdbc-proxy` | Dialect-agnostic `SmartDataSourceProxy`, non-blocking SWR `JdbcMetadataExtractor` (`MetadataDialect` SPI), `ConnectionTransactionTracker`, and 5-gate `AsyncExplainAnalyzer` (`ExplainDialect` SPI) |
 | `db-optz-dialect-postgres` | PostgreSQL provider for `SqlDialect`, `MetadataDialect` (`pg_catalog` + `@dboptz:*` / `@sqloptz:*` bulk warmup), and `ExplainDialect` (`EXPLAIN (FORMAT JSON)` & PG 16+ `GENERIC_PLAN`), registered via `META-INF/services/` |
-| `db-optz-mongo` | Native NoSQL MongoDB plugin depending solely on `db-optz-kernel` (`SmartMongoClientProxy`, 8 universal guards/lints, `MongoRulePack` SPI, zero-literal BSON analyzer, N+1 tracker, and 5-gate async `QUERY_PLANNER` `COLLSCAN` explain — [nosql/mongo/README.md](nosql/mongo/README.md)) |
+| `db-optz-mongo` | Native NoSQL MongoDB plugin depending solely on `db-optz-kernel` (`SmartMongoClientProxy`, 10 universal guards/lints, `MongoRulePack` SPI, zero-literal BSON analyzer, N+1 tracker, and 5-gate async `QUERY_PLANNER` `COLLSCAN`/ESR/covered explain — [nosql/mongo/README.md](nosql/mongo/README.md)) |
 | `db-optz-micrometer` | Engine-agnostic Micrometer metrics adapter (`MicrometerOptzMetrics`) depending solely on `db-optz-kernel` |
 | `db-optz-pack-*` | Polyglot domain pack plugins (`saas` SQL+Mongo, `ai-sandbox` SQL+Mongo, `fintech` SQL) using `<optional>true</optional>` engine bridges |
 | `db-optz-spring-boot-starter` | Pure-kernel Spring Boot 3 starter (`db-optz-kernel` + `db-optz-micrometer` only; `DbOptzKernelAutoConfiguration` + optional `DbOptzSqlAutoConfiguration` + optional `DbOptzMongoAutoConfiguration`), `RulePack` / `MongoRulePack` discovery, unified `/actuator/dboptz`, AOP `@DbOptzBypass`, Flyway/Liquibase unwrapping |
@@ -385,13 +402,22 @@ FindingPublisher publisher = new FindingPublisher(
 DataSource guardedDs = new SmartDataSourceProxy(rawDs, engine, publisher);
 ```
 
-#### Opt-In Safe SQL Rewriter (`SafeSqlRewriter`)
+#### Opt-In Safe SQL Rewriter (`SafeSqlRewriter` — 11 Provably-Safe Rewrites)
 
-Verified by PostgreSQL differential tests (`DifferentialRewriteIT`):
-- Expands `SELECT *` / `alias.*` in exact `attnum` order when `SchemaMetadata` is complete.
-- Rewrites `NOT IN` -> `NOT EXISTS` only when both sides are proven `NOT NULL` and no `OUTER JOIN` is present.
-- Collapses `col = v1 OR col = v2 ...` into `col IN (v1, v2, ...)`.
-- Strips redundant subquery `ORDER BY` (preserving `LIMIT`/`OFFSET`, `DISTINCT`, `FOR UPDATE`, `?` params, and `string_agg`/`array_agg`).
+Verified by PostgreSQL differential tests (`DifferentialRewriteIT`) preserving SQL 3VL (`NULL`),
+bag cardinality, output column labels, and JDBC `?` positional parameter order (with recursion
+depth cap `64` and fail-safe fallback):
+- `SELECT_STAR_EXPANSION`: expands `SELECT *` / `alias.*` in exact `attnum` order when `SchemaMetadata` is complete.
+- `NOT_IN_TO_NOT_EXISTS`: rewrites `NOT IN` -> `NOT EXISTS` only when both sides are proven `NOT NULL` and no `OUTER JOIN` is present.
+- `OR_CHAIN_TO_IN`: collapses `col = v1 OR col = v2 ...` into `col IN (v1, v2, ...)`.
+- `REDUNDANT_SUBQUERY_ORDER_BY`: strips redundant subquery `ORDER BY` (preserving `LIMIT`/`OFFSET`, `DISTINCT`, `FOR UPDATE`, `?` params, and `string_agg`/`array_agg`).
+- `SCALAR_COUNT_TO_EXISTS` *(since 0.6.0)*: rewrites `(SELECT COUNT(*)/COUNT(1) FROM ...) > 0` / `= 0` (without `GROUP BY`/`HAVING`) into `[NOT] EXISTS (SELECT 1 FROM ...)`.
+- `COALESCE_NOT_NULL_ELIMINATION` *(since 0.6.0)*: simplifies `COALESCE(col, fallback...)` -> `col` on `NOT NULL` columns outside outer-join nullable sides (no `?`, no functions, no type-widening/integer overflow, preserving unaliased `SELECT` labels).
+- `SARGABLE_DATE_FUNC_REWRITE` *(since 0.6.0)*: rewrites `EXTRACT(YEAR FROM d) = YYYY` (`date`/`timestamp without time zone`) and `DATE_TRUNC('day'|'month'|'year', ts) = <midnight>` (`timestamp without time zone` only — **strictly forbidden on `timestamptz`** and PG implicit-tz casts) into half-open `[start, end)` ranges.
+- `REDUNDANT_DISTINCT_ELIMINATION` *(since 0.6.0)*: strips `SELECT DISTINCT` when projected columns cover a `PK` or `NOT NULL` / PG 15+ `UNIQUE NULLS NOT DISTINCT` key on a single table or 1:1/N:1 unique equi-join chain (never `DISTINCT ON` or SRFs).
+- `UNION_TO_UNION_ALL_DISJOINT` *(since 0.6.0)*: converts `UNION` -> `UNION ALL` only when **both** intra-branch uniqueness and inter-branch disjointness are mathematically proven.
+- `HAVING_PUSHDOWN_TO_WHERE` *(since 0.6.0)*: pushes literal-only non-aggregate `HAVING` conjuncts on plain `GROUP BY` columns into `WHERE` (parenthesizing `OR`, skipping `GROUPING SETS`/`ROLLUP`/`CUBE` and JDBC `?` params).
+- `LEFT_JOIN_TO_INNER_JOIN` *(since 0.6.0)*: converts `LEFT JOIN` -> `INNER JOIN` on top-level `AND` strictly null-rejecting `WHERE` predicates (never `IS NULL`, `COALESCE`, `IS DISTINCT FROM`, `OR`, or `NOT IN (SELECT ...)`).
 
 ```java
 SafeSqlRewriter rewriter = new SafeSqlRewriter();
@@ -432,10 +458,10 @@ See [docs/rules.md](docs/rules.md) for full rule semantics, modes, and configura
 |---|---|
 | **Core Guards (`GUARD`)** | `GUARD_MULTI_STATEMENT`, `GUARD_READ_ONLY`, `GUARD_TABLE_COLUMN_ALLOWLIST`, `GUARD_WRITE_WITHOUT_WHERE` |
 | **Core Lints (`LINT`)** | `LINT_SELECT_STAR`, `LINT_LEADING_WILDCARD`, `LINT_LARGE_OFFSET`, `LINT_FUNCTION_ON_INDEXED_COLUMN`, `LINT_IMPLICIT_TYPE_CAST`, `LINT_INDEX_LEFTMOST_PREFIX`, `LINT_UNBOUNDED_SELECT`, `LINT_UNINDEXED_FOREIGN_KEY`, `LINT_LARGE_IN_LIST` |
-| **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `GUARD_LONG_TRANSACTION` |
-| **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS` |
-| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`) |
-| **MongoDB NoSQL (`db-optz-mongo`)** | [11 MongoDB Rules](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT` |
+| **JDBC Lifecycle** | `LINT_N_PLUS_ONE`, `LINT_PLAN_CACHE_IN_LIST_THRASHING`, `GUARD_LONG_TRANSACTION` |
+| **Async EXPLAIN** | `EXPLAIN_SEQ_SCAN`, `EXPLAIN_HIGH_COST_SORT`, `EXPLAIN_NESTED_LOOP_HIGH_ROWS`, `EXPLAIN_INEFFICIENT_INDEX_FILTER`, `EXPLAIN_STALE_STATS`, `EXPLAIN_DISK_SPILL_RISK`, `OPT_COVERING_INDEX_OPPORTUNITY` |
+| **Domain Packs** | [Fintech](packs/fintech/README.md) (`GUARD_LEDGER_APPEND_ONLY`, `PII`), [SaaS](packs/saas/README.md) (`GUARD_TENANT_ISOLATION` + Anti-IDOR, `GUARD_TENANT_INSERT_REQUIRED`), [AI Sandbox](packs/ai-sandbox/README.md) (`GUARD_AI_SANDBOX`, `GUARD_COMPLEXITY_BUDGET`), [Query Optimizer](packs/optimizer/README.md) (17 SQL + 6 MongoDB deep advisory rules) |
+| **MongoDB NoSQL (`db-optz-mongo`)** | [13 MongoDB Rules](nosql/mongo/README.md): `MONGO_GUARD_EMPTY_FILTER_WRITE`, `MONGO_GUARD_NO_SERVER_JS`, `MONGO_GUARD_TENANT_ISOLATION` (+ Anti-IDOR), `MONGO_GUARD_TENANT_INSERT_REQUIRED`, `MONGO_GUARD_READ_ONLY`, `MONGO_GUARD_AI_SANDBOX`, `MONGO_LINT_UNANCHORED_REGEX`, `MONGO_LINT_LARGE_SKIP`, `MONGO_LINT_N_PLUS_ONE`, `MONGO_LINT_COLLSCAN`, `MONGO_LINT_IN_MEMORY_SORT`, `MONGO_OPT_ESR_VIOLATION`, `MONGO_OPT_UNCOVERED_MISSING_ID_EXCLUSION` |
 
 ---
 
@@ -471,6 +497,6 @@ Requires **Java 17+**:
 
 ## Documentation & Governance
 
-- [Rule Reference](docs/rules.md) • [Security Limitations](docs/limitations.md)
+- [Rule Reference](docs/rules.md) • [Query Optimization Guide](docs/query-optimization.md) • [Security Limitations](docs/limitations.md)
 - [Observability, Metrics & Alerting](docs/observability.md) • [Production Rollout Playbook](docs/rollout-playbook.md)
 - [Changelog](CHANGELOG.md) • [Security Policy](SECURITY.md) • [Contributing](CONTRIBUTING.md) • [Apache-2.0 License](LICENSE)

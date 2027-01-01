@@ -40,6 +40,9 @@ import java.util.Set;
  * @param invokedFunctionsOverflow    {@code true} if the statement invoked more distinct functions
  *                                    than the bounded {@code invokedFunctions} cap (fail-closed
  *                                    signal for AI sandboxes)
+ * @param unionDistinctCount          number of deduplicating {@code UNION} (non-{@code ALL}) operations
+ * @param correlatedSubqueryCount     number of scalar subqueries in {@code SELECT} lists referencing outer aliases
+ * @param materializedCteCount        number of CTE definitions explicitly marked {@code AS MATERIALIZED}
  * @since 0.4.0
  */
 public record QueryComplexity(
@@ -59,7 +62,10 @@ public record QueryComplexity(
         int setOperationCount,
         Set<String> invokedFunctions,
         boolean hasDynamicOrUnboundedOffset,
-        boolean invokedFunctionsOverflow) {
+        boolean invokedFunctionsOverflow,
+        int unionDistinctCount,
+        int correlatedSubqueryCount,
+        int materializedCteCount) {
 
     public QueryComplexity {
         invokedFunctions = invokedFunctions == null || invokedFunctions.isEmpty()
@@ -68,7 +74,34 @@ public record QueryComplexity(
 
     /** Neutral complexity summary for non-SELECT or empty statements. */
     public static final QueryComplexity EMPTY = new QueryComplexity(
-            null, false, null, false, false, 0, false, 0, 0, false, false, false, false, 0, Set.of(), false, false);
+            null, false, null, false, false, 0, false, 0, 0, false, false, false, false, 0,
+            Set.of(), false, false, 0, 0, 0);
+
+    /** Backward-compatible 17-arg constructor (v0.5.0). */
+    public QueryComplexity(
+            Long maxLimit,
+            boolean hasParameterizedLimit,
+            Long outerLimit,
+            boolean outerHasParameterizedLimit,
+            boolean hasUnboundedOrDynamicLimit,
+            int joinCount,
+            boolean hasCartesianJoin,
+            int maxSubqueryDepth,
+            int cteCount,
+            boolean hasRecursiveCte,
+            boolean hasRowLock,
+            boolean hasNowaitOrSkipLocked,
+            boolean hasAmplifyingFunction,
+            int setOperationCount,
+            Set<String> invokedFunctions,
+            boolean hasDynamicOrUnboundedOffset,
+            boolean invokedFunctionsOverflow) {
+        this(maxLimit, hasParameterizedLimit, outerLimit, outerHasParameterizedLimit,
+                hasUnboundedOrDynamicLimit, joinCount, hasCartesianJoin, maxSubqueryDepth,
+                cteCount, hasRecursiveCte, hasRowLock, hasNowaitOrSkipLocked,
+                hasAmplifyingFunction, setOperationCount, invokedFunctions,
+                hasDynamicOrUnboundedOffset, invokedFunctionsOverflow, 0, 0, 0);
+    }
 
     /** Backward-compatible 16-arg constructor (v0.5.0). */
     public QueryComplexity(
@@ -173,6 +206,9 @@ public record QueryComplexity(
                 && setOperationCount == 0
                 && invokedFunctions.isEmpty()
                 && !hasDynamicOrUnboundedOffset
-                && !invokedFunctionsOverflow;
+                && !invokedFunctionsOverflow
+                && unionDistinctCount == 0
+                && correlatedSubqueryCount == 0
+                && materializedCteCount == 0;
     }
 }

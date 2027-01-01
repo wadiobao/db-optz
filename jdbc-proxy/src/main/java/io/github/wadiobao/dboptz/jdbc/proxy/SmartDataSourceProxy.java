@@ -33,6 +33,7 @@ public final class SmartDataSourceProxy implements DataSource {
     private final TransactionMonitorConfig transactionMonitorConfig;
     private final Clock clock;
     private final boolean allowVendorUnwrap;
+    private final InListArityTracker inListArityTracker;
 
     /**
      * Creates a proxy without a {@link FindingPublisher} (blocking still throws exceptions).
@@ -143,6 +144,7 @@ public final class SmartDataSourceProxy implements DataSource {
                 : transactionMonitorConfig;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.allowVendorUnwrap = allowVendorUnwrap;
+        this.inListArityTracker = publisher != null ? new InListArityTracker(engine, publisher, clock) : null;
     }
 
     /**
@@ -167,14 +169,16 @@ public final class SmartDataSourceProxy implements DataSource {
     public Connection getConnection() throws SQLException {
         return JdbcProxyHandlers.wrapConnection(
                 delegate.getConnection(),
-                engine, publisher, explainAnalyzer, transactionMonitorConfig, clock, allowVendorUnwrap);
+                engine, publisher, explainAnalyzer, transactionMonitorConfig, clock, allowVendorUnwrap,
+                inListArityTracker);
     }
 
     @Override
     public Connection getConnection(String username, String password) throws SQLException {
         return JdbcProxyHandlers.wrapConnection(
                 delegate.getConnection(username, password),
-                engine, publisher, explainAnalyzer, transactionMonitorConfig, clock, allowVendorUnwrap);
+                engine, publisher, explainAnalyzer, transactionMonitorConfig, clock, allowVendorUnwrap,
+                inListArityTracker);
     }
 
     @Override
