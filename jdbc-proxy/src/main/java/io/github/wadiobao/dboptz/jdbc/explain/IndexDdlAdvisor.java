@@ -9,6 +9,7 @@ import io.github.wadiobao.dboptz.sql.api.StatementInfo;
 import io.github.wadiobao.dboptz.sql.api.metadata.ColumnMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.IndexMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -56,7 +57,20 @@ public final class IndexDdlAdvisor {
 
     private static final Set<String> UNSAFE_INCLUDE_TYPES = Set.of(
             "text", "jsonb", "json", "bytea", "xml", "tsvector", "tsquery",
-            "geometry", "geography", "citext", "character varying", "varchar");
+            "geometry", "geography", "citext", "character varying", "varchar",
+            "character", "char", "bpchar", "bit", "bit varying", "varbit");
+
+    private static final Set<String> PG_RESERVED_KEYWORDS = Set.of(
+            "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
+            "both", "case", "cast", "check", "collate", "column", "constraint", "create",
+            "current_catalog", "current_date", "current_role", "current_time", "current_timestamp",
+            "current_user", "default", "deferrable", "desc", "distinct", "do", "else", "end",
+            "except", "false", "fetch", "for", "foreign", "from", "grant", "group", "having",
+            "in", "initially", "intersect", "into", "lateral", "leading", "limit", "localtime",
+            "localtimestamp", "not", "null", "offset", "on", "only", "or", "order", "placing",
+            "primary", "references", "returning", "select", "session_user", "some", "symmetric",
+            "table", "then", "to", "trailing", "true", "union", "unique", "user", "using",
+            "variadic", "when", "where", "window", "with");
 
     private IndexDdlAdvisor() {
     }
@@ -139,7 +153,7 @@ public final class IndexDdlAdvisor {
             if (keySpecs.size() >= MAX_KEY_COLUMNS) {
                 break;
             }
-            keySpecs.putIfAbsent(col, col);
+            keySpecs.putIfAbsent(col, formatSqlIdent(col));
         }
         for (OrderByItem item : relOrderItems) {
             if (keySpecs.size() >= MAX_KEY_COLUMNS) {
@@ -152,7 +166,7 @@ public final class IndexDdlAdvisor {
             if (keySpecs.size() >= MAX_KEY_COLUMNS) {
                 break;
             }
-            keySpecs.putIfAbsent(col, col);
+            keySpecs.putIfAbsent(col, formatSqlIdent(col));
         }
 
         if (keySpecs.isEmpty()) {
@@ -204,7 +218,7 @@ public final class IndexDdlAdvisor {
         }
 
         IndexMetadata existing = findMatchingBtreeIndex(tableMeta, indexName);
-        if (existing == null || existing.partial() || existing.columns().isEmpty()) {
+        if (existing == null || existing.partial() || existing.leadingKeyIsExpression() || existing.columns().isEmpty()) {
             return Optional.empty();
         }
 
@@ -236,7 +250,13 @@ public final class IndexDdlAdvisor {
             return Optional.empty();
         }
 
-        List<String> mergedIncludes = new ArrayList<>(existing.includedColumns());
+        List<String> mergedIncludes = new ArrayList<>();
+        for (String existingInc : existing.includedColumns()) {
+            String safeInc = normalizeIdent(existingInc);
+            if (!safeInc.isEmpty() && !mergedIncludes.contains(safeInc)) {
+                mergedIncludes.add(safeInc);
+            }
+        }
         for (String col : missing) {
             if (!mergedIncludes.contains(col)) {
                 mergedIncludes.add(col);
@@ -246,13 +266,19 @@ public final class IndexDdlAdvisor {
             return Optional.empty();
         }
 
+        List<String> sanitizedKeyCols = new ArrayList<>(existing.columns().size());
         List<String> existingKeySpecs = new ArrayList<>(existing.columns().size());
         for (int i = 0; i < existing.columns().size(); i++) {
-            String col = existing.columns().get(i);
-            existingKeySpecs.add(existing.isKeyDescending(i) ? col + " DESC" : col);
+            String safeCol = normalizeIdent(existing.columns().get(i));
+            if (safeCol.isEmpty()) {
+                return Optional.empty();
+            }
+            sanitizedKeyCols.add(safeCol);
+            String formattedCol = formatSqlIdent(safeCol);
+            existingKeySpecs.add(existing.isKeyDescending(i) ? formattedCol + " DESC" : formattedCol);
         }
         String ddl = formatCreateIndexDdl(
-                normRel, existing.columns(), existingKeySpecs, mergedIncludes, tableMeta, true);
+                normRel, sanitizedKeyCols, existingKeySpecs, mergedIncludes, tableMeta, true);
         return Optional.of(ddl);
     }
 
@@ -274,9 +300,10 @@ public final class IndexDdlAdvisor {
         }
         int paren = raw.indexOf('(');
         String base = paren > 0 ? raw.substring(0, paren).trim() : raw;
-        if ("character varying".equals(base) || "varchar".equals(base)) {
+        if ("character varying".equals(base) || "varchar".equals(base)
+                || "character".equals(base) || "char".equals(base) || "bpchar".equals(base)) {
             if (paren < 0) {
-                return false; // unbounded varchar
+                return false; // unbounded varchar / char
             }
             int close = raw.indexOf(')', paren + 1);
             if (close < 0) {
@@ -293,7 +320,7 @@ public final class IndexDdlAdvisor {
     }
 
     /**
-     * Builds a valid PostgreSQL index identifier strictly &lt;= 63 ASCII bytes
+     * Builds a valid PostgreSQL index identifier strictly &lt;= 63 UTF-8 bytes
      * ({@code NAMEDATALEN - 1}), appending a deterministic 8-hex-char SHA-256 suffix when truncated.
      */
     public static String buildBoundedIndexName(String relation, List<String> keyCols, boolean covering) {
@@ -305,11 +332,24 @@ public final class IndexDdlAdvisor {
             sb.append("_cov");
         }
         String full = sb.toString();
-        if (full.length() <= PG_MAX_IDENT_BYTES) {
+        if (full.getBytes(StandardCharsets.UTF_8).length <= PG_MAX_IDENT_BYTES) {
             return full;
         }
         String suffix = "_" + Fingerprints.hash(full).substring(0, 8);
-        return full.substring(0, PG_MAX_IDENT_BYTES - suffix.length()) + suffix;
+        int maxPrefixBytes = PG_MAX_IDENT_BYTES - suffix.length();
+        StringBuilder prefix = new StringBuilder(maxPrefixBytes);
+        int byteCount = 0;
+        for (int i = 0; i < full.length(); ) {
+            int cp = full.codePointAt(i);
+            int charBytes = cp <= 0x7F ? 1 : (cp <= 0x7FF ? 2 : (cp <= 0xFFFF ? 3 : 4));
+            if (byteCount + charBytes > maxPrefixBytes) {
+                break;
+            }
+            prefix.appendCodePoint(cp);
+            byteCount += charBytes;
+            i += Character.charCount(cp);
+        }
+        return prefix + suffix;
     }
 
     private static String formatCreateIndexDdl(
@@ -320,22 +360,37 @@ public final class IndexDdlAdvisor {
             TableMetadata tableMeta,
             boolean isPostgres) {
         String idxName = buildBoundedIndexName(relation, keyColNames, !includeCols.isEmpty());
+        String formattedRel = formatSqlIdent(relation);
         String keys = String.join(", ", keySpecs);
-        String includeClause = includeCols.isEmpty() ? "" : " INCLUDE (" + String.join(", ", includeCols) + ")";
+        String includeClause = "";
+        if (!includeCols.isEmpty()) {
+            List<String> formattedIncludes = new ArrayList<>(includeCols.size());
+            for (String inc : includeCols) {
+                formattedIncludes.add(formatSqlIdent(inc));
+            }
+            includeClause = " INCLUDE (" + String.join(", ", formattedIncludes) + ")";
+        }
         String hotNote = includeCols.isEmpty()
                 ? ""
                 : " (avoid INCLUDE on frequently updated columns to preserve PostgreSQL HOT updates)";
 
         if (isPostgres) {
             if (tableMeta != null && tableMeta.partitioned()) {
-                return "CREATE INDEX " + idxName + " ON ONLY " + relation + " (" + keys + ")" + includeClause
+                return "CREATE INDEX " + idxName + " ON ONLY " + formattedRel + " (" + keys + ")" + includeClause
                         + "; -- Partitioned parent: create CONCURRENTLY on each partition then ALTER INDEX "
                         + idxName + " ATTACH PARTITION ..." + hotNote;
             }
-            return "CREATE INDEX CONCURRENTLY " + idxName + " ON " + relation + " (" + keys + ")"
+            return "CREATE INDEX CONCURRENTLY " + idxName + " ON " + formattedRel + " (" + keys + ")"
                     + includeClause + ";" + hotNote;
         }
-        return "CREATE INDEX " + idxName + " ON " + relation + " (" + keys + ");";
+        return "CREATE INDEX " + idxName + " ON " + formattedRel + " (" + keys + ");";
+    }
+
+    private static String formatSqlIdent(String safeIdent) {
+        if (PG_RESERVED_KEYWORDS.contains(safeIdent)) {
+            return "\"" + safeIdent + "\"";
+        }
+        return safeIdent;
     }
 
     private static List<String> collectSafeIncludeCandidates(
@@ -366,7 +421,7 @@ public final class IndexDdlAdvisor {
             boolean checkDirections,
             List<String> includeCols) {
         for (IndexMetadata idx : tableMeta.indexes()) {
-            if (!"btree".equals(idx.accessMethod()) || idx.partial()) {
+            if (!"btree".equals(idx.accessMethod()) || idx.partial() || idx.leadingKeyIsExpression()) {
                 continue;
             }
             if (idx.columns().size() < keyCols.size()) {
@@ -514,10 +569,11 @@ public final class IndexDdlAdvisor {
     }
 
     private static String formatKeySpec(String col, OrderByItem item, boolean emitExplicitDirection) {
+        String formattedCol = formatSqlIdent(col);
         if (!emitExplicitDirection) {
-            return col;
+            return formattedCol;
         }
-        StringBuilder sb = new StringBuilder(col);
+        StringBuilder sb = new StringBuilder(formattedCol);
         sb.append(item.descending() ? " DESC" : " ASC");
         if (item.nullsOrder() == OrderByItem.NullsOrder.FIRST) {
             sb.append(" NULLS FIRST");

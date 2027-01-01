@@ -197,7 +197,49 @@ class IndexDdlAndDiskSpillTest {
                     "SELECT tenant_id, notes FROM orders WHERE tenant_id = ?");
             assertThat(analyzer.analyzePlan(idxScan, toastProj, "fp-toast", 4L * 1024L * 1024L))
                     .noneMatch(f -> f.ruleId().equals(AsyncExplainAnalyzer.RULE_COVERING_INDEX_OPPORTUNITY));
+
+            // 5. H9: Index Scan with residual heap Filter must NOT suggest covering upgrade
+            PlanNode filteredIdxScan = new PlanNode("Index Scan", "orders", 50.0, 12.0, List.of(),
+                    0.1, 16, "idx_orders_tenant", "(status = 'PAID')", "(tenant_id = 1)", null, List.of());
+            assertThat(analyzer.analyzePlan(filteredIdxScan, coverInfo, "fp-filt", 4L * 1024L * 1024L))
+                    .noneMatch(f -> f.ruleId().equals(AsyncExplainAnalyzer.RULE_COVERING_INDEX_OPPORTUNITY));
+
+            // 6. M6: Incremental Sort must NOT trigger full-buffer disk spill, while Hash gets hash-specific advice
+            PlanNode incSort = new PlanNode("Incremental Sort", null, 50_000.0, 4500.0, List.of(seqScan),
+                    4200.0, 100, null, null, null, null, List.of("orders.status"));
+            assertThat(analyzer.analyzePlan(incSort, info, "fp-inc", 4L * 1024L * 1024L))
+                    .noneMatch(f -> f.ruleId().equals(AsyncExplainAnalyzer.RULE_DISK_SPILL_RISK));
+
+            PlanNode hashNode = new PlanNode("Hash", null, 50_000.0, 4500.0, List.of(seqScan),
+                    4200.0, 100, null, null, null, null, List.of());
+            assertThat(analyzer.analyzePlan(hashNode, info, "fp-hash", 4L * 1024L * 1024L))
+                    .anySatisfy(f -> {
+                        assertThat(f.ruleId()).isEqualTo(AsyncExplainAnalyzer.RULE_DISK_SPILL_RISK);
+                        assertThat(f.suggestion()).contains("hash-join build side");
+                    });
         }
+
+        // H9: isSafeIncludeColumn rejects wide char/bpchar/bit and quotes reserved keywords
+        assertThat(IndexDdlAdvisor.isSafeIncludeColumn(new ColumnMetadata("c", "char(2000)", false, Map.of(), 200, Map.of())))
+                .isFalse();
+        assertThat(IndexDdlAdvisor.isSafeIncludeColumn(new ColumnMetadata("c", "bpchar(500)", false, Map.of(), 100, Map.of())))
+                .isFalse();
+        assertThat(IndexDdlAdvisor.isSafeIncludeColumn(new ColumnMetadata("c", "bit(5000)", false, Map.of(), 100, Map.of())))
+                .isFalse();
+        assertThat(IndexDdlAdvisor.isSafeIncludeColumn(new ColumnMetadata("c", "char(16)", false, Map.of(), 16, Map.of())))
+                .isTrue();
+
+        // H9: UTF-8 byte boundary enforcement on NAMEDATALEN (63 bytes)
+        String utf8Name = IndexDdlAdvisor.buildBoundedIndexName(
+                "đơn_hàng_khách_hàng_siêu_dài", List.of("trạng_thái", "ngày_tạo"), true);
+        assertThat(utf8Name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length).isLessThanOrEqualTo(63);
+
+        // H9: Reserved SQL keywords (`order`, `user`) are double-quoted in generated DDL
+        SqlStatementInfo reservedStmt = parser.parse("SELECT \"user\" FROM \"order\" WHERE \"user\" = ?");
+        Optional<String> reservedDdl = IndexDdlAdvisor.suggestEsrIndex(
+                "order", reservedStmt.statements().get(0), null, "postgresql");
+        assertThat(reservedDdl).isPresent();
+        assertThat(reservedDdl.get()).contains("ON \"order\" (\"user\")");
     }
 
     private static DataSource stubDataSource() {

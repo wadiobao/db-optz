@@ -101,8 +101,8 @@ final class InListArityTracker {
             }
         }
         ArityWindow window = windows.computeIfAbsent(templateKey, k -> new ArityWindow(now));
-        int distinctCount = window.record(maxInArity, now, windowMillis);
-        if (distinctCount >= distinctArityThreshold && window.markReportedIfFirst()) {
+        int distinctCount = window.recordAndClaimReport(maxInArity, now, windowMillis, distinctArityThreshold);
+        if (distinctCount >= distinctArityThreshold) {
             String fp = statementFingerprint != null ? statementFingerprint : templateKey;
             String msg = "Plan-cache IN-list thrashing detected: same SQL template executed with "
                     + distinctCount + " distinct IN(...) list sizes within " + (windowMillis / 1_000L)
@@ -141,33 +141,50 @@ final class InListArityTracker {
 
     /**
      * Collapses parenthesised {@code IN (...)} parameter/literal lists into {@code IN (?)} in a
-     * single linear scan (immune to regex ReDoS) while respecting single-quoted string literals.
+     * single linear scan (immune to regex ReDoS) while respecting single-quoted string literals,
+     * PostgreSQL {@code E'...'} backslash-escaped strings, dollar-quoted strings ({@code $$...$$} /
+     * {@code $tag$...$tag$}), double-quoted identifiers, and SQL line/nested block comments.
      */
     static String normalizeInLists(String sql) {
         int len = sql.length();
         StringBuilder out = new StringBuilder(len);
         int i = 0;
-        boolean inSingleQuote = false;
         while (i < len) {
             char c = sql.charAt(i);
-            if (inSingleQuote) {
-                out.append(c);
-                if (c == '\'') {
-                    if (i + 1 < len && sql.charAt(i + 1) == '\'') {
-                        out.append('\'');
-                        i += 2;
-                        continue;
-                    }
-                    inSingleQuote = false;
-                }
-                i++;
+            // PostgreSQL E'...' / e'...' backslash-escaped string literal
+            if ((c == 'E' || c == 'e')
+                    && i + 1 < len && sql.charAt(i + 1) == '\''
+                    && (i == 0 || !isIdentChar(sql.charAt(i - 1)))) {
+                int end = skipEscapedSingleQuoted(sql, i + 1);
+                out.append(sql, i, end);
+                i = end;
                 continue;
             }
+            // Standard '...' SQL string literal
             if (c == '\'') {
-                inSingleQuote = true;
-                out.append(c);
-                i++;
+                int end = skipStandardSingleQuoted(sql, i);
+                out.append(sql, i, end);
+                i = end;
                 continue;
+            }
+            // Double-quoted identifier ("col'name")
+            if (c == '"') {
+                int end = skipDoubleQuoted(sql, i);
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            // PostgreSQL dollar-quoted string ($$...$$ or $tag$...$tag$)
+            if (c == '$') {
+                int tagEnd = matchDollarTagEnd(sql, i);
+                if (tagEnd > i) {
+                    String tag = sql.substring(i, tagEnd + 1);
+                    int close = sql.indexOf(tag, tagEnd + 1);
+                    int end = close < 0 ? len : close + tag.length();
+                    out.append(sql, i, end);
+                    i = end;
+                    continue;
+                }
             }
             // Skip SQL line comments (-- ...\n) and nested block comments (/* ... */) verbatim.
             if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
@@ -178,23 +195,9 @@ final class InListArityTracker {
                 continue;
             }
             if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
-                int start = i;
-                int depth = 1;
-                i += 2;
-                while (i < len && depth > 0) {
-                    char cur = sql.charAt(i);
-                    char next = i + 1 < len ? sql.charAt(i + 1) : '\0';
-                    if (cur == '/' && next == '*') {
-                        depth++;
-                        i += 2;
-                    } else if (cur == '*' && next == '/') {
-                        depth--;
-                        i += 2;
-                    } else {
-                        i++;
-                    }
-                }
-                out.append(sql, start, i);
+                int end = skipBlockComment(sql, i);
+                out.append(sql, i, end);
+                i = end;
                 continue;
             }
             if ((c == 'i' || c == 'I')
@@ -225,33 +228,168 @@ final class InListArityTracker {
     private static int findFlatListClose(String sql, int start) {
         int len = sql.length();
         int i = start;
-        while (i < len && Character.isWhitespace(sql.charAt(i))) {
-            i++;
-        }
-        // Skip subqueries like IN (SELECT ...)
-        if (i + 6 <= len && sql.regionMatches(true, i, "SELECT", 0, 6)
-                && (i + 6 == len || !isIdentChar(sql.charAt(i + 6)))) {
-            return -1;
-        }
-        boolean inQuote = false;
         while (i < len) {
             char c = sql.charAt(i);
-            if (inQuote) {
-                if (c == '\'') {
-                    if (i + 1 < len && sql.charAt(i + 1) == '\'') {
-                        i += 2;
-                        continue;
-                    }
-                    inQuote = false;
+            if (Character.isWhitespace(c)) {
+                i++;
+            } else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                int nl = sql.indexOf('\n', i + 2);
+                i = nl < 0 ? len : nl + 1;
+            } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i = skipBlockComment(sql, i);
+            } else {
+                break;
+            }
+        }
+        // Skip subqueries like IN (SELECT ...) or IN (WITH ...)
+        if ((i + 6 <= len && sql.regionMatches(true, i, "SELECT", 0, 6)
+                && (i + 6 == len || !isIdentChar(sql.charAt(i + 6))))
+                || (i + 4 <= len && sql.regionMatches(true, i, "WITH", 0, 4)
+                        && (i + 4 == len || !isIdentChar(sql.charAt(i + 4))))) {
+            return -1;
+        }
+        while (i < len) {
+            char c = sql.charAt(i);
+            if ((c == 'E' || c == 'e')
+                    && i + 1 < len && sql.charAt(i + 1) == '\''
+                    && (i == 0 || !isIdentChar(sql.charAt(i - 1)))) {
+                i = skipEscapedSingleQuoted(sql, i + 1);
+                continue;
+            }
+            if (c == '\'') {
+                i = skipStandardSingleQuoted(sql, i);
+                continue;
+            }
+            if (c == '"') {
+                i = skipDoubleQuoted(sql, i);
+                continue;
+            }
+            if (c == '$') {
+                int tagEnd = matchDollarTagEnd(sql, i);
+                if (tagEnd > i) {
+                    String tag = sql.substring(i, tagEnd + 1);
+                    int close = sql.indexOf(tag, tagEnd + 1);
+                    i = close < 0 ? len : close + tag.length();
+                    continue;
                 }
-            } else if (c == '\'') {
-                inQuote = true;
-            } else if (c == '(') {
+            }
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                int nl = sql.indexOf('\n', i + 2);
+                i = nl < 0 ? len : nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i = skipBlockComment(sql, i);
+                continue;
+            }
+            if (c == '(') {
                 return -1; // Nested expression or subquery; do not collapse.
-            } else if (c == ')') {
+            }
+            if (c == ')') {
                 return i;
             }
             i++;
+        }
+        return -1;
+    }
+
+    private static int skipStandardSingleQuoted(String sql, int openQuoteIdx) {
+        int len = sql.length();
+        int i = openQuoteIdx + 1;
+        while (i < len) {
+            if (sql.charAt(i) == '\'') {
+                if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i++;
+        }
+        return len;
+    }
+
+    private static int skipEscapedSingleQuoted(String sql, int openQuoteIdx) {
+        int len = sql.length();
+        int i = openQuoteIdx + 1;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (c == '\\') {
+                i += (i + 1 < len) ? 2 : 1;
+                continue;
+            }
+            if (c == '\'') {
+                if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i++;
+        }
+        return len;
+    }
+
+    private static int skipDoubleQuoted(String sql, int openQuoteIdx) {
+        int len = sql.length();
+        int i = openQuoteIdx + 1;
+        while (i < len) {
+            if (sql.charAt(i) == '"') {
+                if (i + 1 < len && sql.charAt(i + 1) == '"') {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i++;
+        }
+        return len;
+    }
+
+    private static int skipBlockComment(String sql, int startIdx) {
+        int len = sql.length();
+        int depth = 1;
+        int i = startIdx + 2;
+        while (i < len && depth > 0) {
+            char cur = sql.charAt(i);
+            char next = i + 1 < len ? sql.charAt(i + 1) : '\0';
+            if (cur == '/' && next == '*') {
+                depth++;
+                i += 2;
+            } else if (cur == '*' && next == '/') {
+                depth--;
+                i += 2;
+            } else {
+                i++;
+            }
+        }
+        return i;
+    }
+
+    /** Matches {@code $$} or {@code $[A-Za-z_][A-Za-z_0-9]*$}; returns closing {@code '$'} index or {@code -1}. */
+    private static int matchDollarTagEnd(String sql, int dollarIdx) {
+        int len = sql.length();
+        int j = dollarIdx + 1;
+        if (j >= len) {
+            return -1;
+        }
+        if (sql.charAt(j) == '$') {
+            return j;
+        }
+        char first = sql.charAt(j);
+        if (!(Character.isLetter(first) || first == '_')) {
+            return -1;
+        }
+        j++;
+        while (j < len && (j - dollarIdx) <= 64) {
+            char ch = sql.charAt(j);
+            if (ch == '$') {
+                return j;
+            }
+            if (!(Character.isLetterOrDigit(ch) || ch == '_')) {
+                return -1;
+            }
+            j++;
         }
         return -1;
     }
@@ -261,37 +399,63 @@ final class InListArityTracker {
     }
 
     private static final class ArityWindow {
+        private static final int MAX_OVERFLOW_ARITIES = 32;
+
         private long windowStartMillis;
         private long lowBits;
         private long highBits;
+        private int[] overflowArities;
+        private int overflowCount;
         private boolean reported;
 
         ArityWindow(long nowMillis) {
             this.windowStartMillis = nowMillis;
         }
 
-        synchronized int record(int arity, long nowMillis, long windowMillis) {
+        /**
+         * Atomically rolls over an expired window, records {@code arity}, and claims the single
+         * report slot if {@code distinctCount >= threshold} (preventing window-rollover TOCTOU races).
+         * Returns the distinct arity count when this call wins the report slot, or {@code 0} otherwise.
+         */
+        synchronized int recordAndClaimReport(int arity, long nowMillis, long windowMillis, int threshold) {
             if (nowMillis - windowStartMillis >= windowMillis) {
                 windowStartMillis = nowMillis;
                 lowBits = 0L;
                 highBits = 0L;
+                overflowCount = 0;
                 reported = false;
             }
-            int bucket = Math.min(Math.max(arity, 1), 128) - 1;
-            if (bucket < 64) {
-                lowBits |= (1L << bucket);
+            int normalized = Math.max(arity, 1);
+            if (normalized <= 128) {
+                int bucket = normalized - 1;
+                if (bucket < 64) {
+                    lowBits |= (1L << bucket);
+                } else {
+                    highBits |= (1L << (bucket - 64));
+                }
             } else {
-                highBits |= (1L << (bucket - 64));
+                recordOverflowArity(normalized);
             }
-            return Long.bitCount(lowBits) + Long.bitCount(highBits);
+            int distinct = Long.bitCount(lowBits) + Long.bitCount(highBits) + overflowCount;
+            if (distinct >= threshold && !reported) {
+                reported = true;
+                return distinct;
+            }
+            return 0;
         }
 
-        synchronized boolean markReportedIfFirst() {
-            if (reported) {
-                return false;
+        private void recordOverflowArity(int arity) {
+            if (overflowArities == null) {
+                overflowArities = new int[MAX_OVERFLOW_ARITIES];
             }
-            reported = true;
-            return true;
+            for (int i = 0; i < overflowCount; i++) {
+                if (overflowArities[i] == arity) {
+                    return;
+                }
+            }
+            if (overflowCount < overflowArities.length) {
+                overflowArities[overflowCount++] = arity;
+            }
         }
 
         synchronized boolean isExpired(long nowMillis, long windowMillis) {

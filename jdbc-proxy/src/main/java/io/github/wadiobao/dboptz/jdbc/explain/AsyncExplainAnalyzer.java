@@ -588,6 +588,11 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
             String workMemLabel = formatBytes(effectiveWorkMem) + (knownWorkMem > 0L ? "" : " default");
             for (PlanNode node : spillNodes) {
                 long estBytes = (long) Math.min(Long.MAX_VALUE, node.planRows() * node.planWidth());
+                String suggestion = "Hash".equals(node.nodeType())
+                        ? "Reduce hash-join build side with selective filters or indexes, project fewer/narrower "
+                                + "columns (avoid wide TOAST columns), or raise session work_mem for this query"
+                        : "Eliminate the sort with a matching B-tree index, project fewer/narrower columns "
+                                + "(avoid wide TOAST columns), or raise session work_mem for this query";
                 findings.add(new Finding(
                         RULE_DISK_SPILL_RISK,
                         Severity.WARN,
@@ -597,8 +602,7 @@ public final class AsyncExplainAnalyzer implements AutoCloseable {
                                 + ", rows=" + Math.round(node.planRows()) + ", width=" + node.planWidth()
                                 + "B) exceeds 80% of work_mem (" + workMemLabel
                                 + ") and risks spilling temp files to disk",
-                        "Eliminate the sort with a matching B-tree index, project fewer/narrower columns "
-                                + "(avoid wide TOAST columns), or raise session work_mem for this query",
+                        suggestion,
                         null,
                         now,
                         engine));

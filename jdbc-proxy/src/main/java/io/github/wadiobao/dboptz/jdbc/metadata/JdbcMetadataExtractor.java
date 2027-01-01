@@ -386,6 +386,8 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
     public void invalidateAll() {
         pinnedTaggedEntries.clear();
         failureBackoffUntilNanos.clear();
+        workMemLoaded.set(false);
+        cachedWorkMemBytes = -1L;
         cache.invalidateAll();
     }
 
@@ -460,13 +462,20 @@ public final class JdbcMetadataExtractor implements SchemaMetadata, CacheStatsPr
 
     private void maybeLoadWorkMem(Connection conn) {
         if (workMemLoaded.compareAndSet(false, true)) {
+            boolean loaded = false;
             try {
                 long bytes = dialect.queryWorkMemBytes(conn);
                 if (bytes > 0L) {
                     cachedWorkMemBytes = bytes;
+                    loaded = true;
                 }
             } catch (RuntimeException ignored) {
                 // Fail-open: disk-spill advisory degrades gracefully when work_mem is unavailable.
+            } finally {
+                if (!loaded) {
+                    // Release latch on transient failure so subsequent loads can retry.
+                    workMemLoaded.set(false);
+                }
             }
         }
     }

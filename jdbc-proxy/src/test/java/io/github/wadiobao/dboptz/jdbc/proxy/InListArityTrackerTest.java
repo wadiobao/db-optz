@@ -159,6 +159,45 @@ class InListArityTrackerTest {
         assertThat(published).isEmpty();
     }
 
+    @Test
+    void normalizeHandlesPostgresDollarQuotesEscapedStringsDoubleQuotesCommentsAndLargeArityOverflow() {
+        // H10: PG $$...$$, $tag$...$tag$, E'...', "..." and comments inside IN (...)
+        assertThat(InListArityTracker.normalizeInLists(
+                "SELECT $$it's$$, id FROM t WHERE id IN (1, 2, 3)"))
+                .isEqualTo("SELECT $$it's$$, id FROM t WHERE id IN (?)");
+        assertThat(InListArityTracker.normalizeInLists(
+                "SELECT $tag$don't$tag$, id FROM t WHERE id IN (?, ?)"))
+                .isEqualTo("SELECT $tag$don't$tag$, id FROM t WHERE id IN (?)");
+        assertThat(InListArityTracker.normalizeInLists(
+                "SELECT E'it\\'s', id FROM t WHERE id IN (1, 2, 3)"))
+                .isEqualTo("SELECT E'it\\'s', id FROM t WHERE id IN (?)");
+        assertThat(InListArityTracker.normalizeInLists(
+                "SELECT \"col'name\" FROM t WHERE id IN (/* c */ 1, 2)"))
+                .isEqualTo("SELECT \"col'name\" FROM t WHERE id IN (?)");
+        assertThat(InListArityTracker.normalizeInLists(
+                "SELECT id FROM t WHERE id IN (/* c */ SELECT id FROM other)"))
+                .isEqualTo("SELECT id FROM t WHERE id IN (/* c */ SELECT id FROM other)");
+
+        // L2: Distinct arities > 128 (e.g. 130..139) are tracked distinctly rather than collapsing to bit 127
+        Clock clock = Clock.fixed(Instant.ofEpochMilli(3_000_000L), ZoneId.of("UTC"));
+        List<Finding> published = new ArrayList<>();
+        FindingPublisher publisher = new FindingPublisher(Severity.INFO, Duration.ZERO, List.of(published::add));
+        RuleEngine engine = new RuleEngine(
+                CachingSqlParser.create(ParserConfig.defaults()),
+                new RuleRegistry(List.of()),
+                new ModeResolver(Mode.SUGGEST, Map.of()),
+                clock,
+                false);
+        InListArityTracker tracker = new InListArityTracker(engine, publisher, clock, 5, 60_000L);
+        CachingSqlParser parser = CachingSqlParser.create(ParserConfig.defaults());
+        for (int arity = 130; arity < 135; arity++) {
+            String sql = inQuery(arity);
+            tracker.observe(sql, parser.parse(sql), "fp-large-" + arity);
+        }
+        assertThat(published).hasSize(1);
+        assertThat(published.get(0).ruleId()).isEqualTo(InListArityTracker.RULE_IN_LIST_THRASHING);
+    }
+
     private static DataSource stubDataSource() {
         PreparedStatement stubPs = (PreparedStatement) Proxy.newProxyInstance(
                 InListArityTrackerTest.class.getClassLoader(),
