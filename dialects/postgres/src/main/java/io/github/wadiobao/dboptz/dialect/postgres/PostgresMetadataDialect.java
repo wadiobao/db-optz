@@ -8,6 +8,7 @@ import io.github.wadiobao.dboptz.sql.api.metadata.ForeignKeyMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.IndexMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.TableMetadata;
 import io.github.wadiobao.dboptz.sql.api.metadata.TableStatsMetadata;
+import java.math.BigDecimal;
 import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -466,14 +467,17 @@ public final class PostgresMetadataDialect implements MetadataDialect {
             });
 
             List<String> statsTargets = new ArrayList<>();
+            Map<String, Map<String, ColumnMetadata>> colsByTableKey = new HashMap<>(headers.size() * 2);
             for (BulkTableHeader h : headers) {
                 if (shouldLoadColumnStats(h.stats)) {
-                    statsTargets.add(h.schema + "." + h.tableName);
+                    String key = h.schema + "." + h.tableName;
+                    statsTargets.add(key);
+                    colsByTableKey.put(key, colsByOid.getOrDefault(h.oid, Map.of()));
                 }
             }
             Map<String, Map<String, ColumnStatsEntry>> bulkStats = statsTargets.isEmpty()
                     ? Map.of()
-                    : loadColumnStatsBulk(conn, statsTargets);
+                    : loadColumnStatsBulk(conn, statsTargets, colsByTableKey);
 
             List<WarmedTable> result = new ArrayList<>(headers.size());
             for (BulkTableHeader h : headers) {
@@ -602,7 +606,8 @@ public final class PostgresMetadataDialect implements MetadataDialect {
                     if (rs.wasNull()) {
                         avgWidth = -1;
                     }
-                    Map<String, Double> mcvHashes = parseHashedMcvFreqs(rs.getString(3), rs.getArray(4));
+                    Map<String, Double> mcvHashes = parseHashedMcvFreqs(
+                            rs.getString(3), rs.getArray(4), existing.dataType());
                     if (enriched == null) {
                         enriched = new LinkedHashMap<>(columns);
                     }
@@ -623,10 +628,20 @@ public final class PostgresMetadataDialect implements MetadataDialect {
 
     /**
      * Parses PostgreSQL {@code pg_stats.most_common_vals::text} and {@code most_common_freqs}
-     * into a bounded map of {@code SHA-256(trimmedValue) -> frequency}, ensuring raw table data
+     * into a bounded map of {@code SHA-256(canonicalValue) -> frequency}, ensuring raw table data
      * literals are never retained in memory.
      */
     static Map<String, Double> parseHashedMcvFreqs(String mcvText, Array freqsArray) throws SQLException {
+        return parseHashedMcvFreqs(mcvText, freqsArray, null);
+    }
+
+    /**
+     * Type-aware overload normalizing PostgreSQL {@code boolean} ({@code t}/{@code f} -&gt;
+     * {@code true}/{@code false}) and {@code numeric}/{@code decimal} trailing zeros so SHA-256
+     * hashes match AST literal hashes produced by {@code StatementAnalyzer}.
+     */
+    static Map<String, Double> parseHashedMcvFreqs(String mcvText, Array freqsArray, String dataType)
+            throws SQLException {
         if (mcvText == null || mcvText.length() < 2 || freqsArray == null) {
             return Map.of();
         }
@@ -640,6 +655,9 @@ public final class PostgresMetadataDialect implements MetadataDialect {
         if (limit == 0) {
             return Map.of();
         }
+        String normType = dataType == null ? "" : dataType.toLowerCase(Locale.ROOT).trim();
+        boolean isBool = "boolean".equals(normType) || "bool".equals(normType);
+        boolean isNumeric = normType.startsWith("numeric") || normType.startsWith("decimal");
         Map<String, Double> result = new HashMap<>(limit * 2);
         for (int i = 0; i < limit; i++) {
             String val = values.get(i);
@@ -647,18 +665,40 @@ public final class PostgresMetadataDialect implements MetadataDialect {
             if (val != null && freqObj instanceof Number n) {
                 double f = n.doubleValue();
                 if (f >= 0.0 && f <= 1.0) {
-                    result.put(Fingerprints.hash(val.trim()), f);
+                    String canonical = canonicalizeMcvLiteral(val.trim(), isBool, isNumeric);
+                    result.put(Fingerprints.hash(canonical), f);
                 }
             }
         }
         return result.isEmpty() ? Map.of() : result;
     }
 
+    private static String canonicalizeMcvLiteral(String trimmed, boolean isBool, boolean isNumeric) {
+        if (isBool) {
+            if ("t".equalsIgnoreCase(trimmed)) {
+                return "true";
+            }
+            if ("f".equalsIgnoreCase(trimmed)) {
+                return "false";
+            }
+        } else if (isNumeric) {
+            try {
+                BigDecimal bd = new BigDecimal(trimmed).stripTrailingZeros();
+                return bd.scale() < 0 ? bd.setScale(0).toPlainString() : bd.toPlainString();
+            } catch (NumberFormatException ignored) {
+                return trimmed;
+            }
+        }
+        return trimmed;
+    }
+
     private record ColumnStatsEntry(int avgWidth, Map<String, Double> mcvHashFreqs) {
     }
 
     private static Map<String, Map<String, ColumnStatsEntry>> loadColumnStatsBulk(
-            Connection conn, List<String> schemaDotTables) {
+            Connection conn,
+            List<String> schemaDotTables,
+            Map<String, Map<String, ColumnMetadata>> colsByTableKey) {
         Map<String, Map<String, ColumnStatsEntry>> result = new HashMap<>();
         Array sqlKeys = null;
         try {
@@ -677,9 +717,15 @@ public final class PostgresMetadataDialect implements MetadataDialect {
                         if (rs.wasNull()) {
                             avgWidth = -1;
                         }
-                        Map<String, Double> mcvHashes = parseHashedMcvFreqs(rs.getString(5), rs.getArray(6));
-                        result.computeIfAbsent(schema + "." + table, k -> new HashMap<>())
-                                .put(attname.toLowerCase(Locale.ROOT), new ColumnStatsEntry(avgWidth, mcvHashes));
+                        String tableKey = schema + "." + table;
+                        String colKey = attname.toLowerCase(Locale.ROOT);
+                        Map<String, ColumnMetadata> tableCols = colsByTableKey.get(tableKey);
+                        ColumnMetadata colMeta = tableCols != null ? tableCols.get(colKey) : null;
+                        String dataType = colMeta != null ? colMeta.dataType() : null;
+                        Map<String, Double> mcvHashes = parseHashedMcvFreqs(
+                                rs.getString(5), rs.getArray(6), dataType);
+                        result.computeIfAbsent(tableKey, k -> new HashMap<>())
+                                .put(colKey, new ColumnStatsEntry(avgWidth, mcvHashes));
                     }
                 }
             }
@@ -801,8 +847,22 @@ public final class PostgresMetadataDialect implements MetadataDialect {
     }
 
     private static List<IndexMetadata> loadIndexes(Connection conn, long tableOid) throws SQLException {
+        boolean tryPg15 = supportsNullsNotDistinct(conn);
+        try {
+            return loadIndexesWithSql(conn, tableOid, tryPg15 ? SQL_INDEXES_PG15 : SQL_INDEXES_PG14);
+        } catch (SQLException ex) {
+            // Fallback for PostgreSQL-wire-compatible engines (CockroachDB, YugabyteDB) reporting PG15+
+            // without pg_index.indnullsnotdistinct (SQLState 42703: undefined_column).
+            if (tryPg15 && "42703".equals(ex.getSQLState())) {
+                return loadIndexesWithSql(conn, tableOid, SQL_INDEXES_PG14);
+            }
+            throw ex;
+        }
+    }
+
+    private static List<IndexMetadata> loadIndexesWithSql(Connection conn, long tableOid, String sql)
+            throws SQLException {
         Map<String, IndexBuilder> builders = new LinkedHashMap<>();
-        String sql = supportsNullsNotDistinct(conn) ? SQL_INDEXES_PG15 : SQL_INDEXES_PG14;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, tableOid);
             try (ResultSet rs = ps.executeQuery()) {
@@ -821,19 +881,7 @@ public final class PostgresMetadataDialect implements MetadataDialect {
 
                     IndexBuilder builder = builders.computeIfAbsent(
                             idxName, n -> new IndexBuilder(n, am, unique, primary, partial, nullsNotDistinct));
-                    if (isKey) {
-                        if (attnum > 0 && keyDef != null) {
-                            builder.columns.add(stripQuotes(keyDef).toLowerCase(Locale.ROOT));
-                            builder.descendingKeys.add(isDesc);
-                        } else if (attnum == 0 && keyDef != null) {
-                            builder.expressions.add(normalizeExpression(keyDef));
-                        }
-                        if (opclass != null && !opclass.isBlank()) {
-                            builder.operatorClasses.add(opclass.toLowerCase(Locale.ROOT));
-                        }
-                    } else if (attnum > 0 && keyDef != null) {
-                        builder.includedColumns.add(stripQuotes(keyDef).toLowerCase(Locale.ROOT));
-                    }
+                    builder.acceptKeyRow(isKey, attnum, keyDef, isDesc, opclass);
                 }
             }
         }
@@ -899,8 +947,20 @@ public final class PostgresMetadataDialect implements MetadataDialect {
 
     private static Map<Long, List<IndexMetadata>> loadIndexesBulk(Connection conn, Array oids)
             throws SQLException {
+        boolean tryPg15 = supportsNullsNotDistinct(conn);
+        try {
+            return loadIndexesBulkWithSql(conn, oids, tryPg15 ? SQL_INDEXES_BULK_PG15 : SQL_INDEXES_BULK_PG14);
+        } catch (SQLException ex) {
+            if (tryPg15 && "42703".equals(ex.getSQLState())) {
+                return loadIndexesBulkWithSql(conn, oids, SQL_INDEXES_BULK_PG14);
+            }
+            throw ex;
+        }
+    }
+
+    private static Map<Long, List<IndexMetadata>> loadIndexesBulkWithSql(
+            Connection conn, Array oids, String sql) throws SQLException {
         Map<Long, Map<String, IndexBuilder>> buildersByOid = new HashMap<>();
-        String sql = supportsNullsNotDistinct(conn) ? SQL_INDEXES_BULK_PG15 : SQL_INDEXES_BULK_PG14;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setArray(1, oids);
             try (ResultSet rs = ps.executeQuery()) {
@@ -920,19 +980,7 @@ public final class PostgresMetadataDialect implements MetadataDialect {
                     Map<String, IndexBuilder> byName = buildersByOid.computeIfAbsent(oid, k -> new LinkedHashMap<>());
                     IndexBuilder builder = byName.computeIfAbsent(
                             idxName, n -> new IndexBuilder(n, am, unique, primary, partial, nullsNotDistinct));
-                    if (isKey) {
-                        if (attnum > 0 && keyDef != null) {
-                            builder.columns.add(stripQuotes(keyDef).toLowerCase(Locale.ROOT));
-                            builder.descendingKeys.add(isDesc);
-                        } else if (attnum == 0 && keyDef != null) {
-                            builder.expressions.add(normalizeExpression(keyDef));
-                        }
-                        if (opclass != null && !opclass.isBlank()) {
-                            builder.operatorClasses.add(opclass.toLowerCase(Locale.ROOT));
-                        }
-                    } else if (attnum > 0 && keyDef != null) {
-                        builder.includedColumns.add(stripQuotes(keyDef).toLowerCase(Locale.ROOT));
-                    }
+                    builder.acceptKeyRow(isKey, attnum, keyDef, isDesc, opclass);
                 }
             }
         }
@@ -1045,6 +1093,8 @@ public final class PostgresMetadataDialect implements MetadataDialect {
         final List<String> includedColumns = new ArrayList<>();
         final List<Boolean> descendingKeys = new ArrayList<>();
         final List<String> operatorClasses = new ArrayList<>();
+        boolean leadingKeyIsExpression;
+        int keyOrdinal;
 
         IndexBuilder(
                 String name,
@@ -1061,10 +1111,28 @@ public final class PostgresMetadataDialect implements MetadataDialect {
             this.nullsNotDistinct = nullsNotDistinct;
         }
 
+        void acceptKeyRow(boolean isKey, short attnum, String keyDef, boolean isDesc, String opclass) {
+            if (isKey) {
+                if (attnum > 0 && keyDef != null) {
+                    columns.add(stripQuotes(keyDef).toLowerCase(Locale.ROOT));
+                    descendingKeys.add(isDesc);
+                    operatorClasses.add(opclass != null ? opclass.toLowerCase(Locale.ROOT) : "");
+                } else if (attnum == 0 && keyDef != null) {
+                    if (keyOrdinal == 0) {
+                        leadingKeyIsExpression = true;
+                    }
+                    expressions.add(normalizeExpression(keyDef));
+                }
+                keyOrdinal++;
+            } else if (attnum > 0 && keyDef != null) {
+                includedColumns.add(stripQuotes(keyDef).toLowerCase(Locale.ROOT));
+            }
+        }
+
         IndexMetadata build() {
             return new IndexMetadata(
                     name, accessMethod, columns, expressions, unique, primary, partial,
-                    includedColumns, nullsNotDistinct, descendingKeys, operatorClasses);
+                    includedColumns, nullsNotDistinct, descendingKeys, operatorClasses, leadingKeyIsExpression);
         }
     }
 }

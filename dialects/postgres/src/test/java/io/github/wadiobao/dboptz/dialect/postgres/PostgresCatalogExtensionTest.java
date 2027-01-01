@@ -1,6 +1,7 @@
 package io.github.wadiobao.dboptz.dialect.postgres;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 
 import io.github.wadiobao.dboptz.kernel.engine.Fingerprints;
 import io.github.wadiobao.dboptz.sql.api.metadata.ColumnMetadata;
@@ -15,6 +16,7 @@ import java.sql.ResultSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -145,6 +147,36 @@ class PostgresCatalogExtensionTest {
         assertThat(idx.isKeyDescending(0)).isTrue();
         assertThat(idx.hasOperatorClass("text_pattern_ops")).isTrue();
         assertThat(idx.nullsNotDistinct()).isTrue();
+    }
+
+    @Test
+    void mcvCanonicalizesBooleanAndNumericAndTracksExpressionLeadingIndexAndPerColumnOpclass() throws Exception {
+        // H7: PostgreSQL pg_stats boolean MCVs emit {t,f} while AST literals hash "true"/"false"
+        Array boolFreqs = stubArray(new Float[]{0.95f, 0.05f});
+        Map<String, Double> boolMcv = PostgresMetadataDialect.parseHashedMcvFreqs("{t,f}", boolFreqs, "boolean");
+        assertThat(boolMcv).containsKey(Fingerprints.hash("true"));
+        assertThat(boolMcv).containsKey(Fingerprints.hash("false"));
+        assertThat(boolMcv.get(Fingerprints.hash("true"))).isCloseTo(0.95, within(1e-6));
+
+        Array numFreqs = stubArray(new Float[]{0.80f, 0.20f});
+        Map<String, Double> numMcv = PostgresMetadataDialect.parseHashedMcvFreqs("{10.00,20.50}", numFreqs, "numeric(10,2)");
+        assertThat(numMcv).containsKey(Fingerprints.hash("10"));
+        assertThat(numMcv).containsKey(Fingerprints.hash("20.5"));
+
+        // H8: Expression-first composite index (lower(email), created_at) must NOT treat created_at as leading B-tree key
+        IndexMetadata exprFirst = new IndexMetadata(
+                "idx_expr_first", "btree", List.of("created_at"), Set.of("lower(email)"),
+                false, false, false, List.of(), false, List.of(false), List.of("timestamptz_ops"), true);
+        assertThat(exprFirst.leadingKeyIsExpression()).isTrue();
+        assertThat(exprFirst.isBtreeLeadingColumn("created_at")).isFalse();
+
+        // H8: Per-column opclass matching prevents composite GIN index from matching another column's opclass
+        IndexMetadata compositeGin = new IndexMetadata(
+                "idx_comp_gin", "gin", List.of("title", "body"), Set.of(),
+                false, false, false, List.of(), false, List.of(false, false),
+                List.of("gin_trgm_ops", "tsvector_ops"), false);
+        assertThat(compositeGin.hasOperatorClassForColumn("title", "gin_trgm_ops")).isTrue();
+        assertThat(compositeGin.hasOperatorClassForColumn("body", "gin_trgm_ops")).isFalse();
     }
 
     private static Array stubArray(Object data) {
