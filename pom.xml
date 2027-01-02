@@ -58,7 +58,7 @@
 
     <jsqlparser.version>5.4.245</jsqlparser.version>
     <caffeine.version>3.1.8</caffeine.version>
-    <slf4j.version>2.0.13</slf4j.version>
+    <slf4j.version>2.0.20</slf4j.version>
     <micrometer.version>1.13.0</micrometer.version>
     <pgjdbc.version>42.7.15</pgjdbc.version>
     <mongodb-driver.version>5.5.2</mongodb-driver.version>
